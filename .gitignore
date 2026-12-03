@@ -1,5 +1,4 @@
 /target
-/.cargo-verify/
 **/*.rs.bk
 *.swp
 *.swo
