@@ -10,8 +10,9 @@ use wss_mux::server::relay::{refresh_peer_interests, InterestRequest, InterestSn
 use wss_mux::server::AppState;
 
 use crate::common::{
-    connect_ws, poll_metrics_for, poll_until, recv_event, send_frame, sign_token, spawn_server,
-    test_state, test_state_with_manifest, Ws, PEER_INTEREST_TOKEN, PUSH_TOKEN,
+    connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
+    spawn_server, test_config, test_state, test_state_with_manifest, Ws, PEER_INTEREST_TOKEN,
+    PUSH_TOKEN,
 };
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
@@ -288,6 +289,77 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
     drop(client);
 }
 
+#[test]
+fn producer_and_interest_credentials_must_be_distinct() {
+    let mut config = test_config();
+    config.peer_interest_auth_token = Some(config.push_auth_token.clone());
+    assert!(
+        AppState::try_new(config).is_err(),
+        "accepted a shared producer and interest token"
+    );
+}
+
+#[tokio::test]
+async fn interest_refresh_skips_plaintext_peers() {
+    let state = selective_state();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = peer(listener.local_addr().unwrap());
+    state.set_peers(vec![peer]);
+    // The interest client must skip HTTP before it opens a connection.
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("interest refresh connected to an HTTP peer: {result:?}"),
+        () = refresh_peer_interests(&state) => {}
+    }
+}
+
+#[tokio::test]
+async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
+    let state = selective_state();
+    let mut manifest = (*state.manifest().unwrap()).clone();
+    let mut broadcast = sample_manifest().streams.remove(0);
+    broadcast.name = "broadcast".into();
+    manifest.streams.push(broadcast);
+    state.set_manifest(manifest);
+    for stream in ["chat_messages", "broadcast"] {
+        state
+            .registry()
+            .subscribe(stream, 1, "sub".into(), Some("room-42".into()));
+    }
+    let addr = spawn_server(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/internal/interest"))
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(
+            &serde_json::json!({"streams": ["broadcast", "chat_messages", "unknown"]}),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bytes = response.bytes().await.unwrap();
+    let snapshot: InterestSnapshot = ciborium::from_reader(bytes.as_ref()).unwrap();
+    for name in ["broadcast", "unknown"] {
+        let entry = snapshot
+            .streams
+            .iter()
+            .find(|s| s.stream == name)
+            .expect("explicit wildcard");
+        assert!(
+            entry.all_keys && entry.keys.is_empty(),
+            "expected wildcard for {name}"
+        );
+    }
+    let selected = snapshot
+        .streams
+        .iter()
+        .find(|s| s.stream == "chat_messages")
+        .unwrap();
+    assert_eq!(selected.keys, ["room-42"]);
+    assert!(!selected.all_keys);
+}
+
 // ---- Outbound relay (the keystone) ------------------------------
 
 async fn subscribe(addr: SocketAddr) -> Ws {
@@ -505,7 +577,11 @@ async fn nonselective_stream_ignores_known_empty_interest() {
     let addr_b = spawn_server(state_b.clone()).await;
     let peer_b = peer(addr_b);
     state_a.set_peers(vec![peer_b.clone()]);
-    state_a.set_peer_interest(&peer_b, Some(InterestSnapshot::default()), &[]);
+    state_a.set_peer_interest(
+        &peer_b,
+        Some(InterestSnapshot::default()),
+        &["chat_messages".into()],
+    );
 
     let mut client_b = subscribe(addr_b).await;
     assert!(

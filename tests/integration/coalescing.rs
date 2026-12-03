@@ -166,7 +166,7 @@ streams:
             streams: vec![StreamInterest {
                 stream: "chat_messages".into(),
                 all_keys: false,
-                keys: vec!["room-42".into()],
+                keys: vec!["room-42".into(), "a".into(), "b".into()],
             }],
         }),
         &["chat_messages".into()],
