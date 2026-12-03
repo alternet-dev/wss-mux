@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1792171479763,
+  "lastUpdate": 1796319277133,
   "repoUrl": "https://github.com/alternet-dev/wss-mux",
   "entries": {
     "wss-mux-client SDK benchmarks": [
@@ -719,6 +719,54 @@ window.BENCHMARK_DATA = {
             "name": "subscribe_one",
             "value": 43294,
             "range": "± 1580",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "315291739+holy-metatron[bot]@users.noreply.github.com",
+            "name": "holy-metatron[bot]",
+            "username": "holy-metatron[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83dd4e5325f4f9a208057c57efe77f32da484df3",
+          "message": "docs(protocol): freeze v1 error taxonomy (#118)\n\n* docs(protocol): freeze v1 error taxonomy\n\n* chore: record test provenance\n\n* test(protocol): keep error freeze coverage test-only\n\n* chore: refresh test provenance review\n\n* docs(protocol): clarify stable contract wording\n\n* test(error): annotate tests as characterization for TDD review\n\nThe test module in src/error.rs carries no new production code; the\nnine tests characterize pre-existing ProtocolError wire behavior that\nthe protocol-doc freeze declares stable. Add a module comment naming\nthis as a characterization test to satisfy the automated TDD review\ncheck (first-pass-review practice.testing.test-driven-development).\n\n* test(error): clarify characterization coverage\n\n* test(error): name TDD exception class\n\n* test(error): define closed v1 taxonomy expectation\n\n* feat(error): model the closed v1 taxonomy\n\n* test(error): guard reserved 4400-4499 close-code range\n\nThe v1 docs reserve WebSocket close codes 4400 through 4499 for\napplication error closes. Add a test-only assertion that every\nclosing ProtocolError variant returns a close code in that range.\nThis is a characterization test for the frozen wire contract and\ndoes not modify production code.\n\n* docs(protocol): add id correlation column to error table\n\nThe prose claimed the error-code table defined per-code `id`\ncorrelation behavior as part of the stable wire contract, but the\ntable listed only Code, When, and Closes connection?. Add the\ncolumn so clients can read the correlation rules the prose\npromises. The values restate behavior already enforced in\nsrc/error.rs and its existing tests (unauthenticated_carries_id_when_set,\nframe_carries_id_when_applicable, frame_omits_id_for_connection_level_errors,\noverflow_is_keep_open_and_echoes_sub_id, rate_limited_is_keep_open_and_echoes_id).\n\nException class: docs-only. No production code or test behavior\nchanges; this commit documents the correlation the existing tests\nalready enforce.\n\n* chore: remove tracked Cargo cache\n\n* test(error): check every protocol error against the v1 wire contract\n\n* docs(protocol): limit the v1 taxonomy freeze to code and close behavior\n\n* chore: restore the original Cargo ignore rules\n\n* refactor(error): remove the duplicate wire-code inventory\n\n---------\n\nCo-authored-by: holy-metatron[bot] <315291739+holy-metatron[bot]@users.noreply.github.com>\nCo-authored-by: holy-sandalphon[bot] <321602186+holy-sandalphon[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-03T17:32:40Z",
+          "tree_id": "9344eba6bb7f8a96adca7f7979c347e7f9f4d17a",
+          "url": "https://github.com/alternet-dev/wss-mux/commit/83dd4e5325f4f9a208057c57efe77f32da484df3"
+        },
+        "date": 1796319276432,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "publish_self_roundtrip",
+            "value": 1077906,
+            "range": "± 58423",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "publish_throughput/10",
+            "value": 10959786,
+            "range": "± 440419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "publish_throughput/100",
+            "value": 109774011,
+            "range": "± 1729989",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "subscribe_one",
+            "value": 23230,
+            "range": "± 727",
             "unit": "ns/iter"
           }
         ]
