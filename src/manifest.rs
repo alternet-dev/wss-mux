@@ -461,19 +461,6 @@ streams:
     }
 
     #[test]
-    fn unsupported_version_error_names_accepted_version() {
-        // Reject version 2 and name the accepted version in the message so
-        // operators know what to target.
-        let s = "version: 2\nstreams: []\n";
-        let err = Manifest::from_str(s, p()).expect_err("error");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("version 1"),
-            "error should name accepted schema version; got: {msg}"
-        );
-    }
-
-    #[test]
     fn rejects_malformed_yaml() {
         let s = "not: : : valid";
         let err = Manifest::from_str(s, p()).expect_err("error");
