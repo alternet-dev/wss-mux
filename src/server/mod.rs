@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::connection::{ConnId, OutboundTx};
 use crate::envelope::EventEnvelope;
 use crate::manifest::{Manifest, ManifestError};
-use crate::peers::PeerUrl;
+use crate::peers::{PeerUrl, Scheme};
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::Registry;
 use crate::server::relay::{InterestSnapshot, RelayBatch};
@@ -270,13 +270,13 @@ impl AppState {
     /// `requested_streams` records the query scope: omitted positive
     /// entries mean no local interest only for streams that were asked.
     /// All inputs are normalized here before key lookups can use them.
-    pub fn set_peer_interest(
+    fn set_peer_interest(
         &self,
         peer: &PeerUrl,
         interest: Option<InterestSnapshot>,
         requested_streams: &[String],
     ) {
-        if let Some(snapshot) = interest {
+        if let Some(snapshot) = interest.filter(|_| peer.scheme == Scheme::Https) {
             let entry = CachedPeerInterest {
                 snapshot: snapshot.sanitize(requested_streams),
                 requested_streams: requested_streams.iter().cloned().collect(),

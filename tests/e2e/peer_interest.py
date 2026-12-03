@@ -127,10 +127,11 @@ def run(binary, directory, peer, coalesce_ms):
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
+            request(port, "/events", event)
+            wait_metric(port, "wss_mux_relay_events_skipped_total")
             batch = [event, {"stream": "messages", "key": "room", "payload": "wanted-key"},
                      {"stream": "broadcast", "payload": "wanted-broadcast"}]
             request(port, "/events/batch", {"events": batch})
-            wait_metric(port, "wss_mux_relay_events_skipped_total")
             # Payload markers are unique CBOR text strings. The selected key
             # and the broadcast event arrive in order across chunk boundaries.
             received = peer.relayed.get(timeout=3)
@@ -138,6 +139,7 @@ def run(binary, directory, peer, coalesce_ms):
                 received += peer.relayed.get(timeout=3)
             assert b"unwanted" not in received
             assert 0 <= received.find(b"wanted-key") < received.find(b"wanted-broadcast")
+            assert "wss_mux_relay_events_skipped_total 2" in request(port, "/metrics").splitlines()
             peer.redirect.set()
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
             request(port, "/events", event)

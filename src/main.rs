@@ -92,13 +92,13 @@ async fn try_serve() -> anyhow::Result<()> {
     let state = AppState::try_new(config)?;
     state.set_manifest(manifest);
 
+    let listener = TcpListener::bind(state.config().listen_addr).await?;
     spawn_sighup_reloader(state.clone());
-    spawn_peer_refresher(state.clone());
+    spawn_peer_refresher(state.clone(), listener.local_addr()?).await;
     spawn_oidc_jwks_refresher(state.clone());
     spawn_ws_publish_idle_sweeper(state.clone());
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
 
-    let listener = TcpListener::bind(state.config().listen_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "wss-mux listening");
 
     axum::serve(listener, build_app(state)).await?;
@@ -110,7 +110,7 @@ fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
     peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)
 }
 
-fn spawn_peer_refresher(state: AppState) {
+async fn spawn_peer_refresher(state: AppState, listener: std::net::SocketAddr) {
     let peer_cfg = state.config().peers.clone();
     let Some(refresh_interval) = peer_refresh_interval(&peer_cfg) else {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
@@ -118,17 +118,18 @@ fn spawn_peer_refresher(state: AppState) {
     };
     if peer_cfg.static_peers.is_empty() {
         let discovery = state.clone();
-        let self_port = state.config().listen_addr.port();
         tokio::spawn(async move {
             loop {
-                let peers = wss_mux::peers::discover(&peer_cfg, self_port).await;
+                let peers = wss_mux::peers::discover(&peer_cfg, listener.port()).await;
                 tracing::debug!(peers = peers.len(), "peer set refreshed");
                 discovery.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
             }
         });
     } else {
-        state.set_peers(peer_cfg.static_peers);
+        let peers =
+            wss_mux::peers::static_peers_for_listener(&peer_cfg.static_peers, listener).await;
+        state.set_peers(peers);
     }
 
     if state.config().peer_interest_auth_token.is_none() {
@@ -312,7 +313,7 @@ mod tests {
             )
             .unwrap(),
         );
-        spawn_peer_refresher(state.clone());
+        spawn_peer_refresher(state.clone(), state.config().listen_addr).await;
         tokio::task::yield_now().await;
         let initial = state.peers();
         assert_eq!(initial.len(), 1);

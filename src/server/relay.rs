@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use axum::http::header;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use tokio::sync::mpsc;
 
 use crate::envelope::EventEnvelope;
@@ -12,7 +13,7 @@ use crate::manifest::Manifest;
 use crate::peers::{PeerUrl, Scheme};
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
-use crate::server::AppState;
+use crate::server::{AppState, CachedPeerInterest};
 
 /// Maximum exact keys advertised for one stream. Above this bound the
 /// peer advertises `all_keys`, preserving delivery while bounding each
@@ -171,7 +172,11 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
     // remain detached from the producer path.
     let state = state.clone();
     tokio::spawn(async move {
-        send_events_to_peers(&state, peers.as_ref(), &batch.events, usize::MAX).await;
+        let manifest = selective_manifest(&state);
+        let chunk = RelayChunk::new(&state, &batch.events, manifest.as_deref());
+        for peer in peers.iter() {
+            chunk.send_to(peer).await;
+        }
     });
 }
 
@@ -322,92 +327,103 @@ async fn relay_flush_loop(state: &AppState, rx: &mut mpsc::Receiver<RelayBatch>)
     }
 }
 
-/// POST `events` to every peer, chunked at `max_events` per request
-/// (the blast-radius bound). Peers run concurrently, while chunks for a
-/// given peer remain ordered.
+/// Finish all peer POSTs for one source chunk before encoding the next.
 async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events: usize) {
     let peers = state.peers();
-    if peers.is_empty() || events.is_empty() {
+    if peers.is_empty() {
         return;
     }
-    send_events_to_peers(state, peers.as_ref(), &events, max_events).await;
+    let manifest = selective_manifest(state);
+    for events in events.chunks(max_events) {
+        let chunk = RelayChunk::new(state, events, manifest.as_deref());
+        join_all(peers.iter().map(|peer| chunk.send_to(peer))).await;
+    }
 }
 
-/// Filter and POST one event set independently for every peer. A peer
-/// with no valid interest snapshot receives the full set (fail open).
-async fn send_events_to_peers(
-    state: &AppState,
-    peers: &[PeerUrl],
-    events: &[EventEnvelope],
-    max_events: usize,
-) {
-    let manifest = state.manifest();
-    let selective_manifest = manifest
-        .as_deref()
-        .filter(|m| m.streams.iter().any(|s| s.selective_relay));
-    let broadcast = &std::sync::OnceLock::new();
-    let sends = peers.iter().map(|peer| async move {
-        if let Some(manifest) = selective_manifest {
-            if let Some(interest) = state.peer_interest(peer) {
-                let filtered: Vec<_> = events
-                    .iter()
-                    .filter(|event| {
-                        let selective = manifest
-                            .stream(&event.stream)
-                            .is_some_and(|stream| stream.selective_relay);
-                        !selective || interest.wants(event) != Some(false)
-                    })
-                    .collect();
-                let skipped = events.len() - filtered.len();
-                if skipped > 0 {
-                    state.metrics().relay_events_skipped.inc_by(skipped as u64);
-                    let bodies = encode_chunks(state, &filtered, max_events);
-                    send_peer_chunks(state, peer, &bodies).await;
-                    return;
-                }
+fn selective_manifest(state: &AppState) -> Option<std::sync::Arc<Manifest>> {
+    state
+        .manifest()
+        .filter(|m| m.streams.iter().any(|s| s.selective_relay))
+}
+
+/// Full deliveries share one encoding. Partial deliveries encode only the
+/// matching events in this chunk and release their body after the POST.
+struct RelayChunk<'a> {
+    state: &'a AppState,
+    events: &'a [EventEnvelope],
+    manifest: Option<&'a Manifest>,
+    broadcast: OnceLock<Option<Bytes>>,
+}
+
+impl<'a> RelayChunk<'a> {
+    fn new(
+        state: &'a AppState,
+        events: &'a [EventEnvelope],
+        manifest: Option<&'a Manifest>,
+    ) -> Self {
+        Self {
+            state,
+            events,
+            manifest,
+            broadcast: OnceLock::new(),
+        }
+    }
+
+    fn body_for(&self, peer: &PeerUrl) -> Option<Bytes> {
+        if self.events.is_empty() {
+            return None;
+        }
+        if let Some(manifest) = self.manifest {
+            if let Some(interest) = self.state.peer_interest(peer) {
+                return self.filtered_body(manifest, &interest);
             }
         }
-        // All peers receiving the full batch share the same encoded chunks.
-        let bodies = broadcast.get_or_init(|| encode_chunks(state, events, max_events));
-        send_peer_chunks(state, peer, bodies).await;
-    });
-    join_all(sends).await;
-}
-
-fn encode_chunks<T: Serialize>(state: &AppState, events: &[T], max_events: usize) -> Vec<Bytes> {
-    #[derive(Serialize)]
-    struct Batch<'a, T> {
-        events: &'a [T],
+        self.broadcast_body()
     }
-    events
-        .chunks(max_events.max(1))
-        .filter_map(|events| {
-            let mut body = Vec::new();
-            if ciborium::into_writer(&Batch { events }, &mut body).is_ok() {
-                Some(Bytes::from(body))
-            } else {
-                state
-                    .metrics()
-                    .relay_failed
-                    .get_or_create(&RelayFailureLabel {
-                        reason: RelayFailure::Other,
-                    })
-                    .inc();
-                None
-            }
-        })
-        .collect()
-}
 
-async fn send_peer_chunks(state: &AppState, peer: &PeerUrl, bodies: &[Bytes]) {
-    let client = state.relay_client();
-    let token = &state.config().push_auth_token;
-    for body in bodies {
+    fn broadcast_body(&self) -> Option<Bytes> {
+        self.broadcast
+            .get_or_init(|| encode_batch(self.state, self.events))
+            .clone()
+    }
+
+    fn filtered_body(&self, manifest: &Manifest, interest: &CachedPeerInterest) -> Option<Bytes> {
+        let wanted: Vec<_> = self
+            .events
+            .iter()
+            .filter(|event| {
+                let selective = manifest
+                    .stream(&event.stream)
+                    .is_some_and(|s| s.selective_relay);
+                !selective || interest.wants(event) != Some(false)
+            })
+            .collect();
+        let skipped = self.events.len() - wanted.len();
+        if skipped == 0 {
+            return self.broadcast_body();
+        }
+        self.state
+            .metrics()
+            .relay_events_skipped
+            .inc_by(skipped as u64);
+        if wanted.is_empty() {
+            return None;
+        }
+        encode_batch(self.state, &wanted)
+    }
+
+    async fn send_to(&self, peer: &PeerUrl) {
+        let Some(body) = self.body_for(peer) else {
+            return;
+        };
+        let state = self.state;
+        let client = state.relay_client();
+        let token = &state.config().push_auth_token;
         let result = client
             .post(format!("{}/internal/relay", peer.base()))
             .bearer_auth(token)
             .header(header::CONTENT_TYPE, "application/cbor")
-            .body(body.clone())
+            .body(body)
             .send()
             .await;
         match result {
@@ -439,6 +455,25 @@ async fn send_peer_chunks(state: &AppState, peer: &PeerUrl, bodies: &[Bytes]) {
             }
         }
     }
+}
+
+fn encode_batch<T: Serialize>(state: &AppState, events: &[T]) -> Option<Bytes> {
+    #[derive(Serialize)]
+    struct Batch<'a, T> {
+        events: &'a [T],
+    }
+    let mut body = Vec::new();
+    if ciborium::into_writer(&Batch { events }, &mut body).is_err() {
+        state
+            .metrics()
+            .relay_failed
+            .get_or_create(&RelayFailureLabel {
+                reason: RelayFailure::Other,
+            })
+            .inc();
+        return None;
+    }
+    Some(Bytes::from(body))
 }
 
 #[cfg(test)]
@@ -640,7 +675,10 @@ mod tests {
     #[tokio::test]
     async fn late_interest_response_cannot_restore_a_removed_peer() {
         let state = AppState::new(coalescing_config());
-        let peer = a_peer();
+        let peer = PeerUrl {
+            scheme: Scheme::Https,
+            ..a_peer()
+        };
         let streams = ["s".into()];
         state.set_peers(vec![peer.clone()]);
         state.set_peer_interest(&peer, Some(InterestSnapshot::default()), &streams);
@@ -648,6 +686,84 @@ mod tests {
         state.set_peer_interest(&peer, Some(InterestSnapshot::default()), &streams);
         state.set_peers(vec![peer.clone()]);
         assert!(state.peer_interest(&peer).is_none());
+    }
+
+    #[tokio::test]
+    async fn chunk_filters_only_queried_selective_streams_per_https_peer() {
+        let state = AppState::new(coalescing_config());
+        let manifest = Manifest::from_str(
+            r#"
+version: 1
+streams:
+  - {stream: s, subscribe: [member], selective_relay: true}
+  - {stream: broadcast, subscribe: [member]}
+  - {stream: new, subscribe: [member], selective_relay: true}
+"#,
+            std::path::Path::new("test.yaml"),
+        )
+        .unwrap();
+        let http = a_peer();
+        let keyed = PeerUrl {
+            scheme: Scheme::Https,
+            ..a_peer()
+        };
+        let empty = PeerUrl {
+            port: 10,
+            ..keyed.clone()
+        };
+        let unknown = PeerUrl {
+            port: 11,
+            ..keyed.clone()
+        };
+        state.set_peers(vec![
+            http.clone(),
+            keyed.clone(),
+            empty.clone(),
+            unknown.clone(),
+        ]);
+        let scope = ["s".into(), "broadcast".into()];
+        state.set_peer_interest(
+            &keyed,
+            Some(InterestSnapshot {
+                streams: vec![StreamInterest {
+                    stream: "s".into(),
+                    all_keys: false,
+                    keys: vec!["z".into(), "a".into(), "b".into()],
+                }],
+            }),
+            &scope,
+        );
+        state.set_peer_interest(&empty, Some(InterestSnapshot::default()), &scope);
+        state.set_peer_interest(&http, Some(InterestSnapshot::default()), &scope);
+        assert!(state.peer_interest(&http).is_none());
+
+        let events: Vec<_> = [("s", "z"), ("s", "x"), ("broadcast", "x"), ("new", "x")]
+            .into_iter()
+            .map(|(stream, key)| EventEnvelope {
+                stream: stream.into(),
+                key: Some(key.into()),
+                payload: serde_json::Value::Null,
+            })
+            .collect();
+        let chunk = RelayChunk::new(&state, &events, Some(&manifest));
+        let decode = |peer| {
+            let body = chunk.body_for(peer).unwrap();
+            ciborium::from_reader::<RelayBatch, _>(body.as_ref())
+                .unwrap()
+                .events
+        };
+        assert_eq!(
+            decode(&keyed),
+            [events[0].clone(), events[2].clone(), events[3].clone()]
+        );
+        assert_eq!(decode(&empty), events[2..]);
+        assert_eq!(decode(&http), events);
+        assert_eq!(decode(&unknown), events);
+        assert_eq!(state.metrics().relay_events_skipped.get(), 3);
+        assert_eq!(
+            chunk.body_for(&http).unwrap().as_ptr(),
+            chunk.body_for(&unknown).unwrap().as_ptr()
+        );
     }
 
     #[tokio::test]

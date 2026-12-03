@@ -335,6 +335,21 @@ async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
 }
 
 #[tokio::test]
+async fn specific_bind_keeps_other_listener_addresses_on_the_same_port() {
+    use wss_mux::peers::{parse_static_peers, static_peers_for_listener};
+
+    let configured = parse_static_peers(
+        "127.0.0.1:8080,http://[::ffff:127.0.0.1]:8080,127.0.0.2:8080,https://localhost:8443",
+    )
+    .unwrap();
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    assert_eq!(
+        static_peers_for_listener(&configured, listener).await,
+        configured[2..]
+    );
+}
+
+#[tokio::test]
 async fn interest_refresh_skips_plaintext_peers() {
     let state = selective_state();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -467,88 +482,15 @@ async fn producer_push_relays_to_peer_instance() {
 }
 
 #[tokio::test]
-async fn selective_relay_skips_nonmatching_key_and_sends_matching_key() {
-    let state_a = selective_state();
-    let state_b = selective_state();
-    let addr_a = spawn_server(state_a.clone()).await;
-    let addr_b = spawn_server(state_b.clone()).await;
-    let peer_b = peer(addr_b);
-    state_a.set_peers(vec![peer_b.clone()]);
-
-    let mut client_b = subscribe(addr_b).await;
-    assert!(
-        poll_until(Duration::from_secs(2), || {
-            state_b.registry().binding_count("chat_messages") == 1
-        })
-        .await,
-        "subscription on B did not register"
-    );
-    // Exercise the receiver behind its TLS termination point, then install
-    // the returned advertisement with the same scope as the request.
-    let request = serde_json::json!({"streams": ["chat_messages"]});
-    let bytes = reqwest::Client::new()
-        .post(format!("http://{addr_b}/internal/interest"))
-        .bearer_auth(PEER_INTEREST_TOKEN)
-        .body(cbor_batch(&request))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let snapshot = ciborium::from_reader(bytes.as_ref()).unwrap();
-    state_a.set_peer_interest(&peer_b, Some(snapshot), &["chat_messages".into()]);
-
-    let http = reqwest::Client::new();
-    let skipped = http
-        .post(format!("http://{addr_a}/events"))
-        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
-        .json(&serde_json::json!({
-            "stream": "chat_messages", "key": "room-other",
-            "payload": {"n": 1}
-        }))
-        .send()
-        .await
-        .expect("nonmatching push");
-    assert_eq!(skipped.status(), reqwest::StatusCode::NO_CONTENT);
-    assert_no_more_events(&mut client_b, Duration::from_millis(250)).await;
-    assert!(
-        poll_metrics_for(
-            addr_a,
-            "wss_mux_relay_events_skipped_total 1",
-            Duration::from_secs(2)
-        )
-        .await,
-        "sender should meter the skipped peer delivery"
-    );
-
-    let sent = http
-        .post(format!("http://{addr_a}/events"))
-        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
-        .json(&serde_json::json!({
-            "stream": "chat_messages", "key": "room-42",
-            "payload": {"n": 2}
-        }))
-        .send()
-        .await
-        .expect("matching push");
-    assert_eq!(sent.status(), reqwest::StatusCode::NO_CONTENT);
-    match recv_event(&mut client_b).await {
-        ServerFrame::Event { payload, .. } => assert_eq!(payload, serde_json::json!({"n": 2})),
-        other => panic!("expected matching relayed event, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn selective_relay_without_interest_snapshot_fails_open() {
+async fn selective_relay_broadcasts_to_http_peers_after_refresh() {
     let state_a = selective_state();
     let state_b = selective_state();
     let addr_a = spawn_server(state_a.clone()).await;
     let addr_b = spawn_server(state_b.clone()).await;
     state_a.set_peers(vec![peer(addr_b)]);
 
+    // B has no subscribers at refresh time. Plaintext peers remain on broadcast.
+    refresh_peer_interests(&state_a).await;
     let mut client_b = subscribe(addr_b).await;
     assert!(
         poll_until(Duration::from_secs(2), || {
@@ -572,97 +514,6 @@ async fn selective_relay_without_interest_snapshot_fails_open() {
         recv_event(&mut client_b).await,
         ServerFrame::Event { .. }
     ));
-}
-
-#[tokio::test]
-async fn selective_relay_for_an_unqueried_stream_fails_open() {
-    let state_a = selective_state();
-    let state_b = selective_state();
-    let addr_a = spawn_server(state_a.clone()).await;
-    let addr_b = spawn_server(state_b.clone()).await;
-    let peer_b = peer(addr_b);
-    state_a.set_peers(vec![peer_b.clone()]);
-    // A stale refresh from a manifest that did not yet select
-    // `chat_messages` must not make its absent entry look unwanted.
-    state_a.set_peer_interest(
-        &peer_b,
-        Some(InterestSnapshot::default()),
-        &["another_stream".into()],
-    );
-
-    let mut client_b = subscribe(addr_b).await;
-    assert!(
-        poll_until(Duration::from_secs(2), || {
-            state_b.registry().binding_count("chat_messages") == 1
-        })
-        .await,
-        "subscription on B did not register"
-    );
-
-    let response = reqwest::Client::new()
-        .post(format!("http://{addr_a}/events"))
-        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
-        .json(&serde_json::json!({
-            "stream": "chat_messages", "key": "room-42", "payload": {"ok": true}
-        }))
-        .send()
-        .await
-        .expect("push");
-    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-    assert!(matches!(
-        recv_event(&mut client_b).await,
-        ServerFrame::Event { .. }
-    ));
-}
-
-#[tokio::test]
-async fn nonselective_stream_ignores_known_empty_interest() {
-    let state_a = test_state_with_manifest();
-    let state_b = test_state_with_manifest();
-    let mut manifest = sample_manifest();
-    let mut selected = manifest.streams[0].clone();
-    selected.name = "selected".into();
-    selected.selective_relay = true;
-    manifest.streams.push(selected);
-    state_a.set_manifest(manifest.clone());
-    state_b.set_manifest(manifest);
-    let addr_a = spawn_server(state_a.clone()).await;
-    let addr_b = spawn_server(state_b.clone()).await;
-    let peer_b = peer(addr_b);
-    state_a.set_peers(vec![peer_b.clone()]);
-    state_a.set_peer_interest(
-        &peer_b,
-        Some(InterestSnapshot::default()),
-        &["chat_messages".into(), "selected".into()],
-    );
-
-    let mut client_b = subscribe(addr_b).await;
-    assert!(
-        poll_until(Duration::from_secs(2), || {
-            state_b.registry().binding_count("chat_messages") == 1
-        })
-        .await,
-        "subscription on B did not register"
-    );
-
-    let response = reqwest::Client::new()
-        .post(format!("http://{addr_a}/events/batch"))
-        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
-        .json(&serde_json::json!({
-            "events": [
-                {"stream": "selected", "payload": {}},
-                {"stream": "chat_messages", "key": "room-42", "payload": {"ok": true}}
-            ]
-        }))
-        .send()
-        .await
-        .expect("push");
-    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-    assert!(matches!(
-        recv_event(&mut client_b).await,
-        ServerFrame::Event { .. }
-    ));
-    assert_eq!(state_a.metrics().relay_events_skipped.get(), 1);
 }
 
 #[tokio::test]

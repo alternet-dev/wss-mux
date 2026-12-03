@@ -35,7 +35,7 @@ pub use discovery::{
 };
 pub use url::{parse_peer_url, parse_static_peers, PeerUrl, PeerUrlError, Scheme};
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::PeerConfig;
 
@@ -58,7 +58,7 @@ pub const DEFAULT_RELAY_TIMEOUT_MS: u64 = 500;
 pub const DEFAULT_DNS_REFRESH_SECS: u64 = 3;
 
 /// Resolve the live peer set from configuration. Precedence: relay-off
-/// ⇒ none; static list ⇒ as-is (no DNS); explicit `peer_dns` ⇒ resolve;
+/// ⇒ none; static list ⇒ exclude the listener once; explicit `peer_dns` ⇒ resolve;
 /// otherwise compose the conventional headless-Service FQDN from the
 /// resolved namespace and resolve that. DNS-discovered peers are plain
 /// `http` (the in-cluster norm). Self is dropped via `probe`. `read_ns`
@@ -77,7 +77,7 @@ where
         return Vec::new();
     }
     if !cfg.static_peers.is_empty() {
-        return cfg.static_peers.clone();
+        return exclude_static_self(&cfg.static_peers, self_port, |ip| probe(ip) == Some(ip)).await;
     }
     let fqdn = match &cfg.peer_dns {
         Some(dns) => dns.clone(),
@@ -109,6 +109,49 @@ pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
     .await
 }
 
+/// Select static peer URLs once the listener has a port. Other instances
+/// can share the host on a different port or a different bound address.
+pub async fn static_peers_for_listener(
+    configured: &[PeerUrl],
+    listener: SocketAddr,
+) -> Vec<PeerUrl> {
+    let bound = listener.ip().to_canonical();
+    exclude_static_self(configured, listener.port(), |ip| {
+        let ip = ip.to_canonical();
+        if bound.is_unspecified() {
+            (bound.is_ipv6() || ip.is_ipv4()) && os_source_ip(ip) == Some(ip)
+        } else {
+            ip == bound
+        }
+    })
+    .await
+}
+
+async fn exclude_static_self(
+    configured: &[PeerUrl],
+    self_port: u16,
+    is_self: impl Fn(IpAddr) -> bool,
+) -> Vec<PeerUrl> {
+    let mut peers = Vec::new();
+    for peer in configured {
+        if peer.port == self_port {
+            let local = match peer.host.parse::<IpAddr>() {
+                Ok(ip) => is_self(ip),
+                Err(_) => resolve_fqdn(&peer.host, peer.port)
+                    .await
+                    .iter()
+                    .any(|addr| is_self(addr.ip())),
+            };
+            if local {
+                continue;
+            }
+        }
+        // Preserve the hostname for TLS and keep unresolved peers eligible.
+        peers.push(peer.clone());
+    }
+    peers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,7 +179,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_static_peers_bypass_dns() {
+    async fn static_addresses_bypass_cluster_dns() {
         let statics = vec![
             PeerUrl {
                 scheme: Scheme::Http,
@@ -157,7 +200,7 @@ mod tests {
             &cfg,
             8080,
             || panic!("ns read must not happen for static peers"),
-            |_| panic!("probe must not happen for static peers"),
+            |_| None,
         )
         .await;
         assert_eq!(peers, statics);

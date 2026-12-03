@@ -334,7 +334,9 @@ impl Config {
     }
 
     pub(crate) fn validate_peer_interest_token(&self) -> Result<(), ConfigError> {
-        if self.peer_interest_auth_token.as_deref() == Some(self.push_auth_token.as_str()) {
+        if self.peer_interest_auth_token.as_deref().map(str::trim)
+            == Some(self.push_auth_token.trim())
+        {
             return Err(ConfigError::ReusedPeerInterestToken);
         }
         Ok(())
