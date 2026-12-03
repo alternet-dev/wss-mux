@@ -72,9 +72,11 @@ and most laptop setups without extra installs.
 
 ## Peer interest over TLS
 
-The separate peer-interest test runs the server against a loopback HTTPS
-peer, enables selective relay via SIGHUP, then checks filtering and the
-return to broadcast when the peer redirects. It uses Python 3 and OpenSSL.
+The peer-interest test configures the server with its own listener and a
+loopback HTTPS peer. It checks self-exclusion, enables selective relay via
+SIGHUP, and sends a batch with matching keys, unmatched keys, and a broadcast
+stream. It verifies delivery order and the return to broadcast after an
+interest redirect, with coalescing both off and on. It uses Python 3 and OpenSSL.
 
 ```bash
 cargo build --release --bin wss-mux

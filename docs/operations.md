@@ -447,15 +447,19 @@ does not reduce the counter.
 
 ## Non-Kubernetes / fixed fleet
 
-No DNS, fixed hosts (bare metal, Compose, a static VM set): list peers
-explicitly. The membership list is fixed.
+For a fixed fleet on bare metal, Compose, or VMs, list the peer URLs
+explicitly. Static membership skips periodic DNS discovery.
 
 ```
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-Each instance lists the *others* and omits its own address. Share the same
-`WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering, use
+Instances can share the same list of listener addresses. At startup each
+instance excludes its own IP and port, including hostnames that resolve to
+the listener during that check. Other ports on the same host remain eligible.
+When a TLS terminator uses a different address or port, list the other
+instances' terminators on each node. Share the same `WSS_MUX_PUSH_AUTH_TOKEN`
+across the fleet. For selective filtering, use
 HTTPS peer URLs and a distinct fleet-wide `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`.
 The interest worker refreshes advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`.
 
