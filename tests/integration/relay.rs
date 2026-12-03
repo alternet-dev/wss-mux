@@ -299,6 +299,41 @@ fn producer_and_interest_credentials_must_be_distinct() {
     );
 }
 
+#[test]
+fn padded_interest_credentials_are_rejected_at_startup() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .env_clear()
+        .env("WSS_MUX_PUSH_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_HANDSHAKE_SIGNING_KEY", "test-key")
+        .env("WSS_MUX_STREAMS_MANIFEST_PATH", "missing-test-manifest")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must differ"),
+        "expected credential validation before manifest loading"
+    );
+
+    let mut config = test_config();
+    config.push_auth_token = " shared ".into();
+    config.peer_interest_auth_token = Some("shared".into());
+    assert!(AppState::try_new(config).is_err());
+}
+
+#[tokio::test]
+async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
+    use wss_mux::peers::{discover_with, parse_static_peers};
+
+    let mut config = test_config().peers;
+    config.static_peers = parse_static_peers(
+        "http://127.0.0.1:8080,http://localhost:8080,https://localhost:8443,http://192.0.2.4:8080",
+    )
+    .unwrap();
+    let peers = discover_with(&config, 8080, || None, |ip| ip.is_loopback().then_some(ip)).await;
+    assert_eq!(peers, config.static_peers[2..]);
+}
+
 #[tokio::test]
 async fn interest_refresh_skips_plaintext_peers() {
     let state = selective_state();

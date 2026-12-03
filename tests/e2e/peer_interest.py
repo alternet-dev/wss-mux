@@ -4,6 +4,7 @@ import argparse
 import http.client
 import http.server
 import json
+import queue
 import signal
 import socket
 import ssl
@@ -19,7 +20,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        received = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/internal/interest":
             if self.headers.get("Authorization") != "Bearer test-interest":
                 self.send_error(401)
@@ -29,8 +30,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 self.send_header("Location", "/redirected")
                 self.end_headers()
                 return
-            # CBOR {"streams": []} advertises no interest in the requested stream.
-            body = b"\xa1\x67streams\x80"
+            # CBOR exact interest in messages, with deliberately unsorted keys.
+            body = (b"\xa1\x67streams\x81\xa3\x66stream\x68messages"
+                    b"\x68all_keys\xf4\x64keys\x83\x64room\x61a\x61b")
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -38,7 +40,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
         elif self.path == "/internal/relay":
             self.send_response(204)
             self.end_headers()
-            self.server.relayed.set()
+            self.server.relayed.put(received)
         else:
             self.server.followed_redirect.set()
             self.send_error(404)
@@ -95,12 +97,13 @@ def wait_metric(port, name):
     raise AssertionError(f"{name} did not increase")
 
 
-def run(binary, directory, peer):
+def run(binary, directory, peer, coalesce_ms):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     manifest = directory / "streams.yaml"
-    stream = "version: 1\nstreams:\n  - stream: messages\n    subscribe: [member]\n"
+    stream = ("version: 1\nstreams:\n  - stream: broadcast\n    subscribe: [member]\n"
+              "  - stream: messages\n    subscribe: [member]\n")
     manifest.write_text(stream)
     env = {
         "WSS_MUX_LISTEN_ADDR": f"127.0.0.1:{port}",
@@ -109,23 +112,36 @@ def run(binary, directory, peer):
         "WSS_MUX_HANDSHAKE_SIGNING_KEY": "test-key",
         "WSS_MUX_STREAMS_MANIFEST_PATH": str(manifest),
         "WSS_MUX_PEER_CA_FILE": str(directory / "ca.pem"),
-        "WSS_MUX_PEERS": f"https://127.0.0.1:{peer.server_port}",
+        "WSS_MUX_PEERS": f"http://localhost:{port},https://127.0.0.1:{peer.server_port}",
         "WSS_MUX_PEER_DNS_REFRESH_SECS": "1",
+        "WSS_MUX_RELAY_COALESCE_MS": str(coalesce_ms),
+        "WSS_MUX_RELAY_COALESCE_MAX_EVENTS": "2",
     }
     with subprocess.Popen([binary], env=env) as server:
         try:
             wait_metric(port, "wss_mux_peers_known")
+            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
+                "static membership must exclude the listener and retain the TLS peer"
+            )
             manifest.write_text(stream + "    selective_relay: true\n")
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
-            event = {"stream": "messages", "payload": {}}
-            request(port, "/events", event)
+            event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
+            batch = [event, {"stream": "messages", "key": "room", "payload": "wanted-key"},
+                     {"stream": "broadcast", "payload": "wanted-broadcast"}]
+            request(port, "/events/batch", {"events": batch})
             wait_metric(port, "wss_mux_relay_events_skipped_total")
-            assert not peer.relayed.is_set()
+            # Payload markers are unique CBOR text strings. The selected key
+            # and the broadcast event arrive in order across chunk boundaries.
+            received = peer.relayed.get(timeout=3)
+            if b"wanted-broadcast" not in received:
+                received += peer.relayed.get(timeout=3)
+            assert b"unwanted" not in received
+            assert 0 <= received.find(b"wanted-key") < received.find(b"wanted-broadcast")
             peer.redirect.set()
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
             request(port, "/events", event)
-            assert peer.relayed.wait(3), "failed refresh should restore broadcast"
+            assert b"unwanted" in peer.relayed.get(timeout=3), "failed refresh should restore broadcast"
             assert not peer.followed_redirect.is_set()
         finally:
             server.terminate()
@@ -140,10 +156,12 @@ if __name__ == "__main__":
         peer.socket = certificate(directory).wrap_socket(peer.socket, server_side=True)
         peer.redirect = threading.Event()
         peer.followed_redirect = threading.Event()
-        peer.relayed = threading.Event()
+        peer.relayed = queue.Queue()
         threading.Thread(target=peer.serve_forever, daemon=True).start()
         try:
-            run(binary, directory, peer)
+            for coalesce_ms in (0, 10):
+                peer.redirect.clear()
+                run(binary, directory, peer, coalesce_ms)
         finally:
             peer.shutdown()
     print("Verified HTTPS interest refresh, selective delivery, and redirect fallback.")

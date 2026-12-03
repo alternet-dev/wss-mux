@@ -236,3 +236,100 @@ async fn coalesced_chunks_preserve_order_per_peer() {
     .expect("both chunks relayed");
     assert_eq!(*received.lock().expect("received lock"), vec![0, 1]);
 }
+
+/// Hold the first peer's response open. A direct push must wait before
+/// visiting the second peer. A coalesced flush visits both peers for this
+/// chunk, then waits before advancing either peer to the next chunk.
+async fn check_fanout_order(coalesce_ms: u64) {
+    use tokio::sync::{mpsc, Notify};
+    use tokio::time::timeout;
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::spawn_relay;
+
+    let release = Arc::new(Notify::new());
+    let mut peers = Vec::new();
+    let mut arrivals = Vec::new();
+    for index in 0..2 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let release = release.clone();
+        let app = axum::Router::new().route(
+            "/internal/relay",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let (tx, release) = (tx.clone(), release.clone());
+                async move {
+                    let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                    let first = batch.events[0].payload.as_u64().unwrap();
+                    tx.send(first).unwrap();
+                    if index == 0 && first == 0 {
+                        release.notified().await;
+                    }
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peers.push(peer(listener.local_addr().unwrap()));
+        arrivals.push(rx);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+
+    let mut cfg = test_config();
+    cfg.relay_coalesce_ms = coalesce_ms;
+    cfg.relay_coalesce_max_events = 1;
+    cfg.peers.relay_timeout = Duration::from_secs(5);
+    let state = AppState::new(cfg);
+    state.set_manifest(sample_manifest());
+    state.set_peers(peers);
+    spawn_relay_flusher(state.clone());
+    spawn_relay(
+        &state,
+        RelayBatch {
+            events: (0..2)
+                .map(|n| EventEnvelope {
+                    stream: "chat_messages".into(),
+                    key: None,
+                    payload: n.into(),
+                })
+                .collect(),
+        },
+    );
+
+    let deadline = Duration::from_secs(2);
+    assert_eq!(
+        timeout(deadline, arrivals[0].recv()).await.unwrap(),
+        Some(0)
+    );
+    if coalesce_ms > 0 {
+        assert_eq!(
+            timeout(deadline, arrivals[1].recv()).await.unwrap(),
+            Some(0)
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(150), arrivals[1].recv())
+            .await
+            .is_err(),
+        "fanout advanced while the first peer's response was pending"
+    );
+    release.notify_one();
+    if coalesce_ms > 0 {
+        for mut rx in arrivals {
+            assert_eq!(timeout(deadline, rx.recv()).await.unwrap(), Some(1));
+        }
+    } else {
+        assert_eq!(
+            timeout(deadline, arrivals[1].recv()).await.unwrap(),
+            Some(0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_fanout_waits_for_each_peer() {
+    check_fanout_order(0).await;
+}
+
+#[tokio::test]
+async fn coalesced_fanout_finishes_one_chunk_before_advancing() {
+    check_fanout_order(10).await;
+}
