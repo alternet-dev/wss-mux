@@ -20,7 +20,11 @@ fn v1_error_taxonomy_is_closed() {
                 let ServerFrame::Error { code, .. } = error.to_frame() else {
                     panic!("expected an error frame for {error:?}");
                 };
-                assert_eq!((code.as_str(), error.close_code()), expected, "{error:?}");
+                let close = error.close_code();
+                assert_eq!((code.as_str(), close), expected, "{error:?}");
+                if let Some(close) = close {
+                    assert!((4400..=4499).contains(&close), "{code} closed with {close}");
+                }
             }
         };
     }
