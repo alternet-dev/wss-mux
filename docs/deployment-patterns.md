@@ -1,11 +1,9 @@
 # Deployment patterns
 
 Choose a deployment topology from where subscribers for an event are
-connected, not from the number of pods alone. In every multi-instance
-deployment today, the instance that accepts a producer push dispatches locally
-and relays the event once to every peer. Peer-relay preserves delivery across
-the fleet, but it is an unconditional broadcast: it does not yet know which
-peers have interested subscribers.
+connected. By default, the instance that accepts a producer push dispatches
+locally and relays the event once to every peer. Selective streams can skip peers
+that advertise no matching interest.
 
 This guide chooses how client and producer traffic reaches the fleet. For the
 peer-discovery setup, TLS, and failure runbook, see
@@ -96,7 +94,7 @@ WebSockets and it is not a substitute for correcting explicit stickiness.
 
 Interest-based selective relay is likely valuable when this pattern is common,
 because the waste grows with fleet size. After measuring a sustained benefit,
-set `selective_relay: true` for that stream and configure the separate
+set `selective_relay: true` for that stream, configure HTTPS peers, and set the separate
 fleet-shared peer-interest token described in [Operations](operations.md#selective-relay-opt-in).
 
 ## Keyed
@@ -114,9 +112,8 @@ preserve reconnect behavior and avoid using the internal headless peer Service
 as a public endpoint. It is an application-routing decision, not a required
 `wss-mux` setting.
 
-Selective relay would offer an additional, often larger reduction for this
-pattern, but is not present today. Its coordination cost is why it remains an
-opt-in future design ([#51](https://github.com/alternet-dev/wss-mux/issues/51)).
+For sparse key distributions, measure whether per-stream selective relay
+reduces unwanted traffic enough to justify the refresh window.
 
 ## When an L7 load balancer earns its cost
 

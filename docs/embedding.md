@@ -587,13 +587,12 @@ automatically: first measure a sustained high
 `wss_mux_relay_events_unwanted_total` / `wss_mux_relay_events_relayed_total`
 ratio in the aggregate fleet workload, then use a representative load test,
 application knowledge, or external per-stream telemetry to choose a stream.
-The built-in counters are not labeled by stream. Interest changes become
-visible after a later refresh completes; the configured interval is a sleep
-after the prior cycle's discovery and peer-interest work, not a hard upper
-bound on that delay. A newly subscribed peer can miss events until then, and
-interest removal can cause only temporary extra peer relay traffic. Missing
-interest data fails open to broadcast.
-Selective filtering requires a fleet-shared
+The built-in counters are unlabeled. A new subscription can miss events
+until the next interest refresh completes. The delay includes the configured
+sleep between rounds and the time spent requesting advertisements. A removed
+subscription can cause temporary extra relay traffic. Missing interest data
+fails open to broadcast.
+Selective filtering requires HTTPS peer URLs and a fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`, separate from the producer push token;
 without it, peers cannot read advertisements and continue broadcasting.
 The complete selection and operations model is in

@@ -365,12 +365,14 @@ peers receive an event; local dispatch, producer responses, and the
 one-hop relay receipt path are unchanged.
 
 When at least one local stream is selective, an instance periodically
-asks each discovered peer for its aggregate interest with
+asks each HTTPS peer for its aggregate interest with
 `POST /internal/interest`. The request and response are CBOR and use the
 dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer, not the producer or
 relay-injection `WSS_MUX_PUSH_AUTH_TOKEN`. The dedicated secret prevents a
-producer from enumerating subscriber keys. If it is unset, the endpoint does
-not advertise interest and selective relay fails open to broadcast.
+producer from enumerating subscriber keys. Startup rejects equal tokens. Peers
+exchange advertisements over TLS and ignore redirects. HTTP peers receive
+unconditional broadcast. With the interest token unset, the endpoint returns
+503 and senders broadcast.
 
 Request:
 
@@ -395,8 +397,12 @@ Response:
 
 For a stream included in the request, an omitted entry has no local
 subscribers. A sender treats a stream outside its most recent request as
-unknown and relays to that peer. `all_keys: true` means a keyless
-subscription admits every event on the stream. Otherwise an event is wanted
+unknown and relays to that peer. For requested streams outside its own
+manifest opt-in, the responder returns `all_keys: true` and empty `keys`
+regardless of local subscriptions. A receiver without a loaded manifest
+returns 503. These rules keep mixed manifests on broadcast
+without disclosing demand. A keyless subscription also admits every event
+on a selective stream. For an exact-key advertisement, an event is wanted
 only when its key appears in `keys`; a keyless event is not wanted by
 key-specific subscriptions. Advertisements contain no connection IDs,
 subscriber identities, or subscription counts.
@@ -410,8 +416,8 @@ responses are also treated as unknown and fail open to unconditional relay.
 This makes rolling upgrades and temporary coordination failures delivery-safe.
 
 Interest is refreshed on `WSS_MUX_PEER_DNS_REFRESH_SECS`. The refresh loop
-sleeps for that interval only after discovery and all peer-interest requests
-finish, so it is a cadence rather than a wall-clock upper bound. A new
+sleeps for that interval between rounds of interest requests. Discovery runs
+independently. Request time adds to the interval between snapshots. A new
 subscription can miss selective events until a later refresh completes. A
 removed subscription can leave stale interest and cause unnecessary relay
 traffic to its peer, but that peer has already removed the subscription, so no

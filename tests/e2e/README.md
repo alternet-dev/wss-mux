@@ -69,3 +69,14 @@ moves.
 No `jq` or `python` dependency — `mint_token.sh` builds the JWT with
 just `openssl` so the harness runs on a vanilla GitHub Actions runner
 and most laptop setups without extra installs.
+
+## Peer interest over TLS
+
+The separate peer-interest test runs the server against a loopback HTTPS
+peer, enables selective relay via SIGHUP, then checks filtering and the
+return to broadcast when the peer redirects. It uses Python 3 and OpenSSL.
+
+```bash
+cargo build --release --bin wss-mux
+python3 tests/e2e/peer_interest.py "${CARGO_TARGET_DIR:-target}/release/wss-mux"
+```
