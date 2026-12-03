@@ -1,10 +1,44 @@
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use wss_mux::envelope::ClientFrame;
+use wss_mux::envelope::{ClientFrame, ServerFrame};
+use wss_mux::error::ProtocolError;
 
 use crate::common::{
     connect_ws, recv_close_code, recv_error_frame, send_frame, send_text, sign_token,
     sign_token_with_offsets, spawn_server, test_state_with_manifest,
 };
+
+#[test]
+fn v1_error_taxonomy_is_closed() {
+    // Use the same rows for the fixtures and the exhaustive match. A new
+    // ProtocolError must fail to compile here until the contract changes.
+    macro_rules! check_errors {
+        ($($variant:ident $({ id: $id:expr })? => $expected:expr),+ $(,)?) => {
+            for error in [$(ProtocolError::$variant $({ id: $id })?),+] {
+                let expected = match error {
+                    $(ProtocolError::$variant { .. } => $expected),+
+                };
+                let ServerFrame::Error { code, .. } = error.to_frame() else {
+                    panic!("expected an error frame for {error:?}");
+                };
+                assert_eq!((code.as_str(), error.close_code()), expected, "{error:?}");
+            }
+        };
+    }
+
+    check_errors! {
+        UnknownFrameType => ("unknown_frame_type", Some(4400)),
+        BadFrame => ("bad_frame", Some(4400)),
+        Unauthenticated { id: None } => ("unauthenticated", Some(4401)),
+        ExpiredToken => ("expired_token", Some(4401)),
+        UnknownStream { id: "s1".into() } => ("unknown_stream", None),
+        UnauthorizedSubscribe { id: "s1".into() } => ("unauthorized_subscribe", None),
+        UnauthorizedPublish { id: "p1".into() } => ("unauthorized_publish", None),
+        DuplicateSubscriptionId { id: "s1".into() } => ("duplicate_subscription_id", None),
+        PublishPayloadTooLarge { id: "p1".into() } => ("publish_payload_too_large", None),
+        RateLimited { id: None } => ("rate_limited", None),
+        Overflow { id: "s1".into() } => ("overflow", None),
+    }
+}
 
 #[tokio::test]
 async fn bad_frame_emits_error_and_closes_4400() {
