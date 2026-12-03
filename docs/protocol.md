@@ -188,23 +188,29 @@ otherwise.
 
 ## Error codes
 
-| Code | When | Closes connection? |
-|---|---|---|
-| `unknown_frame_type` | client sent an unrecognized `type` | yes |
-| `bad_frame` | frame failed JSON parsing or schema | yes |
-| `unauthenticated` | non-auth frame before auth, or auth failed | yes |
-| `expired_token` | auth token's `exp` claim has passed | yes |
-| `unknown_stream` | subscribe or publish to a stream not in the manifest | no |
-| `unauthorized_subscribe` | principals do not intersect stream audience | no |
-| `unauthorized_publish` | principals do not intersect stream `publish` audience | no |
-| `duplicate_subscription_id` | subscribe with an `id` already in use | no |
-| `publish_payload_too_large` | publish payload exceeds the stream's `max_payload_bytes` | no |
-| `rate_limited` | inbound frame rate limit exceeded | no |
-| `overflow` | a subscription exceeded its send-queue depth | no |
+`code` is the machine-readable field clients use to handle errors.
+The table lists every code a v1 server can send. Each code string, its
+meaning, and its WebSocket close behavior are stable throughout v1.
+`message` is human-readable diagnostic text and its wording may change.
 
-Errors that close the connection use WebSocket close code `4xxx`
-matching the error semantically (`4400` bad frame, `4401`
-unauthenticated).
+| Code | When | WebSocket close behavior |
+|---|---|---|
+| `unknown_frame_type` | client sent an unrecognized `type` | close with `4400` |
+| `bad_frame` | frame failed parsing or schema validation | close with `4400` |
+| `unauthenticated` | non-auth frame before auth, or auth failed | close with `4401` |
+| `expired_token` | auth token's `exp` claim has passed | close with `4401` |
+| `unknown_stream` | subscribe or publish to a stream not in the manifest | keep open |
+| `unauthorized_subscribe` | principals do not intersect stream audience | keep open |
+| `unauthorized_publish` | principals do not intersect stream `publish` audience | keep open |
+| `duplicate_subscription_id` | subscribe with an `id` already in use | keep open |
+| `publish_payload_too_large` | publish payload exceeds the stream's `max_payload_bytes` | keep open |
+| `rate_limited` | inbound frame rate limit exceeded | keep open |
+| `overflow` | a subscription exceeded its send-queue depth | keep open |
+
+wss-mux reserves `4400` through `4499` for application error closes.
+Every future application error close stays in that range. Unassigned
+values have no defined meaning. A new assignment, or a change to an existing
+assignment, requires a major release.
 
 `rate_limited` is keep-open: the offending frame is dropped (not
 processed), an `error` frame is returned (echoing the frame's `id`
@@ -357,5 +363,7 @@ these rules:
   unknown types if marked optional.
 - **Adding a field to an existing frame**: minor version. Old
   clients ignore unknown fields.
-- **Adding a new error code**: minor version.
+- **Adding a new error code or error close-code assignment**: major
+  version. The v1 error taxonomy is closed so typed clients may model it
+  exhaustively.
 - **Changing or removing anything**: major version.
