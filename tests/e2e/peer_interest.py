@@ -1,0 +1,149 @@
+"""Exercise the production interest refresher through a loopback TLS peer."""
+
+import argparse
+import http.client
+import http.server
+import json
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+
+class Peer(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/internal/interest":
+            if self.headers.get("Authorization") != "Bearer test-interest":
+                self.send_error(401)
+                return
+            if self.server.redirect.is_set():
+                self.send_response(307)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+                return
+            # CBOR {"streams": []} advertises no interest in the requested stream.
+            body = b"\xa1\x67streams\x80"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/internal/relay":
+            self.send_response(204)
+            self.end_headers()
+            self.server.relayed.set()
+        else:
+            self.server.followed_redirect.set()
+            self.send_error(404)
+
+
+def certificate(directory):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, cwd=directory, capture_output=True)
+
+    (directory / "ca.cnf").write_text(
+        "[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ca\n"
+        "[dn]\nCN = Loopback Test CA\n[ca]\nbasicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+    )
+    openssl("req", "-sha256", "-config", "ca.cnf", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=Test CA", "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+            "-keyout", "peer.key", "-out", "peer.csr")
+    (directory / "extensions").write_text(
+        "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+    )
+    openssl("x509", "-sha256", "-req", "-in", "peer.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "peer.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "peer.pem", directory / "peer.key")
+    return context
+
+
+def request(port, path, event=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        if event is None:
+            conn.request("GET", path)
+        else:
+            conn.request("POST", path, body=json.dumps(event),
+                         headers={"Authorization": "Bearer test-push", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        assert 200 <= response.status < 300, (path, response.status)
+        return response.read().decode()
+    finally:
+        conn.close()
+
+
+def wait_metric(port, name):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        try:
+            for line in request(port, "/metrics").splitlines():
+                if line.startswith(name + " ") and float(line.split()[-1]) >= 1:
+                    return
+        except ConnectionRefusedError:
+            pass
+        time.sleep(0.02)
+    raise AssertionError(f"{name} did not increase")
+
+
+def run(binary, directory, peer):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    manifest = directory / "streams.yaml"
+    stream = "version: 1\nstreams:\n  - stream: messages\n    subscribe: [member]\n"
+    manifest.write_text(stream)
+    env = {
+        "WSS_MUX_LISTEN_ADDR": f"127.0.0.1:{port}",
+        "WSS_MUX_PUSH_AUTH_TOKEN": "test-push",
+        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN": "test-interest",
+        "WSS_MUX_HANDSHAKE_SIGNING_KEY": "test-key",
+        "WSS_MUX_STREAMS_MANIFEST_PATH": str(manifest),
+        "WSS_MUX_PEER_CA_FILE": str(directory / "ca.pem"),
+        "WSS_MUX_PEERS": f"https://127.0.0.1:{peer.server_port}",
+        "WSS_MUX_PEER_DNS_REFRESH_SECS": "1",
+    }
+    with subprocess.Popen([binary], env=env) as server:
+        try:
+            wait_metric(port, "wss_mux_peers_known")
+            manifest.write_text(stream + "    selective_relay: true\n")
+            server.send_signal(signal.SIGHUP)
+            wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
+            event = {"stream": "messages", "payload": {}}
+            request(port, "/events", event)
+            wait_metric(port, "wss_mux_relay_events_skipped_total")
+            assert not peer.relayed.is_set()
+            peer.redirect.set()
+            wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
+            request(port, "/events", event)
+            assert peer.relayed.wait(3), "failed refresh should restore broadcast"
+            assert not peer.followed_redirect.is_set()
+        finally:
+            server.terminate()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="path to the built wss-mux binary")
+    binary = parser.parse_args().binary.resolve()
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
+        directory = Path(tmp)
+        peer.socket = certificate(directory).wrap_socket(peer.socket, server_side=True)
+        peer.redirect = threading.Event()
+        peer.followed_redirect = threading.Event()
+        peer.relayed = threading.Event()
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        try:
+            run(binary, directory, peer)
+        finally:
+            peer.shutdown()
+    print("Verified HTTPS interest refresh, selective delivery, and redirect fallback.")

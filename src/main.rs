@@ -105,12 +105,7 @@ async fn try_serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Keep the peer set fresh. Membership is polled (not per-relay
-/// delivery): each cycle waits `WSS_MUX_PEER_DNS_REFRESH_SECS` after
-/// discovery and peer-interest work complete. Static `WSS_MUX_PEERS`
-/// skip DNS but remain on the loop so selective-relay interest stays
-/// fresh. Relay disabled (`WSS_MUX_PEER_RELAY=off`) ⇒ task not spawned,
-/// no DNS query or interest request.
+/// Both workers use the configured cadence. Disabling relay silences both.
 fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
     peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)
 }
@@ -121,15 +116,38 @@ fn spawn_peer_refresher(state: AppState) {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
         return;
     };
-    let self_port = state.config().listen_addr.port();
+    if peer_cfg.static_peers.is_empty() {
+        let discovery = state.clone();
+        let self_port = state.config().listen_addr.port();
+        tokio::spawn(async move {
+            loop {
+                let peers = wss_mux::peers::discover(&peer_cfg, self_port).await;
+                tracing::debug!(peers = peers.len(), "peer set refreshed");
+                discovery.set_peers(peers);
+                tokio::time::sleep(refresh_interval).await;
+            }
+        });
+    } else {
+        state.set_peers(peer_cfg.static_peers);
+    }
+
+    if state.config().peer_interest_auth_token.is_none() {
+        return;
+    }
+    let mut manifests = state.subscribe_manifest();
     tokio::spawn(async move {
         loop {
-            let peers = wss_mux::peers::discover(&peer_cfg, self_port).await;
-            let count = peers.len();
-            state.set_peers(peers);
+            // Wake on a manifest change even in static fleets. A broadcast-only
+            // manifest stays idle until a reload opts a stream into filtering.
+            let selective = manifests
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|m| m.streams.iter().any(|stream| stream.selective_relay));
             wss_mux::server::relay::refresh_peer_interests(&state).await;
-            tracing::debug!(peers = count, "peer set refreshed");
-            tokio::time::sleep(refresh_interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(refresh_interval), if selective => {}
+                changed = manifests.changed() => if changed.is_err() { break; }
+            }
         }
     });
 }
@@ -267,6 +285,50 @@ mod tests {
         };
 
         assert_eq!(peer_refresh_interval(&peer_cfg), Some(interval));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_membership_is_published_once_for_broadcast_streams() {
+        let mut config = Config::new(
+            "push".into(),
+            wss_mux::config::HandshakeKeyConfig {
+                hs256_secret: Some("key".into()),
+                ed25519_public_pem: None,
+            },
+            "test.yaml".into(),
+        );
+        config.peers.static_peers.push(PeerUrl {
+            scheme: Scheme::Https,
+            host: "peer.invalid".into(),
+            port: 8443,
+        });
+        config.peer_interest_auth_token = Some("interest".into());
+        let interval = config.peers.dns_refresh;
+        let state = AppState::new(config);
+        state.set_manifest(
+            Manifest::from_str(
+                "version: 1\nstreams:\n  - stream: s\n    subscribe: [member]\n",
+                Path::new("test.yaml"),
+            )
+            .unwrap(),
+        );
+        spawn_peer_refresher(state.clone());
+        tokio::task::yield_now().await;
+        let initial = state.peers();
+        assert_eq!(initial.len(), 1);
+        tokio::time::advance(interval * 2).await;
+        tokio::task::yield_now().await;
+        assert!(std::sync::Arc::ptr_eq(&initial, &state.peers()));
+        assert_eq!(
+            state
+                .metrics()
+                .relay_interest_refresh
+                .get_or_create(&ReloadResultLabel {
+                    result: ReloadResult::Error
+                })
+                .get(),
+            0
+        );
     }
 
     #[test]

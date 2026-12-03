@@ -239,7 +239,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
     let mut body = Vec::new();
     ciborium::into_writer(
         &InterestRequest {
-            streams: vec!["chat_messages".into(), "missing".into()],
+            streams: vec!["chat_messages".into()],
         },
         &mut body,
     )
@@ -448,12 +448,23 @@ async fn selective_relay_skips_nonmatching_key_and_sends_matching_key() {
         .await,
         "subscription on B did not register"
     );
-    refresh_peer_interests(&state_a).await;
-    assert!(state_a.peer_interest(&peer_b).is_some());
-    assert!(state_a
-        .metrics()
-        .encode()
-        .contains("wss_mux_relay_interest_refresh_total{result=\"ok\"} 1"));
+    // Exercise the receiver behind its TLS termination point, then install
+    // the returned advertisement with the same scope as the request.
+    let request = serde_json::json!({"streams": ["chat_messages"]});
+    let bytes = reqwest::Client::new()
+        .post(format!("http://{addr_b}/internal/interest"))
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(&request))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot = ciborium::from_reader(bytes.as_ref()).unwrap();
+    state_a.set_peer_interest(&peer_b, Some(snapshot), &["chat_messages".into()]);
 
     let http = reqwest::Client::new();
     let skipped = http
@@ -573,6 +584,13 @@ async fn selective_relay_for_an_unqueried_stream_fails_open() {
 async fn nonselective_stream_ignores_known_empty_interest() {
     let state_a = test_state_with_manifest();
     let state_b = test_state_with_manifest();
+    let mut manifest = sample_manifest();
+    let mut selected = manifest.streams[0].clone();
+    selected.name = "selected".into();
+    selected.selective_relay = true;
+    manifest.streams.push(selected);
+    state_a.set_manifest(manifest.clone());
+    state_b.set_manifest(manifest);
     let addr_a = spawn_server(state_a.clone()).await;
     let addr_b = spawn_server(state_b.clone()).await;
     let peer_b = peer(addr_b);
@@ -580,7 +598,7 @@ async fn nonselective_stream_ignores_known_empty_interest() {
     state_a.set_peer_interest(
         &peer_b,
         Some(InterestSnapshot::default()),
-        &["chat_messages".into()],
+        &["chat_messages".into(), "selected".into()],
     );
 
     let mut client_b = subscribe(addr_b).await;
@@ -593,10 +611,13 @@ async fn nonselective_stream_ignores_known_empty_interest() {
     );
 
     let response = reqwest::Client::new()
-        .post(format!("http://{addr_a}/events"))
+        .post(format!("http://{addr_a}/events/batch"))
         .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
         .json(&serde_json::json!({
-            "stream": "chat_messages", "key": "room-42", "payload": {"ok": true}
+            "events": [
+                {"stream": "selected", "payload": {}},
+                {"stream": "chat_messages", "key": "room-42", "payload": {"ok": true}}
+            ]
         }))
         .send()
         .await
@@ -606,6 +627,7 @@ async fn nonselective_stream_ignores_known_empty_interest() {
         recv_event(&mut client_b).await,
         ServerFrame::Event { .. }
     ));
+    assert_eq!(state_a.metrics().relay_events_skipped.get(), 1);
 }
 
 #[tokio::test]

@@ -294,7 +294,10 @@ pub async fn relay_interest(
     authenticate(&headers, token)?;
     let request: InterestRequest = ciborium::from_reader(body.as_ref())
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid CBOR interest request"))?;
-    let snapshot = InterestSnapshot::from_registry(state.registry(), &request.streams);
+    let manifest = state
+        .manifest()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "manifest unavailable"))?;
+    let snapshot = InterestSnapshot::from_registry(state.registry(), &manifest, &request.streams);
     let mut response = Vec::new();
     ciborium::into_writer(&snapshot, &mut response).map_err(|_| {
         (

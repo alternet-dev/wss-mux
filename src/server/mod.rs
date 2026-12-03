@@ -28,9 +28,8 @@ use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::Registry;
 use crate::server::relay::{InterestSnapshot, RelayBatch};
 
-#[derive(Clone)]
 struct CachedPeerInterest {
-    snapshot: Arc<InterestSnapshot>,
+    snapshot: InterestSnapshot,
     requested_streams: std::collections::BTreeSet<String>,
 }
 
@@ -60,11 +59,12 @@ struct Inner {
     // single writer (the refresh task / tests via set_peers).
     peers_tx: watch::Sender<Arc<Vec<PeerUrl>>>,
     // Latest valid aggregate interest advertised by each peer, keyed
-    // by peer base URL. A missing entry means unknown and therefore
+    // by peer URL. A missing entry means unknown and therefore
     // fail-open broadcast on selective streams.
-    peer_interests: DashMap<String, CachedPeerInterest>,
+    peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
     // Built once at startup from PeerConfig (timeout + optional TLS).
     relay_client: reqwest::Client,
+    interest_client: Option<reqwest::Client>,
     // Built once at startup from the configured handshake key(s); a
     // bad key fails startup loudly. `None` when OIDC is configured
     // (issuer XOR handshake — there is no handshake key to build).
@@ -112,7 +112,13 @@ impl AppState {
     /// TLS config, so a bad CA/cert path fails startup loudly rather
     /// than silently degrading.
     pub fn try_new(config: Config) -> anyhow::Result<Self> {
+        config.validate_peer_interest_token()?;
         let relay_client = crate::peers::build_relay_client(&config.peers)?;
+        let interest_client = config
+            .peer_interest_auth_token
+            .as_ref()
+            .map(|_| crate::peers::build_interest_client(&config.peers))
+            .transpose()?;
         // OIDC is mutually exclusive with the handshake key: build the
         // handshake verifier only when OIDC is not configured.
         let handshake_verifier = if config.oidc.is_none() {
@@ -166,6 +172,7 @@ impl AppState {
                 peers_tx,
                 peer_interests: DashMap::new(),
                 relay_client,
+                interest_client,
                 handshake_verifier,
                 oidc_verifier,
                 jwks_tx,
@@ -185,7 +192,7 @@ impl AppState {
     /// Infallible constructor for tests and call sites with a known-good
     /// (default/plaintext) peer config.
     pub fn new(config: Config) -> Self {
-        Self::try_new(config).expect("relay client build (default peer config is always valid)")
+        Self::try_new(config).expect("invalid server configuration")
     }
 
     pub fn metrics(&self) -> &Metrics {
@@ -246,64 +253,55 @@ impl AppState {
     /// publishes the `wss_mux_peers_known` gauge so it tracks the live
     /// set from a single place.
     pub fn set_peers(&self, peers: Vec<PeerUrl>) {
-        let live: std::collections::HashSet<String> = peers.iter().map(PeerUrl::base).collect();
-        self.inner
-            .peer_interests
-            .retain(|base, _| live.contains(base));
-        self.inner.metrics.peers_known.set(peers.len() as i64);
-        self.inner.peers_tx.send_replace(Arc::new(peers));
+        self.inner.peers_tx.send_modify(|current| {
+            if !self.inner.peer_interests.is_empty() {
+                let live: std::collections::HashSet<_> = peers.iter().collect();
+                self.inner
+                    .peer_interests
+                    .retain(|peer, _| live.contains(peer));
+            }
+            self.inner.metrics.peers_known.set(peers.len() as i64);
+            *current = Arc::new(peers);
+        });
     }
 
     /// Install a peer's latest valid aggregate-interest snapshot, or
     /// remove it when refresh failed so selective routing fails open.
     /// `requested_streams` records the query scope: omitted positive
     /// entries mean no local interest only for streams that were asked.
+    /// All inputs are normalized here before key lookups can use them.
     pub fn set_peer_interest(
         &self,
         peer: &PeerUrl,
         interest: Option<InterestSnapshot>,
         requested_streams: &[String],
     ) {
-        let base = peer.base();
-        match interest {
-            Some(snapshot) => {
-                self.inner.peer_interests.insert(
-                    base,
-                    CachedPeerInterest {
-                        snapshot: Arc::new(snapshot),
-                        requested_streams: requested_streams.iter().cloned().collect(),
-                    },
-                );
+        if let Some(snapshot) = interest {
+            let entry = CachedPeerInterest {
+                snapshot: snapshot.sanitize(requested_streams),
+                requested_streams: requested_streams.iter().cloned().collect(),
+            };
+            // Discovery may have removed the peer during the request. Hold
+            // the membership read lock through insertion, paired with set_peers.
+            let peers = self.inner.peers_tx.borrow();
+            if peers.contains(peer) {
+                self.inner
+                    .peer_interests
+                    .insert(peer.clone(), Arc::new(entry));
             }
-            None => {
-                self.inner.peer_interests.remove(&base);
-            }
+        } else {
+            self.inner.peer_interests.remove(peer);
         }
     }
 
-    /// Latest valid aggregate interest for a peer. `None` means the
-    /// sender must relay unconditionally for delivery safety.
-    pub fn peer_interest(&self, peer: &PeerUrl) -> Option<Arc<InterestSnapshot>> {
+    fn peer_interest(&self, peer: &PeerUrl) -> Option<Arc<CachedPeerInterest>> {
         self.inner
             .peer_interests
-            .get(&peer.base())
-            .map(|entry| entry.snapshot.clone())
+            .get(peer)
+            .map(|entry| Arc::clone(&entry))
     }
 
-    /// Returns `None` if peer interest is unavailable or that stream was
-    /// outside the most recent query. Both cases require fail-open relay.
-    pub(crate) fn peer_interest_wants(
-        &self,
-        peer: &PeerUrl,
-        event: &EventEnvelope,
-    ) -> Option<bool> {
-        self.inner
-            .peer_interests
-            .get(&peer.base())
-            .and_then(|entry| entry.wants(event))
-    }
-
-    pub fn clear_peer_interests(&self) {
+    fn clear_peer_interests(&self) {
         self.inner.peer_interests.clear();
     }
 

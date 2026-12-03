@@ -27,6 +27,7 @@ mod client;
 mod discovery;
 mod url;
 
+pub(crate) use client::build_interest_client;
 pub use client::build_relay_client;
 pub use discovery::{
     compose_fqdn, exclude_self, os_source_ip, resolve_fqdn, resolve_namespace,

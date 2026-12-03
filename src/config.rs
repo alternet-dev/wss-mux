@@ -278,6 +278,8 @@ pub enum ConfigError {
          WSS_MUX_PUSH_OVERLOAD_RATE is enabled"
     )]
     InvalidPushOverloadBurst,
+    #[error("WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN")]
+    ReusedPeerInterestToken,
     #[error("invalid WSS_MUX_PEERS: {0}")]
     InvalidPeers(#[source] peers::PeerUrlError),
     #[error(
@@ -329,6 +331,13 @@ impl Config {
             relay_queue_depth: DEFAULT_RELAY_QUEUE_DEPTH,
             peers: PeerConfig::default(),
         }
+    }
+
+    pub(crate) fn validate_peer_interest_token(&self) -> Result<(), ConfigError> {
+        if self.peer_interest_auth_token.as_deref() == Some(self.push_auth_token.as_str()) {
+            return Err(ConfigError::ReusedPeerInterestToken);
+        }
+        Ok(())
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -571,7 +580,7 @@ impl Config {
             client_key: non_blank(get("WSS_MUX_PEER_CLIENT_KEY")).map(PathBuf::from),
         };
 
-        Ok(Config {
+        let config = Config {
             listen_addr,
             push_auth_token,
             peer_interest_auth_token,
@@ -597,7 +606,9 @@ impl Config {
             relay_coalesce_max_events,
             relay_queue_depth,
             peers,
-        })
+        };
+        config.validate_peer_interest_token()?;
+        Ok(config)
     }
 }
 
@@ -662,6 +673,16 @@ mod tests {
             .expect("config")
             .peer_interest_auth_token
             .is_none());
+    }
+
+    #[test]
+    fn rejects_producer_token_as_interest_token() {
+        let mut vars = minimal();
+        vars.push(("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " push-secret "));
+        assert!(matches!(
+            Config::from_getter(env(&vars)),
+            Err(ConfigError::ReusedPeerInterestToken)
+        ));
     }
 
     #[test]
