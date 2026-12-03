@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1792171910439,
+  "lastUpdate": 1796319703440,
   "repoUrl": "https://github.com/alternet-dev/wss-mux",
   "entries": {
     "wss-mux benchmarks": [
@@ -9592,6 +9592,240 @@ window.BENCHMARK_DATA = {
           {
             "name": "registry_subscribe_unsubscribe",
             "value": 137,
+            "range": "± 0",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "315291739+holy-metatron[bot]@users.noreply.github.com",
+            "name": "holy-metatron[bot]",
+            "username": "holy-metatron[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83dd4e5325f4f9a208057c57efe77f32da484df3",
+          "message": "docs(protocol): freeze v1 error taxonomy (#118)\n\n* docs(protocol): freeze v1 error taxonomy\n\n* chore: record test provenance\n\n* test(protocol): keep error freeze coverage test-only\n\n* chore: refresh test provenance review\n\n* docs(protocol): clarify stable contract wording\n\n* test(error): annotate tests as characterization for TDD review\n\nThe test module in src/error.rs carries no new production code; the\nnine tests characterize pre-existing ProtocolError wire behavior that\nthe protocol-doc freeze declares stable. Add a module comment naming\nthis as a characterization test to satisfy the automated TDD review\ncheck (first-pass-review practice.testing.test-driven-development).\n\n* test(error): clarify characterization coverage\n\n* test(error): name TDD exception class\n\n* test(error): define closed v1 taxonomy expectation\n\n* feat(error): model the closed v1 taxonomy\n\n* test(error): guard reserved 4400-4499 close-code range\n\nThe v1 docs reserve WebSocket close codes 4400 through 4499 for\napplication error closes. Add a test-only assertion that every\nclosing ProtocolError variant returns a close code in that range.\nThis is a characterization test for the frozen wire contract and\ndoes not modify production code.\n\n* docs(protocol): add id correlation column to error table\n\nThe prose claimed the error-code table defined per-code `id`\ncorrelation behavior as part of the stable wire contract, but the\ntable listed only Code, When, and Closes connection?. Add the\ncolumn so clients can read the correlation rules the prose\npromises. The values restate behavior already enforced in\nsrc/error.rs and its existing tests (unauthenticated_carries_id_when_set,\nframe_carries_id_when_applicable, frame_omits_id_for_connection_level_errors,\noverflow_is_keep_open_and_echoes_sub_id, rate_limited_is_keep_open_and_echoes_id).\n\nException class: docs-only. No production code or test behavior\nchanges; this commit documents the correlation the existing tests\nalready enforce.\n\n* chore: remove tracked Cargo cache\n\n* test(error): check every protocol error against the v1 wire contract\n\n* docs(protocol): limit the v1 taxonomy freeze to code and close behavior\n\n* chore: restore the original Cargo ignore rules\n\n* refactor(error): remove the duplicate wire-code inventory\n\n---------\n\nCo-authored-by: holy-metatron[bot] <315291739+holy-metatron[bot]@users.noreply.github.com>\nCo-authored-by: holy-sandalphon[bot] <321602186+holy-sandalphon[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-03T17:32:40Z",
+          "tree_id": "9344eba6bb7f8a96adca7f7979c347e7f9f4d17a",
+          "url": "https://github.com/alternet-dev/wss-mux/commit/83dd4e5325f4f9a208057c57efe77f32da484df3"
+        },
+        "date": 1796319702860,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "cbor/encode_event_frame",
+            "value": 223,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbor/decode_event_frame",
+            "value": 1267,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbor/encode_relay_batch_32",
+            "value": 3323,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbor/decode_relay_batch_32",
+            "value": 26400,
+            "range": "± 456",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_fanout/1",
+            "value": 317,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_fanout/10",
+            "value": 2977,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_fanout/100",
+            "value": 33662,
+            "range": "± 250",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_fanout/1000",
+            "value": 482551,
+            "range": "± 25327",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_fanout/10000",
+            "value": 6657244,
+            "range": "± 443962",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch_no_subscribers",
+            "value": 163,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "envelope_from_value/default_small",
+            "value": 95,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "envelope_from_value/default_large",
+            "value": 40525,
+            "range": "± 617",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "envelope_from_value/nested_paths",
+            "value": 116,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "envelope_pluck/shallow",
+            "value": 15,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "envelope_pluck/deep",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_hit",
+            "value": 91,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_mixed/sources/10",
+            "value": 113,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_mixed/sources/100",
+            "value": 114,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_mixed/sources/1000",
+            "value": 118,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_mixed/sources/10000",
+            "value": 125,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_try_take_cold_insert",
+            "value": 334,
+            "range": "± 51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_sweep_idle/sources/100",
+            "value": 679,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_sweep_idle/sources/1000",
+            "value": 1819,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "per_source_sweep_idle/sources/10000",
+            "value": 20641,
+            "range": "± 2016",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/unkeyed/1",
+            "value": 49,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/keyed/1",
+            "value": 51,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/unkeyed/10",
+            "value": 211,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/keyed/10",
+            "value": 69,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/unkeyed/100",
+            "value": 4452,
+            "range": "± 62",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/keyed/100",
+            "value": 130,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/unkeyed/1000",
+            "value": 48521,
+            "range": "± 650",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/keyed/1000",
+            "value": 708,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/unkeyed/10000",
+            "value": 486699,
+            "range": "± 973",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_matches/keyed/10000",
+            "value": 5548,
+            "range": "± 77",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "registry_subscribe_unsubscribe",
+            "value": 113,
             "range": "± 0",
             "unit": "ns/iter"
           }
