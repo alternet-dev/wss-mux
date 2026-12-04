@@ -598,19 +598,29 @@ an unset or blank token leaves peers on broadcast. To serve advertisements
 from a Rust embedder, use `wss_mux::server::serve(listener, state)` on a
 loopback listener behind the local TLS terminator.
 
-The binary schedules outbound interest refreshes. When you call
-`server::serve` yourself, publish membership with `state.set_peers(peers)`
-and run `wss_mux::server::relay::refresh_peer_interests(&state).await` in a
-background task on the same `AppState`. Call it after discovery and after
-manifest changes. While selective relay is enabled, repeat it after each
-`state.config().peers.dns_refresh` interval, including for a fixed fleet.
-Await each call before scheduling the next. Until a refresh succeeds, the
-sender broadcasts to that peer.
+When embedding, call the binary's discovery worker before serving to use
+the same membership and outbound interest refresh behavior:
 
-For broadcast-only static membership, pass `listener.local_addr()?.port()`
-to `wss_mux::peers::discover` to keep the configured URLs without a DNS
-lookup. Pass the full socket address when enabling selective filtering to
-exclude the bound listener.
+```rust
+let worker = wss_mux::server::relay::spawn_peer_refresher(state.clone(), listener.local_addr()?);
+let result = wss_mux::server::serve(listener, state).await;
+if let Some(task) = worker {
+    task.abort();
+}
+result?;
+```
+
+For a fixed fleet the worker publishes every configured URL for broadcast
+immediately. It excludes the bound listener from selective streams when it
+checks same-port addresses. A manifest reload updates which streams use
+that selection.
+
+If you manage membership yourself, publish the destinations for all streams
+with `state.set_peers(peers)`. Run
+`wss_mux::server::relay::refresh_peer_interests(&state).await` after peer
+or manifest changes. While selective relay is enabled, repeat it after
+each `state.config().peers.dns_refresh` interval. Await each refresh before
+scheduling the next.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
 

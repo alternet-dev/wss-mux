@@ -464,16 +464,16 @@ explicitly. Static membership skips periodic DNS discovery.
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-List the other instances on each node. With broadcast-only streams or no
-interest token, the binary publishes the configured list without resolving
-hostnames during discovery. Including the local listener in that list can
-deliver the same event to local subscribers twice.
+List the other instances on each node. Broadcast streams use the full list
+as soon as the server starts, including when another stream opts into
+selective relay. Including the local listener can deliver a broadcast event
+to local subscribers twice. `wss_mux_peers_known` counts the configured URLs.
 
-With a selective stream and an interest token, a background worker resolves
-same-port hostnames and excludes the bound listener. At selective startup,
-local serving can begin while that lookup is pending. Other listener
-addresses and ports remain eligible. Reloading the manifest to disable the
-last selective stream restores the configured list.
+With a selective stream and an interest token, a background worker checks
+same-port addresses against the bound listener. Selective events can reach
+other ports immediately. Same-port hostnames become eligible for selective
+events after the lookup excludes the local listener. Disabling selective
+relay on a stream immediately restores broadcast delivery for that stream.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a
