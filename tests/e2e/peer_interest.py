@@ -174,12 +174,15 @@ def run(binary, directory, peer, coalesce_ms, tls):
     with subprocess.Popen([binary], env=env) as server:
         try:
             wait_metric(port, "wss_mux_peers_known")
-            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
-                "static membership must exclude the listener and retain the TLS peer"
+            assert "wss_mux_peers_known 2" in request(port, "/metrics").splitlines(), (
+                "broadcast startup must preserve both configured static peers"
             )
             manifest.write_text(stream + "    selective_relay: true\n")
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
+            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
+                "selective membership must exclude the listener and retain the TLS peer"
+            )
             check_receiver(directory, port, tls)
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
             request(port, "/events", event)
@@ -200,6 +203,12 @@ def run(binary, directory, peer, coalesce_ms, tls):
             request(port, "/events", event)
             assert b"unwanted" in peer.relayed.get(timeout=3), "failed refresh should restore broadcast"
             assert not peer.followed_redirect.is_set()
+            manifest.write_text(stream)
+            server.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 6
+            while "wss_mux_peers_known 2" not in request(port, "/metrics").splitlines():
+                assert time.monotonic() < deadline, "broadcast reload must restore both peers"
+                time.sleep(0.02)
         finally:
             server.terminate()
 

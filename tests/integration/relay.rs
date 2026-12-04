@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
-use wss_mux::server::relay::{refresh_peer_interests, InterestRequest, InterestSnapshot};
+use wss_mux::server::relay::refresh_peer_interests;
 use wss_mux::server::AppState;
 
 use crate::common::{
@@ -280,14 +280,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
         "subscription did not register"
     );
 
-    let mut body = Vec::new();
-    ciborium::into_writer(
-        &InterestRequest {
-            streams: vec!["chat_messages".into()],
-        },
-        &mut body,
-    )
-    .expect("encode interest request");
+    let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
     let http = reqwest::Client::new();
     let unauthorized = http
         .post(format!("http://{addr}/internal/interest"))
@@ -326,12 +319,14 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
         Some("application/cbor")
     );
     let bytes = response.bytes().await.expect("interest body");
-    let snapshot: InterestSnapshot =
+    let snapshot: serde_json::Value =
         ciborium::from_reader(bytes.as_ref()).expect("decode interest response");
-    assert_eq!(snapshot.streams.len(), 1);
-    assert_eq!(snapshot.streams[0].stream, "chat_messages");
-    assert!(!snapshot.streams[0].all_keys);
-    assert_eq!(snapshot.streams[0].keys, ["room-42"]);
+    assert_eq!(
+        snapshot,
+        serde_json::json!({"streams": [
+            {"stream": "chat_messages", "all_keys": false, "keys": ["room-42"]}
+        ]})
+    );
 
     drop(client);
 }
@@ -457,25 +452,17 @@ async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
         .error_for_status()
         .unwrap();
     let bytes = response.bytes().await.unwrap();
-    let snapshot: InterestSnapshot = ciborium::from_reader(bytes.as_ref()).unwrap();
+    let snapshot: serde_json::Value = ciborium::from_reader(bytes.as_ref()).unwrap();
+    let streams = snapshot["streams"].as_array().unwrap();
     for name in ["broadcast", "unknown"] {
-        let entry = snapshot
-            .streams
-            .iter()
-            .find(|s| s.stream == name)
-            .expect("explicit wildcard");
         assert!(
-            entry.all_keys && entry.keys.is_empty(),
+            streams.contains(&serde_json::json!({"stream": name, "all_keys": true, "keys": []})),
             "expected wildcard for {name}"
         );
     }
-    let selected = snapshot
-        .streams
-        .iter()
-        .find(|s| s.stream == "chat_messages")
-        .unwrap();
-    assert_eq!(selected.keys, ["room-42"]);
-    assert!(!selected.all_keys);
+    assert!(streams.contains(&serde_json::json!({
+        "stream": "chat_messages", "all_keys": false, "keys": ["room-42"]
+    })));
 }
 
 // ---- Outbound relay (the keystone) ------------------------------
