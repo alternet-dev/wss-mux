@@ -1,6 +1,7 @@
 """Exercise the production interest refresher through a loopback TLS peer."""
 
 import argparse
+from contextlib import closing
 import http.client
 import http.server
 import json
@@ -44,6 +45,58 @@ class Peer(http.server.BaseHTTPRequestHandler):
         else:
             self.server.followed_redirect.set()
             self.send_error(404)
+
+
+class InterestProxy(http.server.BaseHTTPRequestHandler):
+    """Forward the TLS request over the receiver's loopback-only listener."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        assert isinstance(self.connection, ssl.SSLSocket)
+        backend = http.client.HTTPConnection("127.0.0.1", self.server.backend_port, timeout=2)
+        try:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            backend.request("POST", self.path, body=body, headers={
+                "Authorization": self.headers.get("Authorization", ""),
+                "X-Forwarded-Proto": "https",
+            })
+            response = backend.getresponse()
+            self.send_response(response.status)
+            self.end_headers()
+            self.wfile.write(response.read())
+        finally:
+            backend.close()
+
+
+def check_receiver(directory, port, tls):
+    subscription = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    subscription.request("GET", "/events/messages?key=receiver-test-key",
+                         headers={"Authorization": "Bearer test-read"})
+    with closing(subscription), subscription.getresponse() as events:
+        assert events.status == 200, events.status
+        query = b"\xa1\x67streams\x81\x68messages"
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), InterestProxy) as proxy:
+            proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
+            proxy.backend_port = port
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                trust = ssl.create_default_context(cafile=str(directory / "ca.pem"))
+                for bearer, status in [("test-push", 401), ("test-interest", 200)]:
+                    conn = http.client.HTTPSConnection("127.0.0.1", proxy.server_port,
+                                                       context=trust, timeout=2)
+                    try:
+                        conn.request("POST", "/internal/interest", body=query,
+                                     headers={"Authorization": f"Bearer {bearer}"})
+                        with conn.getresponse() as response:
+                            assert response.status == status, response.status
+                            if status == 200:
+                                assert b"receiver-test-key" in response.read()
+                    finally:
+                        conn.close()
+            finally:
+                proxy.shutdown()
 
 
 def certificate(directory):
@@ -97,7 +150,7 @@ def wait_metric(port, name):
     raise AssertionError(f"{name} did not increase")
 
 
-def run(binary, directory, peer, coalesce_ms):
+def run(binary, directory, peer, coalesce_ms, tls):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -106,6 +159,7 @@ def run(binary, directory, peer, coalesce_ms):
               "  - stream: messages\n    subscribe: [member]\n")
     manifest.write_text(stream)
     env = {
+        "WSS_MUX_READ_AUTH_TOKEN": "test-read",
         "WSS_MUX_LISTEN_ADDR": f"127.0.0.1:{port}",
         "WSS_MUX_PUSH_AUTH_TOKEN": "test-push",
         "WSS_MUX_PEER_INTEREST_AUTH_TOKEN": "test-interest",
@@ -126,6 +180,7 @@ def run(binary, directory, peer, coalesce_ms):
             manifest.write_text(stream + "    selective_relay: true\n")
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
+            check_receiver(directory, port, tls)
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
             request(port, "/events", event)
             wait_metric(port, "wss_mux_relay_events_skipped_total")
@@ -155,7 +210,8 @@ if __name__ == "__main__":
     binary = parser.parse_args().binary.resolve()
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
         directory = Path(tmp)
-        peer.socket = certificate(directory).wrap_socket(peer.socket, server_side=True)
+        tls = certificate(directory)
+        peer.socket = tls.wrap_socket(peer.socket, server_side=True)
         peer.redirect = threading.Event()
         peer.followed_redirect = threading.Event()
         peer.relayed = queue.Queue()
@@ -163,7 +219,7 @@ if __name__ == "__main__":
         try:
             for coalesce_ms in (0, 10):
                 peer.redirect.clear()
-                run(binary, directory, peer, coalesce_ms)
+                run(binary, directory, peer, coalesce_ms, tls)
         finally:
             peer.shutdown()
     print("Verified HTTPS interest refresh, selective delivery, and redirect fallback.")
