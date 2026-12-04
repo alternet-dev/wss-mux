@@ -1,10 +1,11 @@
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -282,11 +283,21 @@ pub async fn relay_receive(
 /// Advertise aggregate local subscription interest for the requested
 /// streams. This read surface has a dedicated peer credential because
 /// the producer token authorizes writes but must not enumerate keys.
-pub async fn relay_interest(
+pub(super) async fn relay_interest(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    // This route is mounted only on a loopback bind. The local TLS proxy
+    // must overwrite the scheme on every request it forwards.
+    let mut schemes = headers.get_all("x-forwarded-proto").iter();
+    if !remote.ip().to_canonical().is_loopback()
+        || !matches!(schemes.next(), Some(scheme) if scheme == "https")
+        || schemes.next().is_some()
+    {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    }
     let token = state.config().peer_interest_auth_token.as_deref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "peer interest authentication is not configured",

@@ -57,6 +57,33 @@ pub const DEFAULT_RELAY_TIMEOUT_MS: u64 = 500;
 /// a long scale-up/down blind spot.
 pub const DEFAULT_DNS_REFRESH_SECS: u64 = 3;
 
+/// The bound endpoint used for discovery. Pass the listener's actual
+/// socket address to exclude it from a static fleet. The legacy port-only
+/// form preserves the configured static list because the bound IP is unknown.
+#[derive(Debug, Clone, Copy)]
+pub struct DiscoveryListener {
+    port: u16,
+    bind_ip: Option<IpAddr>,
+}
+
+impl From<SocketAddr> for DiscoveryListener {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            port: addr.port(),
+            bind_ip: Some(addr.ip()),
+        }
+    }
+}
+
+impl From<u16> for DiscoveryListener {
+    fn from(port: u16) -> Self {
+        Self {
+            port,
+            bind_ip: None,
+        }
+    }
+}
+
 /// Resolve the live peer set from configuration. Precedence: relay-off
 /// ⇒ none; static list ⇒ exclude the listener once; explicit `peer_dns` ⇒ resolve;
 /// otherwise compose the conventional headless-Service FQDN from the
@@ -65,7 +92,7 @@ pub const DEFAULT_DNS_REFRESH_SECS: u64 = 3;
 /// and `probe` are injected for testability.
 pub async fn discover_with<R, P>(
     cfg: &PeerConfig,
-    self_port: u16,
+    listener: impl Into<DiscoveryListener>,
     read_ns: R,
     probe: P,
 ) -> Vec<PeerUrl>
@@ -76,8 +103,9 @@ where
     if !cfg.relay_enabled {
         return Vec::new();
     }
+    let listener = listener.into();
     if !cfg.static_peers.is_empty() {
-        return exclude_static_self(&cfg.static_peers, self_port, |ip| probe(ip) == Some(ip)).await;
+        return exclude_static_self(&cfg.static_peers, listener, probe).await;
     }
     let fqdn = match &cfg.peer_dns {
         Some(dns) => dns.clone(),
@@ -86,7 +114,7 @@ where
             None => return Vec::new(),
         },
     };
-    let resolved = resolve_fqdn(&fqdn, self_port).await;
+    let resolved = resolve_fqdn(&fqdn, listener.port).await;
     exclude_self(resolved, probe)
         .into_iter()
         .map(|sa| PeerUrl {
@@ -99,42 +127,35 @@ where
 
 /// Production discovery: real ServiceAccount-file namespace read and
 /// real OS source-IP probe.
-pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
+pub async fn discover(cfg: &PeerConfig, listener: impl Into<DiscoveryListener>) -> Vec<PeerUrl> {
     discover_with(
         cfg,
-        self_port,
+        listener,
         || std::fs::read_to_string(SERVICEACCOUNT_NAMESPACE_PATH).ok(),
         os_source_ip,
     )
     .await
 }
 
-/// Select static peer URLs once the listener has a port. Other instances
-/// can share the host on a different port or a different bound address.
-pub async fn static_peers_for_listener(
+async fn exclude_static_self(
     configured: &[PeerUrl],
-    listener: SocketAddr,
+    listener: DiscoveryListener,
+    probe: impl Fn(IpAddr) -> Option<IpAddr>,
 ) -> Vec<PeerUrl> {
-    let bound = listener.ip().to_canonical();
-    exclude_static_self(configured, listener.port(), |ip| {
+    let Some(bound) = listener.bind_ip.map(|ip| ip.to_canonical()) else {
+        return configured.to_vec();
+    };
+    let is_self = |ip: IpAddr| {
         let ip = ip.to_canonical();
         if bound.is_unspecified() {
-            (bound.is_ipv6() || ip.is_ipv4()) && os_source_ip(ip) == Some(ip)
+            (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip)
         } else {
             ip == bound
         }
-    })
-    .await
-}
-
-async fn exclude_static_self(
-    configured: &[PeerUrl],
-    self_port: u16,
-    is_self: impl Fn(IpAddr) -> bool,
-) -> Vec<PeerUrl> {
+    };
     let mut peers = Vec::new();
     for peer in configured {
-        if peer.port == self_port {
+        if peer.port == listener.port {
             let local = match peer.host.parse::<IpAddr>() {
                 Ok(ip) => is_self(ip),
                 Err(_) => resolve_fqdn(&peer.host, peer.port)

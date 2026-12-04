@@ -289,6 +289,10 @@ pub enum ConfigError {
     InvalidBool { var: &'static str, value: String },
 }
 
+fn non_blank(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 impl Config {
     /// Construct a `Config` programmatically from the genuinely-required
     /// fields, with every optional knob at its documented default (the
@@ -333,10 +337,9 @@ impl Config {
         }
     }
 
-    pub(crate) fn validate_peer_interest_token(&self) -> Result<(), ConfigError> {
-        if self.peer_interest_auth_token.as_deref().map(str::trim)
-            == Some(self.push_auth_token.trim())
-        {
+    pub(crate) fn normalize_peer_interest_token(&mut self) -> Result<(), ConfigError> {
+        self.peer_interest_auth_token = non_blank(self.peer_interest_auth_token.take());
+        if self.peer_interest_auth_token.as_deref() == Some(self.push_auth_token.trim()) {
             return Err(ConfigError::ReusedPeerInterestToken);
         }
         Ok(())
@@ -361,9 +364,7 @@ impl Config {
 
         let push_auth_token = get("WSS_MUX_PUSH_AUTH_TOKEN")
             .ok_or(ConfigError::Missing("WSS_MUX_PUSH_AUTH_TOKEN"))?;
-        let peer_interest_auth_token = get("WSS_MUX_PEER_INTEREST_AUTH_TOKEN")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let peer_interest_auth_token = get("WSS_MUX_PEER_INTEREST_AUTH_TOKEN");
 
         let hs256_secret = get("WSS_MUX_HANDSHAKE_SIGNING_KEY");
         let ed25519_public_pem = match get("WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY") {
@@ -500,10 +501,6 @@ impl Config {
             burst
         };
 
-        let non_blank = |v: Option<String>| -> Option<String> {
-            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        };
-
         // Auth method: OIDC issuer XOR handshake key(s). Both ⇒ error
         // (one trust root); neither ⇒ error (no way to validate).
         let oidc_issuer = non_blank(get("WSS_MUX_OIDC_ISSUER"));
@@ -582,7 +579,7 @@ impl Config {
             client_key: non_blank(get("WSS_MUX_PEER_CLIENT_KEY")).map(PathBuf::from),
         };
 
-        let config = Config {
+        let mut config = Config {
             listen_addr,
             push_auth_token,
             peer_interest_auth_token,
@@ -609,7 +606,7 @@ impl Config {
             relay_queue_depth,
             peers,
         };
-        config.validate_peer_interest_token()?;
+        config.normalize_peer_interest_token()?;
         Ok(config)
     }
 }

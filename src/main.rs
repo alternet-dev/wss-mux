@@ -6,7 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use wss_mux::config::{Config, PeerConfig};
 use wss_mux::manifest::Manifest;
 use wss_mux::server::metrics::{ReloadResult, ReloadResultLabel};
-use wss_mux::server::{build_app, AppState};
+use wss_mux::server::{serve, AppState};
 
 fn main() -> ExitCode {
     // Subcommands run synchronously and exit; the async server runtime
@@ -94,14 +94,14 @@ async fn try_serve() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(state.config().listen_addr).await?;
     spawn_sighup_reloader(state.clone());
-    spawn_peer_refresher(state.clone(), listener.local_addr()?).await;
+    spawn_peer_refresher(state.clone(), listener.local_addr()?);
     spawn_oidc_jwks_refresher(state.clone());
     spawn_ws_publish_idle_sweeper(state.clone());
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
 
     tracing::info!(addr = %listener.local_addr()?, "wss-mux listening");
 
-    axum::serve(listener, build_app(state)).await?;
+    serve(listener, state).await?;
     Ok(())
 }
 
@@ -110,28 +110,30 @@ fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
     peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)
 }
 
-async fn spawn_peer_refresher(state: AppState, listener: std::net::SocketAddr) {
+fn spawn_peer_refresher(state: AppState, listener: std::net::SocketAddr) {
     let peer_cfg = state.config().peers.clone();
     let Some(refresh_interval) = peer_refresh_interval(&peer_cfg) else {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
         return;
     };
-    if peer_cfg.static_peers.is_empty() {
-        let discovery = state.clone();
-        tokio::spawn(async move {
+    tokio::spawn(async move {
+        let refresh_membership = || async {
+            let peers = wss_mux::peers::discover(&peer_cfg, listener).await;
+            tracing::debug!(peers = peers.len(), "peer set refreshed");
+            state.set_peers(peers);
+        };
+        refresh_membership().await;
+        spawn_interest_refresher(state.clone(), refresh_interval);
+        if peer_cfg.static_peers.is_empty() {
             loop {
-                let peers = wss_mux::peers::discover(&peer_cfg, listener.port()).await;
-                tracing::debug!(peers = peers.len(), "peer set refreshed");
-                discovery.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
+                refresh_membership().await;
             }
-        });
-    } else {
-        let peers =
-            wss_mux::peers::static_peers_for_listener(&peer_cfg.static_peers, listener).await;
-        state.set_peers(peers);
-    }
+        }
+    });
+}
 
+fn spawn_interest_refresher(state: AppState, refresh_interval: std::time::Duration) {
     if state.config().peer_interest_auth_token.is_none() {
         return;
     }
@@ -313,7 +315,7 @@ mod tests {
             )
             .unwrap(),
         );
-        spawn_peer_refresher(state.clone(), state.config().listen_addr).await;
+        spawn_peer_refresher(state.clone(), state.config().listen_addr);
         tokio::task::yield_now().await;
         let initial = state.peers();
         assert_eq!(initial.len(), 1);

@@ -111,8 +111,8 @@ impl AppState {
     /// Fallible constructor: builds the relay HTTP client from the peer
     /// TLS config, so a bad CA/cert path fails startup loudly rather
     /// than silently degrading.
-    pub fn try_new(config: Config) -> anyhow::Result<Self> {
-        config.validate_peer_interest_token()?;
+    pub fn try_new(mut config: Config) -> anyhow::Result<Self> {
+        config.normalize_peer_interest_token()?;
         let relay_client = crate::peers::build_relay_client(&config.peers)?;
         let interest_client = config
             .peer_interest_auth_token
@@ -418,7 +418,27 @@ impl AppState {
     }
 }
 
+/// Serve the ordinary HTTP routes. A loopback-only listener can also receive
+/// the local TLS terminator's peer-interest requests.
+pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
+    if listener.local_addr()?.ip().to_canonical().is_loopback() {
+        let app = routes()
+            .route("/internal/interest", post(http::relay_interest))
+            .with_state(state)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, app).await
+    } else {
+        axum::serve(listener, build_app(state)).await
+    }
+}
+
+/// HTTP routes suitable for an arbitrary listener. Use [`serve`] for a
+/// loopback backend behind a same-host peer TLS terminator.
 pub fn build_app(state: AppState) -> Router {
+    routes().with_state(state)
+}
+
+fn routes() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -426,10 +446,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/events", post(http::push_event))
         .route("/events/batch", post(http::push_batch))
         .route("/events/:stream", get(http::sse_read))
-        .route("/internal/interest", post(http::relay_interest))
         .route("/internal/relay", post(http::relay_receive))
         .route("/stream", get(ws::ws_handler))
-        .with_state(state)
 }
 
 async fn health() -> &'static str {
