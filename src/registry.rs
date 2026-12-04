@@ -15,9 +15,9 @@ pub struct Binding {
 /// keyless subscription exists or the exact-key set crossed the
 /// caller's bound and must fail open.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistryInterest {
-    pub all_keys: bool,
-    pub keys: Vec<String>,
+pub(crate) struct RegistryInterest {
+    pub(crate) all_keys: bool,
+    pub(crate) keys: Vec<String>,
 }
 
 #[derive(Default)]
@@ -66,7 +66,7 @@ impl Registry {
     /// subscription identities. Exact keys are sorted and deduplicated.
     /// Crossing `max_keys` collapses to `all_keys`, which can create
     /// extra relay traffic but cannot suppress a wanted event.
-    pub fn interest(&self, stream: &str, max_keys: usize) -> Option<RegistryInterest> {
+    pub(crate) fn interest(&self, stream: &str, max_keys: usize) -> Option<RegistryInterest> {
         let bindings = self.streams.get(stream)?;
         if bindings.is_empty() {
             return None;

@@ -3,9 +3,10 @@ use std::process::ExitCode;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-use wss_mux::config::{Config, PeerConfig};
+use wss_mux::config::Config;
 use wss_mux::manifest::Manifest;
 use wss_mux::server::metrics::{ReloadResult, ReloadResultLabel};
+use wss_mux::server::relay::spawn_peer_refresher;
 use wss_mux::server::{serve, AppState};
 
 fn main() -> ExitCode {
@@ -94,7 +95,7 @@ async fn try_serve() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(state.config().listen_addr).await?;
     spawn_sighup_reloader(state.clone());
-    spawn_peer_refresher(state.clone(), listener.local_addr()?);
+    let _refresher = spawn_peer_refresher(state.clone(), listener.local_addr()?);
     spawn_oidc_jwks_refresher(state.clone());
     spawn_ws_publish_idle_sweeper(state.clone());
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
@@ -103,59 +104,6 @@ async fn try_serve() -> anyhow::Result<()> {
 
     serve(listener, state).await?;
     Ok(())
-}
-
-/// Both workers use the configured cadence. Disabling relay silences both.
-fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
-    peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)
-}
-
-fn spawn_peer_refresher(state: AppState, listener: std::net::SocketAddr) {
-    let peer_cfg = state.config().peers.clone();
-    let Some(refresh_interval) = peer_refresh_interval(&peer_cfg) else {
-        tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
-        return;
-    };
-    if peer_cfg.static_peers.is_empty() {
-        // DNS discovery yields HTTP peers, which always receive broadcast.
-        tokio::spawn(async move {
-            loop {
-                let peers = wss_mux::peers::discover(&peer_cfg, listener.port()).await;
-                tracing::debug!(peers = peers.len(), "peer set refreshed");
-                state.set_peers(peers);
-                tokio::time::sleep(refresh_interval).await;
-            }
-        });
-        return;
-    }
-    if state.config().peer_interest_auth_token.is_none() {
-        state.set_peers(peer_cfg.static_peers);
-        return;
-    }
-    let mut manifests = state.subscribe_manifest();
-    tokio::spawn(async move {
-        let mut previous_selective = None;
-        loop {
-            let selective = manifests
-                .borrow_and_update()
-                .as_ref()
-                .is_some_and(|m| m.streams.iter().any(|stream| stream.selective_relay));
-            if previous_selective != Some(selective) {
-                let peers = if selective {
-                    wss_mux::peers::discover(&peer_cfg, listener).await
-                } else {
-                    peer_cfg.static_peers.clone()
-                };
-                state.set_peers(peers);
-                previous_selective = Some(selective);
-            }
-            wss_mux::server::relay::refresh_peer_interests(&state).await;
-            tokio::select! {
-                _ = tokio::time::sleep(refresh_interval), if selective => {}
-                changed = manifests.changed() => if changed.is_err() { break; }
-            }
-        }
-    });
 }
 
 /// Periodically drop idle per-source publish buckets so the keyed
@@ -273,25 +221,7 @@ fn spawn_sighup_reloader(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use wss_mux::config::PeerConfig;
     use wss_mux::peers::{PeerUrl, Scheme};
-
-    #[test]
-    fn static_peer_fleet_keeps_peer_refresher_active() {
-        let interval = Duration::from_secs(7);
-        let peer_cfg = PeerConfig {
-            static_peers: vec![PeerUrl {
-                scheme: Scheme::Http,
-                host: "peer.example".into(),
-                port: 8080,
-            }],
-            dns_refresh: interval,
-            ..PeerConfig::default()
-        };
-
-        assert_eq!(peer_refresh_interval(&peer_cfg), Some(interval));
-    }
 
     #[tokio::test(start_paused = true)]
     async fn static_membership_is_published_once_for_broadcast_streams() {
@@ -318,7 +248,7 @@ mod tests {
             )
             .unwrap(),
         );
-        spawn_peer_refresher(state.clone(), state.config().listen_addr);
+        let _refresher = spawn_peer_refresher(state.clone(), state.config().listen_addr);
         tokio::task::yield_now().await;
         let initial = state.peers();
         assert_eq!(initial.len(), 1);
@@ -335,16 +265,6 @@ mod tests {
                 .get(),
             0
         );
-    }
-
-    #[test]
-    fn disabled_relay_has_no_peer_refresher_interval() {
-        let peer_cfg = PeerConfig {
-            relay_enabled: false,
-            ..PeerConfig::default()
-        };
-
-        assert_eq!(peer_refresh_interval(&peer_cfg), None);
     }
 }
 

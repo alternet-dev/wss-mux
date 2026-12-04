@@ -13,7 +13,10 @@ use crate::manifest::Manifest;
 use crate::peers::{PeerUrl, Scheme};
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
-use crate::server::{AppState, CachedPeerInterest};
+use crate::server::{AppState, CachedPeerInterest, RelayRouting};
+
+mod discovery;
+pub use discovery::spawn_peer_refresher;
 
 /// Maximum exact keys advertised for one stream. Above this bound the
 /// peer advertises `all_keys`, preserving delivery while bounding each
@@ -157,8 +160,8 @@ impl InterestSnapshot {
 /// backpressure or a degraded peer must never reach the producer. With
 /// no peers it is a no-op ⇒ byte-identical to a single instance.
 pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
-    let peers = state.peers();
-    if peers.is_empty() {
+    let routing = state.relay_routing();
+    if routing.peers.is_empty() {
         return; // no peers ⇒ inert, byte-identical to single instance
     }
     state
@@ -180,9 +183,8 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
     // remain detached from the producer path.
     let state = state.clone();
     tokio::spawn(async move {
-        let manifest = selective_manifest(&state);
-        let chunk = RelayChunk::new(&state, &batch.events, manifest.as_deref());
-        for peer in peers.iter() {
+        let chunk = RelayChunk::new(&state, &batch.events, &routing);
+        for peer in routing.peers.iter() {
             chunk.send_to(peer).await;
         }
     });
@@ -193,23 +195,8 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
 pub async fn refresh_peer_interests(state: &AppState) {
-    let Some(manifest) = state.manifest() else {
-        state.clear_peer_interests();
-        return;
-    };
-    let streams: Vec<String> = manifest
-        .streams
-        .iter()
-        .filter(|stream| stream.selective_relay)
-        .map(|stream| stream.name.clone())
-        .collect();
-    if streams.is_empty() {
-        state.clear_peer_interests();
-        return;
-    }
-
-    let peers = state.peers();
-    if peers.is_empty() {
+    let routing = state.relay_routing();
+    if routing.selective_streams.is_empty() || routing.peers.is_empty() {
         state.clear_peer_interests();
         return;
     }
@@ -220,14 +207,20 @@ pub async fn refresh_peer_interests(state: &AppState) {
         state.clear_peer_interests();
         return;
     };
-    let request = InterestRequest { streams };
+    let request = InterestRequest {
+        streams: routing.selective_streams.iter().cloned().collect(),
+    };
     let mut body = Vec::new();
     if ciborium::into_writer(&request, &mut body).is_err() {
         state.clear_peer_interests();
         return;
     }
     let body = Bytes::from(body);
-    let fetches = peers.iter().map(|peer| {
+    let peers = routing
+        .peers
+        .iter()
+        .filter(|peer| routing.accepts_selective(peer));
+    let fetches = peers.map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
         async move {
@@ -337,21 +330,14 @@ async fn relay_flush_loop(state: &AppState, rx: &mut mpsc::Receiver<RelayBatch>)
 
 /// Finish all peer POSTs for one source chunk before encoding the next.
 async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events: usize) {
-    let peers = state.peers();
-    if peers.is_empty() {
+    let routing = state.relay_routing();
+    if routing.peers.is_empty() {
         return;
     }
-    let manifest = selective_manifest(state);
     for events in events.chunks(max_events) {
-        let chunk = RelayChunk::new(state, events, manifest.as_deref());
-        join_all(peers.iter().map(|peer| chunk.send_to(peer))).await;
+        let chunk = RelayChunk::new(state, events, &routing);
+        join_all(routing.peers.iter().map(|peer| chunk.send_to(peer))).await;
     }
-}
-
-fn selective_manifest(state: &AppState) -> Option<std::sync::Arc<Manifest>> {
-    state
-        .manifest()
-        .filter(|m| m.streams.iter().any(|s| s.selective_relay))
 }
 
 /// Full deliveries share one encoding. Partial deliveries encode only the
@@ -359,20 +345,16 @@ fn selective_manifest(state: &AppState) -> Option<std::sync::Arc<Manifest>> {
 struct RelayChunk<'a> {
     state: &'a AppState,
     events: &'a [EventEnvelope],
-    manifest: Option<&'a Manifest>,
+    routing: &'a RelayRouting,
     broadcast: OnceLock<Option<Bytes>>,
 }
 
 impl<'a> RelayChunk<'a> {
-    fn new(
-        state: &'a AppState,
-        events: &'a [EventEnvelope],
-        manifest: Option<&'a Manifest>,
-    ) -> Self {
+    fn new(state: &'a AppState, events: &'a [EventEnvelope], routing: &'a RelayRouting) -> Self {
         Self {
             state,
             events,
-            manifest,
+            routing,
             broadcast: OnceLock::new(),
         }
     }
@@ -381,9 +363,12 @@ impl<'a> RelayChunk<'a> {
         if self.events.is_empty() {
             return None;
         }
-        if let Some(manifest) = self.manifest {
+        if !self.routing.selective_streams.is_empty() {
+            if !self.routing.accepts_selective(peer) {
+                return self.filtered_body(None);
+            }
             if let Some(interest) = self.state.peer_interest(peer) {
-                return self.filtered_body(manifest, &interest);
+                return self.filtered_body(Some(&interest));
             }
         }
         self.broadcast_body()
@@ -395,25 +380,28 @@ impl<'a> RelayChunk<'a> {
             .clone()
     }
 
-    fn filtered_body(&self, manifest: &Manifest, interest: &CachedPeerInterest) -> Option<Bytes> {
+    // For a destination excluded by discovery, retain just broadcast events.
+    // An eligible destination with an advertisement also gets wanted and
+    // unknown selective events.
+    fn filtered_body(&self, interest: Option<&CachedPeerInterest>) -> Option<Bytes> {
         let wanted: Vec<_> = self
             .events
             .iter()
             .filter(|event| {
-                let selective = manifest
-                    .stream(&event.stream)
-                    .is_some_and(|s| s.selective_relay);
-                !selective || interest.wants(event) != Some(false)
+                !self.routing.selective_streams.contains(&event.stream)
+                    || interest.is_some_and(|advert| advert.wants(event) != Some(false))
             })
             .collect();
         let skipped = self.events.len() - wanted.len();
         if skipped == 0 {
             return self.broadcast_body();
         }
-        self.state
-            .metrics()
-            .relay_events_skipped
-            .inc_by(skipped as u64);
+        if interest.is_some() {
+            self.state
+                .metrics()
+                .relay_events_skipped
+                .inc_by(skipped as u64);
+        }
         if wanted.is_empty() {
             return None;
         }
@@ -719,7 +707,18 @@ streams:
             port: 11,
             ..keyed.clone()
         };
+        let listener = PeerUrl {
+            port: 12,
+            ..http.clone()
+        };
         state.set_peers(vec![
+            http.clone(),
+            keyed.clone(),
+            empty.clone(),
+            unknown.clone(),
+            listener.clone(),
+        ]);
+        state.set_selective_peers(vec![
             http.clone(),
             keyed.clone(),
             empty.clone(),
@@ -749,7 +748,9 @@ streams:
                 payload: serde_json::Value::Null,
             })
             .collect();
-        let chunk = RelayChunk::new(&state, &events, Some(&manifest));
+        state.set_manifest(manifest);
+        let routing = state.relay_routing();
+        let chunk = RelayChunk::new(&state, &events, &routing);
         let decode = |peer| {
             let body = chunk.body_for(peer).unwrap();
             ciborium::from_reader::<RelayBatch, _>(body.as_ref())
@@ -763,6 +764,7 @@ streams:
         assert_eq!(decode(&empty), events[2..]);
         assert_eq!(decode(&http), events);
         assert_eq!(decode(&unknown), events);
+        assert_eq!(decode(&listener), [events[2].clone()]);
         assert_eq!(state.metrics().relay_events_skipped.get(), 3);
         assert_eq!(
             chunk.body_for(&http).unwrap().as_ptr(),

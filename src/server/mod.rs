@@ -5,6 +5,7 @@ pub mod ws;
 
 use self::metrics::Metrics;
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,23 @@ impl CachedPeerInterest {
     }
 }
 
+#[derive(Clone, Default)]
+struct RelayRouting {
+    peers: Arc<Vec<PeerUrl>>,
+    selective_streams: BTreeSet<String>,
+    // Static discovery can narrow the destinations of opted-in streams.
+    // None means every peer is eligible for both modes.
+    selective_peers: Option<HashSet<PeerUrl>>,
+}
+
+impl RelayRouting {
+    fn accepts_selective(&self, peer: &PeerUrl) -> bool {
+        self.selective_peers
+            .as_ref()
+            .map_or(true, |peers| peers.contains(peer))
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
@@ -54,10 +72,8 @@ struct Inner {
     // borrow() read on the dispatch/subscribe path and a change signal
     // connections subscribe to for re-validation.
     manifest_tx: watch::Sender<Option<Arc<Manifest>>>,
-    // Discovered peer set, refreshed by the discovery task. Same
-    // watch pattern as the manifest: cheap borrow() on the relay path,
-    // single writer (the refresh task / tests via set_peers).
-    peers_tx: watch::Sender<Arc<Vec<PeerUrl>>>,
+    // Each send takes one snapshot of membership and manifest opt-ins.
+    routing: watch::Sender<Arc<RelayRouting>>,
     // Latest valid aggregate interest advertised by each peer, keyed
     // by peer URL. A missing entry means unknown and therefore
     // fail-open broadcast on selective streams.
@@ -73,7 +89,7 @@ struct Inner {
     // `handshake_verifier` is `None` — issuer XOR handshake).
     oidc_verifier: Option<OidcVerifier>,
     // Cached OIDC JWKS, refreshed by `spawn_oidc_jwks_refresher`. Same
-    // watch pattern as `peers_tx`: cheap borrow() on the validate path,
+    // watch pattern as the manifest: cheap borrow() on the validate path,
     // single writer (the refresher / tests via set_jwks). Empty until
     // the first successful fetch (OIDC disabled ⇒ stays empty, inert).
     jwks_tx: watch::Sender<Arc<JwkSet>>,
@@ -131,7 +147,7 @@ impl AppState {
         };
         let oidc_verifier = config.oidc.as_ref().map(OidcVerifier::from_config);
         let (manifest_tx, _) = watch::channel(None);
-        let (peers_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (routing, _) = watch::channel(Arc::default());
         let (jwks_tx, _) = watch::channel(Arc::new(JwkSet { keys: Vec::new() }));
         let (relay_tx, relay_rx) = if config.peers.relay_enabled && config.relay_coalesce_ms > 0 {
             let (tx, rx) = tokio::sync::mpsc::channel(config.relay_queue_depth.max(1));
@@ -169,7 +185,7 @@ impl AppState {
             inner: Arc::new(Inner {
                 config,
                 manifest_tx,
-                peers_tx,
+                routing,
                 peer_interests: DashMap::new(),
                 relay_client,
                 interest_client,
@@ -229,12 +245,22 @@ impl AppState {
     }
 
     /// Install/replace the manifest. Called once at startup and again on
-    /// each successful SIGHUP reload. `send_replace` never errors even with
-    /// no receivers.
+    /// each successful SIGHUP reload.
     pub fn set_manifest(&self, manifest: Manifest) {
-        self.inner
-            .manifest_tx
-            .send_replace(Some(Arc::new(manifest)));
+        self.inner.manifest_tx.send_modify(|current| {
+            if self.interest_client().is_some() {
+                let streams = manifest
+                    .streams
+                    .iter()
+                    .filter(|stream| stream.selective_relay)
+                    .map(|stream| stream.name.clone())
+                    .collect();
+                self.inner.routing.send_modify(|routing| {
+                    Arc::make_mut(routing).selective_streams = streams;
+                });
+            }
+            *current = Some(Arc::new(manifest));
+        });
     }
 
     /// A receiver connections `select!` on to re-validate their
@@ -246,14 +272,18 @@ impl AppState {
     /// Current peer-set snapshot. Cheap `Arc` clone, independent of a
     /// concurrent discovery refresh.
     pub fn peers(&self) -> Arc<Vec<PeerUrl>> {
-        self.inner.peers_tx.borrow().clone()
+        self.inner.routing.borrow().peers.clone()
     }
 
     /// Replace the peer set (discovery refresh task, or tests). Also
     /// publishes the `wss_mux_peers_known` gauge so it tracks the live
     /// set from a single place.
     pub fn set_peers(&self, peers: Vec<PeerUrl>) {
-        self.inner.peers_tx.send_modify(|current| {
+        self.set_relay_peers(peers, None);
+    }
+
+    fn set_relay_peers(&self, peers: Vec<PeerUrl>, selective_peers: Option<HashSet<PeerUrl>>) {
+        self.inner.routing.send_modify(|current| {
             if !self.inner.peer_interests.is_empty() {
                 let live: std::collections::HashSet<_> = peers.iter().collect();
                 self.inner
@@ -261,7 +291,19 @@ impl AppState {
                     .retain(|peer, _| live.contains(peer));
             }
             self.inner.metrics.peers_known.set(peers.len() as i64);
-            *current = Arc::new(peers);
+            let routing = Arc::make_mut(current);
+            routing.peers = Arc::new(peers);
+            routing.selective_peers = selective_peers;
+        });
+    }
+
+    fn relay_routing(&self) -> Arc<RelayRouting> {
+        self.inner.routing.borrow().clone()
+    }
+
+    fn set_selective_peers(&self, peers: Vec<PeerUrl>) {
+        self.inner.routing.send_modify(|routing| {
+            Arc::make_mut(routing).selective_peers = Some(peers.into_iter().collect());
         });
     }
 
@@ -283,8 +325,8 @@ impl AppState {
             };
             // Discovery may have removed the peer during the request. Hold
             // the membership read lock through insertion, paired with set_peers.
-            let peers = self.inner.peers_tx.borrow();
-            if peers.contains(peer) {
+            let routing = self.inner.routing.borrow();
+            if routing.peers.contains(peer) && routing.accepts_selective(peer) {
                 self.inner
                     .peer_interests
                     .insert(peer.clone(), Arc::new(entry));

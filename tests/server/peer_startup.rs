@@ -26,7 +26,7 @@ fn manifest(selective: bool) -> Manifest {
 async fn broadcast_static_membership_preserves_same_port_hostnames() {
     let state = AppState::new(static_config());
     state.set_manifest(manifest(false));
-    spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
     tokio::task::yield_now().await;
     assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
 }
@@ -37,7 +37,7 @@ async fn selective_stream_without_interest_token_keeps_static_broadcast_membersh
     config.peer_interest_auth_token = None;
     let state = AppState::new(config);
     state.set_manifest(manifest(true));
-    spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
     tokio::task::yield_now().await;
     assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
 }
@@ -62,14 +62,16 @@ async fn broadcast_reaches_static_ip_before_selective_discovery_runs() {
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local.local_addr().unwrap();
     let mut config = static_config();
     config.peers.static_peers =
-        parse_static_peers(&format!("127.0.0.1:{port},localhost:8080")).unwrap();
+        parse_static_peers(&format!("127.0.0.1:{port},localhost:{}", local_addr.port())).unwrap();
     let state = AppState::new(config);
     state.set_manifest(manifest(true));
 
     // This push occurs before the single-threaded runtime can poll discovery.
-    spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    let _refresher = spawn_peer_refresher(state.clone(), local_addr);
     let batch = RelayBatch {
         events: vec![EventEnvelope {
             stream: "broadcast".into(),
