@@ -18,7 +18,7 @@ fn static_config() -> Config {
 }
 
 fn manifest(selective: bool) -> Manifest {
-    let yaml = format!("version: 1\nstreams:\n  - stream: s\n    subscribe: [member]\n    selective_relay: {selective}\n");
+    let yaml = format!("version: 1\nstreams:\n  - stream: s\n    subscribe: [member]\n    selective_relay: {selective}\n  - stream: broadcast\n    subscribe: [member]\n");
     Manifest::from_str(&yaml, Path::new("test.yaml")).unwrap()
 }
 
@@ -43,21 +43,43 @@ async fn selective_stream_without_interest_token_keeps_static_broadcast_membersh
 }
 
 #[tokio::test]
-async fn selective_startup_schedules_static_dns_without_waiting_for_membership() {
-    let config = static_config();
-    let expected = config.peers.static_peers[1].clone();
+async fn broadcast_reaches_static_ip_before_selective_discovery_runs() {
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::{spawn_relay, RelayBatch};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let app = axum::Router::new().route(
+        "/internal/relay",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                tx.send(batch).await.unwrap();
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = static_config();
+    config.peers.static_peers =
+        parse_static_peers(&format!("127.0.0.1:{port},localhost:8080")).unwrap();
     let state = AppState::new(config);
     state.set_manifest(manifest(true));
 
-    // On this single-threaded runtime the worker can run only after we yield.
+    // This push occurs before the single-threaded runtime can poll discovery.
     spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
-    assert!(state.peers().is_empty());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while state.peers().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("startup must schedule discovery independently of serving");
-    assert_eq!(state.peers().as_slice(), [expected]);
+    let batch = RelayBatch {
+        events: vec![EventEnvelope {
+            stream: "broadcast".into(),
+            key: None,
+            payload: "first push".into(),
+        }],
+    };
+    spawn_relay(&state, batch.clone());
+    let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("the first broadcast push must reach the static IP peer");
+    assert_eq!(received, Some(batch));
 }

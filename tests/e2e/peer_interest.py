@@ -137,17 +137,17 @@ def request(port, path, event=None):
         conn.close()
 
 
-def wait_metric(port, name):
+def wait_metric(port, name, minimum=1):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         try:
             for line in request(port, "/metrics").splitlines():
-                if line.startswith(name + " ") and float(line.split()[-1]) >= 1:
+                if line.startswith(name + " ") and float(line.split()[-1]) >= minimum:
                     return
         except ConnectionRefusedError:
             pass
         time.sleep(0.02)
-    raise AssertionError(f"{name} did not increase")
+    raise AssertionError(f"{name} did not reach {minimum}")
 
 
 def run(binary, directory, peer, coalesce_ms, tls):
@@ -180,8 +180,8 @@ def run(binary, directory, peer, coalesce_ms, tls):
             manifest.write_text(stream + "    selective_relay: true\n")
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
-            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
-                "selective membership must exclude the listener and retain the TLS peer"
+            assert "wss_mux_peers_known 2" in request(port, "/metrics").splitlines(), (
+                "opting in messages must preserve both peers for broadcast"
             )
             check_receiver(directory, port, tls)
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
@@ -197,6 +197,9 @@ def run(binary, directory, peer, coalesce_ms, tls):
                 received += peer.relayed.get(timeout=3)
             assert b"unwanted" not in received
             assert 0 <= received.find(b"wanted-key") < received.find(b"wanted-broadcast")
+            # The configured loopback peer receives only the broadcast event.
+            wait_metric(port, "wss_mux_relay_events_unwanted_total")
+            assert "wss_mux_relay_events_unwanted_total 1" in request(port, "/metrics").splitlines()
             assert "wss_mux_relay_events_skipped_total 2" in request(port, "/metrics").splitlines()
             peer.redirect.set()
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
@@ -205,10 +208,10 @@ def run(binary, directory, peer, coalesce_ms, tls):
             assert not peer.followed_redirect.is_set()
             manifest.write_text(stream)
             server.send_signal(signal.SIGHUP)
-            deadline = time.monotonic() + 6
-            while "wss_mux_peers_known 2" not in request(port, "/metrics").splitlines():
-                assert time.monotonic() < deadline, "broadcast reload must restore both peers"
-                time.sleep(0.02)
+            wait_metric(port, 'wss_mux_manifest_reloads_total{result="ok"}', 2)
+            request(port, "/events", event)
+            assert b"unwanted" in peer.relayed.get(timeout=3)
+            wait_metric(port, "wss_mux_relay_events_unwanted_total", 2)
         finally:
             server.terminate()
 
