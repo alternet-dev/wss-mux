@@ -11,8 +11,8 @@ use wss_mux::server::AppState;
 
 use crate::common::{
     connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
-    spawn_server, test_config, test_state, test_state_with_manifest, Ws, PEER_INTEREST_TOKEN,
-    PUSH_TOKEN,
+    spawn_server, spawn_server_on, test_config, test_state, test_state_with_manifest, Ws,
+    PEER_INTEREST_TOKEN, PUSH_TOKEN,
 };
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
@@ -224,6 +224,50 @@ async fn relay_receive_without_manifest_returns_503() {
 }
 
 #[tokio::test]
+async fn interest_requires_a_loopback_backend_and_https_proxy() {
+    let state = selective_state();
+    state
+        .registry()
+        .subscribe("chat_messages", 1, "sub".into(), Some("room-42".into()));
+    let http = reqwest::Client::new();
+    let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
+    for (bind, forwarded_schemes) in [
+        ("127.0.0.1:0", vec![]),
+        ("127.0.0.1:0", vec!["http"]),
+        ("127.0.0.1:0", vec!["https", "http"]),
+        ("0.0.0.0:0", vec!["https"]),
+    ] {
+        let addr = spawn_server_on(state.clone(), bind).await;
+        let mut request = http
+            .post(format!(
+                "http://127.0.0.1:{}/internal/interest",
+                addr.port()
+            ))
+            .bearer_auth(PEER_INTEREST_TOKEN)
+            .body(body.clone());
+        for scheme in forwarded_schemes {
+            request = request.header("X-Forwarded-Proto", scheme);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "listener {bind}"
+        );
+    }
+}
+
+#[test]
+fn embedded_interest_token_uses_the_environment_normalization() {
+    for (value, expected) in [("", None), ("  \t", None), (" fleet ", Some("fleet"))] {
+        let mut config = test_config();
+        config.peer_interest_auth_token = Some(value.into());
+        let state = AppState::try_new(config).unwrap();
+        assert_eq!(state.config().peer_interest_auth_token.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
 async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
     let state = selective_state();
     let addr = spawn_server(state.clone()).await;
@@ -247,6 +291,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
     let http = reqwest::Client::new();
     let unauthorized = http
         .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
         .body(body.clone())
         .send()
         .await
@@ -255,6 +300,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
 
     let producer_token = http
         .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
         .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
         .body(body.clone())
         .send()
@@ -264,6 +310,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
 
     let response = http
         .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
         .header("Authorization", format!("Bearer {PEER_INTEREST_TOKEN}"))
         .header("Content-Type", "application/cbor")
         .body(body)
@@ -379,6 +426,7 @@ async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
     let addr = spawn_server(state).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
         .bearer_auth(PEER_INTEREST_TOKEN)
         .body(cbor_batch(
             &serde_json::json!({"streams": ["broadcast", "chat_messages", "unknown"]}),

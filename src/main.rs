@@ -342,3 +342,7 @@ mod tests {
         assert_eq!(peer_refresh_interval(&peer_cfg), None);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/server/peer_startup.rs"]
+mod peer_startup;
