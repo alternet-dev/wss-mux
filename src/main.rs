@@ -6,7 +6,8 @@ use tokio::signal::unix::{signal, SignalKind};
 use wss_mux::config::Config;
 use wss_mux::manifest::Manifest;
 use wss_mux::server::metrics::{ReloadResult, ReloadResultLabel};
-use wss_mux::server::{build_app, AppState};
+use wss_mux::server::relay::spawn_peer_refresher;
+use wss_mux::server::{serve, AppState};
 
 fn main() -> ExitCode {
     // Subcommands run synchronously and exit; the async server runtime
@@ -92,43 +93,17 @@ async fn try_serve() -> anyhow::Result<()> {
     let state = AppState::try_new(config)?;
     state.set_manifest(manifest);
 
+    let listener = TcpListener::bind(state.config().listen_addr).await?;
     spawn_sighup_reloader(state.clone());
-    spawn_peer_refresher(state.clone());
+    let _refresher = spawn_peer_refresher(state.clone(), listener.local_addr()?);
     spawn_oidc_jwks_refresher(state.clone());
     spawn_ws_publish_idle_sweeper(state.clone());
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
 
-    let listener = TcpListener::bind(state.config().listen_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "wss-mux listening");
 
-    axum::serve(listener, build_app(state)).await?;
+    serve(listener, state).await?;
     Ok(())
-}
-
-/// Keep the peer set fresh. Membership is polled (not per-relay
-/// delivery): re-resolve discovery every `WSS_MUX_PEER_DNS_REFRESH_SECS`
-/// so scale-up/down propagates within a tight window. A static
-/// `WSS_MUX_PEERS` fleet is fixed — set once, never polled. Relay
-/// disabled (`WSS_MUX_PEER_RELAY=off`) ⇒ task not spawned, no DNS query.
-fn spawn_peer_refresher(state: AppState) {
-    let peer_cfg = state.config().peers.clone();
-    if !peer_cfg.relay_enabled {
-        tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
-        return;
-    }
-    let self_port = state.config().listen_addr.port();
-    tokio::spawn(async move {
-        loop {
-            let peers = wss_mux::peers::discover(&peer_cfg, self_port).await;
-            let count = peers.len();
-            state.set_peers(peers);
-            tracing::debug!(peers = count, "peer set refreshed");
-            if !peer_cfg.static_peers.is_empty() {
-                return; // fixed fleet — no polling
-            }
-            tokio::time::sleep(peer_cfg.dns_refresh).await;
-        }
-    });
 }
 
 /// Periodically drop idle per-source publish buckets so the keyed
@@ -242,3 +217,57 @@ fn spawn_sighup_reloader(state: AppState) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wss_mux::peers::{PeerUrl, Scheme};
+
+    #[tokio::test(start_paused = true)]
+    async fn static_membership_is_published_once_for_broadcast_streams() {
+        let mut config = Config::new(
+            "push".into(),
+            wss_mux::config::HandshakeKeyConfig {
+                hs256_secret: Some("key".into()),
+                ed25519_public_pem: None,
+            },
+            "test.yaml".into(),
+        );
+        config.peers.static_peers.push(PeerUrl {
+            scheme: Scheme::Https,
+            host: "peer.invalid".into(),
+            port: 8443,
+        });
+        config.peer_interest_auth_token = Some("interest".into());
+        let interval = config.peers.dns_refresh;
+        let state = AppState::new(config);
+        state.set_manifest(
+            Manifest::from_str(
+                "version: 1\nstreams:\n  - stream: s\n    subscribe: [member]\n",
+                Path::new("test.yaml"),
+            )
+            .unwrap(),
+        );
+        let _refresher = spawn_peer_refresher(state.clone(), state.config().listen_addr);
+        tokio::task::yield_now().await;
+        let initial = state.peers();
+        assert_eq!(initial.len(), 1);
+        tokio::time::advance(interval * 2).await;
+        tokio::task::yield_now().await;
+        assert!(std::sync::Arc::ptr_eq(&initial, &state.peers()));
+        assert_eq!(
+            state
+                .metrics()
+                .relay_interest_refresh
+                .get_or_create(&ReloadResultLabel {
+                    result: ReloadResult::Error
+                })
+                .get(),
+            0
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/server/peer_startup.rs"]
+mod peer_startup;

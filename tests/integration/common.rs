@@ -12,9 +12,10 @@ use wss_mux::auth::Claims;
 use wss_mux::config::Config;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
-use wss_mux::server::{build_app, AppState};
+use wss_mux::server::{serve, AppState};
 
 pub const PUSH_TOKEN: &str = "test-push-token";
+pub const PEER_INTEREST_TOKEN: &str = "test-peer-interest-token";
 pub const SIGNING_KEY: &str = "test-signing-key";
 
 // Deterministic Ed25519 test keypair (PKCS8 / SPKI PEM), matching the
@@ -37,6 +38,7 @@ pub fn test_config() -> Config {
         },
         "test.yaml".into(),
     );
+    c.peer_interest_auth_token = Some(PEER_INTEREST_TOKEN.into());
     c.inbound_rate_per_sec = 0;
     c.inbound_burst = 0;
     c
@@ -53,10 +55,14 @@ pub fn test_state_with_manifest() -> AppState {
 }
 
 pub async fn spawn_server(state: AppState) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spawn_server_on(state, "127.0.0.1:0").await
+}
+
+pub async fn spawn_server_on(state: AppState, bind: &str) -> SocketAddr {
+    let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, build_app(state)).await.unwrap();
+        serve(listener, state).await.unwrap();
     });
     addr
 }

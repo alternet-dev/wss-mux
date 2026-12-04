@@ -69,3 +69,23 @@ moves.
 No `jq` or `python` dependency — `mint_token.sh` builds the JWT with
 just `openssl` so the harness runs on a vanilla GitHub Actions runner
 and most laptop setups without extra installs.
+
+## Peer interest over TLS
+
+The peer-interest test configures the server with its own listener and a
+loopback HTTPS peer. It checks the configured static list at broadcast startup,
+enables selective relay via SIGHUP, and sends a
+batch with matching keys, unmatched keys, and a broadcast
+stream. It checks that the configured listener still receives broadcast
+events and that only the remote peer receives selective events. It verifies
+delivery order and the return to broadcast after an
+interest redirect, with coalescing both off and on. A TLS proxy also queries
+the running receiver for an active SSE subscription's exact key and checks
+that the producer credential receives 401. A second SIGHUP disables selective
+relay and verifies both peers receive the previously selective stream.
+The test uses Python 3 and OpenSSL.
+
+```bash
+cargo build --release --bin wss-mux
+python3 tests/e2e/peer_interest.py "${CARGO_TARGET_DIR:-target}/release/wss-mux"
+```

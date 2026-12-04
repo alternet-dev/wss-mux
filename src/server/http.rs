@@ -1,10 +1,11 @@
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,7 @@ use crate::connection::{outbound_channel, ConnId, Outbound, OutboundRx};
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{EnvelopePaths, EventEnvelope, ServerFrame};
 use crate::server::metrics::{RejectReason, RejectReasonLabel};
-use crate::server::relay::{spawn_relay, RelayBatch};
+use crate::server::relay::{spawn_relay, InterestRequest, InterestSnapshot, RelayBatch};
 use crate::server::AppState;
 
 const PRODUCER_ID_HEADER: &str = "x-producer-id";
@@ -277,6 +278,49 @@ pub async fn relay_receive(
 
     accept_events(&state, batch.events, HttpEventSource::Peer)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Advertise aggregate local subscription interest for the requested
+/// streams. This read surface has a dedicated peer credential because
+/// the producer token authorizes writes but must not enumerate keys.
+pub(super) async fn relay_interest(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    // This route is mounted only on a loopback bind. The local TLS proxy
+    // must overwrite the scheme on every request it forwards.
+    let mut schemes = headers.get_all("x-forwarded-proto").iter();
+    if !remote.ip().to_canonical().is_loopback()
+        || !matches!(schemes.next(), Some(scheme) if scheme == "https")
+        || schemes.next().is_some()
+    {
+        return Err((StatusCode::NOT_FOUND, "not found"));
+    }
+    let token = state.config().peer_interest_auth_token.as_deref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "peer interest authentication is not configured",
+    ))?;
+    authenticate(&headers, token)?;
+    let request: InterestRequest = ciborium::from_reader(body.as_ref())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid CBOR interest request"))?;
+    let manifest = state
+        .manifest()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "manifest unavailable"))?;
+    let snapshot = InterestSnapshot::from_registry(state.registry(), &manifest, &request.streams);
+    let mut response = Vec::new();
+    ciborium::into_writer(&snapshot, &mut response).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "interest encoding failed",
+        )
+    })?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/cbor")],
+        response,
+    ))
 }
 
 /// `GET /events/:stream` — read events from a single stream as a

@@ -568,6 +568,62 @@ streams:
   staleness is worse than a gap, set `0` where dropping is never
   acceptable and you accept the memory tradeoff.
 
+### Per-stream selective relay
+
+A multi-instance deployment normally relays every producer event to
+every discovered peer. A stream whose subscribers are sparse across the
+fleet can opt into aggregate peer-interest filtering:
+
+```yaml
+version: 1
+streams:
+  - stream: tenant_events
+    subscribe: [tenant:*]
+    selective_relay: true
+```
+
+Absent or `false` keeps unconditional broadcast. Do not enable this
+automatically: first measure a sustained high
+`wss_mux_relay_events_unwanted_total` / `wss_mux_relay_events_relayed_total`
+ratio in the aggregate fleet workload, then use a representative load test,
+application knowledge, or external per-stream telemetry to choose a stream.
+The built-in counters are unlabeled. A new subscription can miss events
+until the next interest refresh completes. The delay includes the configured
+sleep between rounds and the time spent requesting advertisements. A removed
+subscription can cause temporary extra relay traffic. Missing interest data
+fails open to broadcast.
+Selective filtering requires HTTPS peer URLs and a fleet-shared
+`WSS_MUX_PEER_INTEREST_AUTH_TOKEN`, separate from the producer push token;
+an unset or blank token leaves peers on broadcast. To serve advertisements
+from a Rust embedder, use `wss_mux::server::serve(listener, state)` on a
+loopback listener behind the local TLS terminator.
+
+When embedding, call the binary's discovery worker before serving to use
+the same membership and outbound interest refresh behavior:
+
+```rust
+let worker = wss_mux::server::relay::spawn_peer_refresher(state.clone(), listener.local_addr()?);
+let result = wss_mux::server::serve(listener, state).await;
+if let Some(task) = worker {
+    task.abort();
+}
+result?;
+```
+
+For a fixed fleet the worker publishes every configured URL for broadcast
+immediately. It excludes the bound listener from selective streams when it
+checks same-port addresses. A manifest reload updates which streams use
+that selection.
+
+If you manage membership yourself, publish the destinations for all streams
+with `state.set_peers(peers)`. Run
+`wss_mux::server::relay::refresh_peer_interests(&state).await` after peer
+or manifest changes. While selective relay is enabled, repeat it after
+each `state.config().peers.dns_refresh` interval. Await each refresh before
+scheduling the next.
+The complete selection and operations model is in
+[docs/operations.md](operations.md#selective-relay-opt-in).
+
 ## Client SDKs
 
 The repo ships two first-party clients that hide the wire protocol
@@ -672,8 +728,8 @@ producer still pushes each event **once**, to any single instance:
 that instance dispatches to its own subscribers and relays the event
 to its discovered peers, so clients on every instance see it. This is
 **peer-relay** — built in, no producer-side broadcast, no external
-infrastructure. The producer contract is identical to the
-single-instance case.
+infrastructure. Streams may opt into selective peer relay as described
+above; the producer contract is identical to the single-instance case.
 
 Running a fleet is therefore an operations concern, not an embedding
 one. [docs/operations.md](operations.md) covers it end to end:

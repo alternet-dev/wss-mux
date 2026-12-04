@@ -1,0 +1,87 @@
+use super::*;
+use std::time::Duration;
+use wss_mux::config::HandshakeKeyConfig;
+use wss_mux::peers::parse_static_peers;
+
+fn static_config() -> Config {
+    let mut config = Config::new(
+        "push".into(),
+        HandshakeKeyConfig {
+            hs256_secret: Some("key".into()),
+            ed25519_public_pem: None,
+        },
+        "test.yaml".into(),
+    );
+    config.peers.static_peers = parse_static_peers("localhost:8080,127.0.0.2:8080").unwrap();
+    config.peer_interest_auth_token = Some("interest".into());
+    config
+}
+
+fn manifest(selective: bool) -> Manifest {
+    let yaml = format!("version: 1\nstreams:\n  - stream: s\n    subscribe: [member]\n    selective_relay: {selective}\n  - stream: broadcast\n    subscribe: [member]\n");
+    Manifest::from_str(&yaml, Path::new("test.yaml")).unwrap()
+}
+
+#[tokio::test]
+async fn broadcast_static_membership_preserves_same_port_hostnames() {
+    let state = AppState::new(static_config());
+    state.set_manifest(manifest(false));
+    let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    tokio::task::yield_now().await;
+    assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+}
+
+#[tokio::test]
+async fn selective_stream_without_interest_token_keeps_static_broadcast_membership() {
+    let mut config = static_config();
+    config.peer_interest_auth_token = None;
+    let state = AppState::new(config);
+    state.set_manifest(manifest(true));
+    let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    tokio::task::yield_now().await;
+    assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+}
+
+#[tokio::test]
+async fn broadcast_reaches_static_ip_before_selective_discovery_runs() {
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::{spawn_relay, RelayBatch};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let app = axum::Router::new().route(
+        "/internal/relay",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                tx.send(batch).await.unwrap();
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local.local_addr().unwrap();
+    let mut config = static_config();
+    config.peers.static_peers =
+        parse_static_peers(&format!("127.0.0.1:{port},localhost:{}", local_addr.port())).unwrap();
+    let state = AppState::new(config);
+    state.set_manifest(manifest(true));
+
+    // This push occurs before the single-threaded runtime can poll discovery.
+    let _refresher = spawn_peer_refresher(state.clone(), local_addr);
+    let batch = RelayBatch {
+        events: vec![EventEnvelope {
+            stream: "broadcast".into(),
+            key: None,
+            payload: "first push".into(),
+        }],
+    };
+    spawn_relay(&state, batch.clone());
+    let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("the first broadcast push must reach the static IP peer");
+    assert_eq!(received, Some(batch));
+}

@@ -4,11 +4,15 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
+use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
+use wss_mux::server::relay::refresh_peer_interests;
+use wss_mux::server::AppState;
 
 use crate::common::{
-    connect_ws, poll_metrics_for, poll_until, recv_event, send_frame, sign_token, spawn_server,
-    test_state, test_state_with_manifest, Ws, PUSH_TOKEN,
+    connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
+    spawn_server, spawn_server_on, test_config, test_state, test_state_with_manifest, Ws,
+    PEER_INTEREST_TOKEN, PUSH_TOKEN,
 };
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
@@ -55,6 +59,24 @@ fn cbor_batch(value: &serde_json::Value) -> Vec<u8> {
     let mut buf = Vec::new();
     ciborium::into_writer(value, &mut buf).expect("cbor encode");
     buf
+}
+
+fn selective_state() -> AppState {
+    let state = test_state();
+    state.set_manifest(
+        Manifest::from_str(
+            r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    selective_relay: true
+"#,
+            std::path::Path::new("test.yaml"),
+        )
+        .expect("selective manifest"),
+    );
+    state
 }
 
 #[tokio::test]
@@ -201,6 +223,248 @@ async fn relay_receive_without_manifest_returns_503() {
     assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 }
 
+#[tokio::test]
+async fn interest_requires_a_loopback_backend_and_https_proxy() {
+    let state = selective_state();
+    state
+        .registry()
+        .subscribe("chat_messages", 1, "sub".into(), Some("room-42".into()));
+    let http = reqwest::Client::new();
+    let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
+    for (bind, forwarded_schemes) in [
+        ("127.0.0.1:0", vec![]),
+        ("127.0.0.1:0", vec!["http"]),
+        ("127.0.0.1:0", vec!["https", "http"]),
+        ("0.0.0.0:0", vec!["https"]),
+    ] {
+        let addr = spawn_server_on(state.clone(), bind).await;
+        let mut request = http
+            .post(format!(
+                "http://127.0.0.1:{}/internal/interest",
+                addr.port()
+            ))
+            .bearer_auth(PEER_INTEREST_TOKEN)
+            .body(body.clone());
+        for scheme in forwarded_schemes {
+            request = request.header("X-Forwarded-Proto", scheme);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "listener {bind}"
+        );
+    }
+}
+
+#[test]
+fn embedded_interest_token_uses_the_environment_normalization() {
+    for (value, expected) in [("", None), ("  \t", None), (" fleet ", Some("fleet"))] {
+        let mut config = test_config();
+        config.peer_interest_auth_token = Some(value.into());
+        let state = AppState::try_new(config).unwrap();
+        assert_eq!(state.config().peer_interest_auth_token.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
+    let state = selective_state();
+    let addr = spawn_server(state.clone()).await;
+    let client = subscribe(addr).await;
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            state.registry().binding_count("chat_messages") == 1
+        })
+        .await,
+        "subscription did not register"
+    );
+
+    let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
+    let http = reqwest::Client::new();
+    let unauthorized = http
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .body(body.clone())
+        .send()
+        .await
+        .expect("interest request");
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let producer_token = http
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
+        .body(body.clone())
+        .send()
+        .await
+        .expect("interest request with producer token");
+    assert_eq!(producer_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let response = http
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .header("Authorization", format!("Bearer {PEER_INTEREST_TOKEN}"))
+        .header("Content-Type", "application/cbor")
+        .body(body)
+        .send()
+        .await
+        .expect("interest request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/cbor")
+    );
+    let bytes = response.bytes().await.expect("interest body");
+    let snapshot: serde_json::Value =
+        ciborium::from_reader(bytes.as_ref()).expect("decode interest response");
+    assert_eq!(
+        snapshot,
+        serde_json::json!({"streams": [
+            {"stream": "chat_messages", "all_keys": false, "keys": ["room-42"]}
+        ]})
+    );
+
+    drop(client);
+}
+
+#[test]
+fn producer_and_interest_credentials_must_be_distinct() {
+    let mut config = test_config();
+    config.peer_interest_auth_token = Some(config.push_auth_token.clone());
+    assert!(
+        AppState::try_new(config).is_err(),
+        "accepted a shared producer and interest token"
+    );
+}
+
+#[test]
+fn padded_interest_credentials_are_rejected_at_startup() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .env_clear()
+        .env("WSS_MUX_PUSH_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_HANDSHAKE_SIGNING_KEY", "test-key")
+        .env("WSS_MUX_STREAMS_MANIFEST_PATH", "missing-test-manifest")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must differ"),
+        "expected credential validation before manifest loading"
+    );
+
+    let mut config = test_config();
+    config.push_auth_token = " shared ".into();
+    config.peer_interest_auth_token = Some("shared".into());
+    assert!(AppState::try_new(config).is_err());
+}
+
+#[tokio::test]
+async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
+    use wss_mux::peers::{discover_with, parse_static_peers};
+
+    let mut config = test_config().peers;
+    config.static_peers = parse_static_peers(
+        "http://127.0.0.1:8080,http://localhost:8080,https://localhost:8443,http://192.0.2.4:8080",
+    )
+    .unwrap();
+    let listener: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let peers = discover_with(
+        &config,
+        listener,
+        || None,
+        |ip| ip.is_loopback().then_some(ip),
+    )
+    .await;
+    assert_eq!(peers, config.static_peers[2..]);
+}
+
+#[tokio::test]
+async fn port_only_discovery_preserves_configured_peers_when_bind_ip_is_unknown() {
+    use wss_mux::peers::{discover_with, parse_static_peers};
+
+    let mut config = test_config().peers;
+    config.static_peers = parse_static_peers("127.0.0.2:8080").unwrap();
+    let peers = discover_with(&config, 8080, || None, Some).await;
+    assert_eq!(peers, config.static_peers);
+}
+
+#[tokio::test]
+async fn specific_bind_keeps_other_listener_addresses_on_the_same_port() {
+    use wss_mux::peers::{discover, discover_with, parse_static_peers};
+
+    let mut config = test_config().peers;
+    config.static_peers = parse_static_peers(
+        "127.0.0.1:8080,http://[::ffff:127.0.0.1]:8080,127.0.0.2:8080,https://localhost:8443",
+    )
+    .unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let expected = &config.static_peers[2..];
+    assert_eq!(discover(&config, listener).await, expected);
+    assert_eq!(
+        discover_with(&config, listener, || None, Some).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn interest_refresh_skips_plaintext_peers() {
+    let state = selective_state();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = peer(listener.local_addr().unwrap());
+    state.set_peers(vec![peer]);
+    // The interest client must skip HTTP before it opens a connection.
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("interest refresh connected to an HTTP peer: {result:?}"),
+        () = refresh_peer_interests(&state) => {}
+    }
+}
+
+#[tokio::test]
+async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
+    let state = selective_state();
+    let mut manifest = (*state.manifest().unwrap()).clone();
+    let mut broadcast = sample_manifest().streams.remove(0);
+    broadcast.name = "broadcast".into();
+    manifest.streams.push(broadcast);
+    state.set_manifest(manifest);
+    for stream in ["chat_messages", "broadcast"] {
+        state
+            .registry()
+            .subscribe(stream, 1, "sub".into(), Some("room-42".into()));
+    }
+    let addr = spawn_server(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(
+            &serde_json::json!({"streams": ["broadcast", "chat_messages", "unknown"]}),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bytes = response.bytes().await.unwrap();
+    let snapshot: serde_json::Value = ciborium::from_reader(bytes.as_ref()).unwrap();
+    let streams = snapshot["streams"].as_array().unwrap();
+    for name in ["broadcast", "unknown"] {
+        assert!(
+            streams.contains(&serde_json::json!({"stream": name, "all_keys": true, "keys": []})),
+            "expected wildcard for {name}"
+        );
+    }
+    assert!(streams.contains(&serde_json::json!({
+        "stream": "chat_messages", "all_keys": false, "keys": ["room-42"]
+    })));
+}
+
 // ---- Outbound relay (the keystone) ------------------------------
 
 async fn subscribe(addr: SocketAddr) -> Ws {
@@ -270,6 +534,41 @@ async fn producer_push_relays_to_peer_instance() {
         poll_metrics_for(addr_a, "wss_mux_relay_sent_total 1", Duration::from_secs(2)).await,
         "A should have metered exactly one successful relay"
     );
+}
+
+#[tokio::test]
+async fn selective_relay_broadcasts_to_http_peers_after_refresh() {
+    let state_a = selective_state();
+    let state_b = selective_state();
+    let addr_a = spawn_server(state_a.clone()).await;
+    let addr_b = spawn_server(state_b.clone()).await;
+    state_a.set_peers(vec![peer(addr_b)]);
+
+    // B has no subscribers at refresh time. Plaintext peers remain on broadcast.
+    refresh_peer_interests(&state_a).await;
+    let mut client_b = subscribe(addr_b).await;
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            state_b.registry().binding_count("chat_messages") == 1
+        })
+        .await,
+        "subscription on B did not register"
+    );
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr_a}/events"))
+        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
+        .json(&serde_json::json!({
+            "stream": "chat_messages", "key": "room-42", "payload": {"ok": true}
+        }))
+        .send()
+        .await
+        .expect("push");
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(matches!(
+        recv_event(&mut client_b).await,
+        ServerFrame::Event { .. }
+    ));
 }
 
 #[tokio::test]

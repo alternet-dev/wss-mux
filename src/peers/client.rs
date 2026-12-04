@@ -8,6 +8,22 @@ use crate::config::PeerConfig;
 /// optional private-CA trust, optional client-cert mutual TLS. Plain
 /// `http://` peers need none of the TLS knobs and are the default.
 pub fn build_relay_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
+    peer_client_builder(cfg)?
+        .build()
+        .context("building relay HTTP client")
+}
+
+/// Apply the interest credential's transport restrictions to every request
+/// from this client, including requests from programmatically supplied peers.
+pub(crate) fn build_interest_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
+    peer_client_builder(cfg)?
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building peer interest HTTPS client")
+}
+
+fn peer_client_builder(cfg: &PeerConfig) -> anyhow::Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder().timeout(cfg.relay_timeout);
 
     if let Some(ca) = &cfg.ca_file {
@@ -37,7 +53,7 @@ pub fn build_relay_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
         ),
     }
 
-    builder.build().context("building relay HTTP client")
+    Ok(builder)
 }
 
 #[cfg(test)]
