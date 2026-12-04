@@ -426,7 +426,7 @@ A keyless subscription or more than 4,096 distinct keys on a stream also
 produces a wildcard, bounding memory while preserving delivery.
 
 Senders refresh advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`
-(default 3 seconds). Static membership is installed once. Each round uses
+(default 3 seconds). Each round uses
 the current peer set. The interest worker sleeps for the configured interval
 after requests complete. DNS discovery runs independently. Filtering happens
 after coalescing, so peers can receive different subsets of the same batch.
@@ -464,16 +464,21 @@ explicitly. Static membership skips periodic DNS discovery.
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-Instances can share the same list of listener addresses. A background
-worker resolves same-port hostnames and excludes the instance's own bound
-address before publishing the static peer set. Local traffic and readiness
-can start while that first lookup is pending. During that window a producer
-push reaches local subscribers only. Other ports on the same host remain eligible.
-When a TLS terminator uses a different address or port, list the other
-instances' terminators on each node. Share the same `WSS_MUX_PUSH_AUTH_TOKEN`
-across the fleet. For selective filtering, use
-HTTPS peer URLs and a distinct fleet-wide `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`.
-The interest worker refreshes advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`.
+List the other instances on each node. With broadcast-only streams or no
+interest token, the binary publishes the configured list without resolving
+hostnames during discovery. Including the local listener in that list can
+deliver the same event to local subscribers twice.
+
+With a selective stream and an interest token, a background worker resolves
+same-port hostnames and excludes the bound listener. At selective startup,
+local serving can begin while that lookup is pending. Other listener
+addresses and ports remain eligible. Reloading the manifest to disable the
+last selective stream restores the configured list.
+
+Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
+list the other instances' HTTPS terminators on each node and configure a
+distinct fleet-wide `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The interest worker
+refreshes advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`.
 
 ## Why peer-relay and not Redis
 

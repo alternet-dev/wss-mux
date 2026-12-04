@@ -596,9 +596,21 @@ Selective filtering requires HTTPS peer URLs and a fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`, separate from the producer push token;
 an unset or blank token leaves peers on broadcast. To serve advertisements
 from a Rust embedder, use `wss_mux::server::serve(listener, state)` on a
-loopback listener behind the local TLS terminator. Pass `listener.local_addr()?`
-to `wss_mux::peers::discover` to exclude the bound endpoint from a static
-fleet. Passing only a port preserves the configured static list.
+loopback listener behind the local TLS terminator.
+
+The binary schedules outbound interest refreshes. When you call
+`server::serve` yourself, publish membership with `state.set_peers(peers)`
+and run `wss_mux::server::relay::refresh_peer_interests(&state).await` in a
+background task on the same `AppState`. Call it after discovery and after
+manifest changes. While selective relay is enabled, repeat it after each
+`state.config().peers.dns_refresh` interval, including for a fixed fleet.
+Await each call before scheduling the next. Until a refresh succeeds, the
+sender broadcasts to that peer.
+
+For broadcast-only static membership, pass `listener.local_addr()?.port()`
+to `wss_mux::peers::discover` to keep the configured URLs without a DNS
+lookup. Pass the full socket address when enabling selective filtering to
+exclude the bound listener.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
 

@@ -73,12 +73,14 @@ and most laptop setups without extra installs.
 ## Peer interest over TLS
 
 The peer-interest test configures the server with its own listener and a
-loopback HTTPS peer. It checks self-exclusion, enables selective relay via
-SIGHUP, and sends a batch with matching keys, unmatched keys, and a broadcast
+loopback HTTPS peer. It checks the configured static list at broadcast startup,
+enables selective relay via SIGHUP, checks listener exclusion, and sends a
+batch with matching keys, unmatched keys, and a broadcast
 stream. It verifies delivery order and the return to broadcast after an
 interest redirect, with coalescing both off and on. A TLS proxy also queries
 the running receiver for an active SSE subscription's exact key and checks
-that the producer credential receives 401. The test uses Python 3 and OpenSSL.
+that the producer credential receives 401. A second SIGHUP disables selective
+relay and restores the configured list. The test uses Python 3 and OpenSSL.
 
 ```bash
 cargo build --release --bin wss-mux
