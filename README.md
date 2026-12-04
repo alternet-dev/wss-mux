@@ -218,7 +218,8 @@ Operational notes:
   interest can opt into `selective_relay: true` in the manifest; the
   default remains unconditional broadcast. Selective filtering also
   requires HTTPS peers and a fleet-shared `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`
-  distinct from the producer token. See
+  distinct from the producer token. Each receiver runs behind a same-host
+  TLS terminator with a loopback backend. See
   [docs/operations.md](docs/operations.md#selective-relay-opt-in) for
   the data gate and staleness tradeoff.
 

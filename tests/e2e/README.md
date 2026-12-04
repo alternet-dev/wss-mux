@@ -76,7 +76,9 @@ The peer-interest test configures the server with its own listener and a
 loopback HTTPS peer. It checks self-exclusion, enables selective relay via
 SIGHUP, and sends a batch with matching keys, unmatched keys, and a broadcast
 stream. It verifies delivery order and the return to broadcast after an
-interest redirect, with coalescing both off and on. It uses Python 3 and OpenSSL.
+interest redirect, with coalescing both off and on. A TLS proxy also queries
+the running receiver for an active SSE subscription's exact key and checks
+that the producer credential receives 401. The test uses Python 3 and OpenSSL.
 
 ```bash
 cargo build --release --bin wss-mux

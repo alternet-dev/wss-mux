@@ -402,7 +402,17 @@ Configure HTTPS peer URLs in `WSS_MUX_PEERS` and set one fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The server rejects a value equal to
 `WSS_MUX_PUSH_AUTH_TOKEN` at startup. Senders skip interest requests to
 HTTP peers, including peers from DNS discovery, and broadcast to them.
-A missing or mismatched interest token also leaves the peer on broadcast.
+A missing, blank, or mismatched interest token also leaves the peer on broadcast.
+
+On each receiver, bind `WSS_MUX_LISTEN_ADDR` to a loopback endpoint such as
+`127.0.0.1:8080`. Put the TLS terminator in the same network namespace.
+Expose `POST /internal/interest` only on its HTTPS frontend. On every request
+the proxy forwards, overwrite `X-Forwarded-Proto` with the client connection's
+scheme. For example, nginx uses `proxy_set_header X-Forwarded-Proto $scheme;`.
+The receiver accepts a single `https` value from a loopback connection.
+This setup trusts processes with access to the loopback backend and keeps
+the decrypted hop on the receiver's host. A wildcard or external bind
+returns 404 for the interest route, even with the fleet bearer.
 
 ```bash
 WSS_MUX_PEER_INTEREST_AUTH_TOKEN=<separate-fleet-secret>
@@ -454,9 +464,11 @@ explicitly. Static membership skips periodic DNS discovery.
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-Instances can share the same list of listener addresses. At startup each
-instance excludes its own IP and port, including hostnames that resolve to
-the listener during that check. Other ports on the same host remain eligible.
+Instances can share the same list of listener addresses. A background
+worker resolves same-port hostnames and excludes the instance's own bound
+address before publishing the static peer set. Local traffic and readiness
+can start while that first lookup is pending. During that window a producer
+push reaches local subscribers only. Other ports on the same host remain eligible.
 When a TLS terminator uses a different address or port, list the other
 instances' terminators on each node. Share the same `WSS_MUX_PUSH_AUTH_TOKEN`
 across the fleet. For selective filtering, use
@@ -515,7 +527,7 @@ skew); `timeout` means peers are overloaded or
 | `…{reason="timeout"}` sustained | Peers overloaded; or timeout too tight | Scale out; raise `WSS_MUX_PEER_RELAY_TIMEOUT_MS` |
 | All relays fail right after enabling TLS | Bad CA / client cert path or PEM | Check `WSS_MUX_PEER_CA_FILE` / `_CLIENT_CERT` / `_KEY`; startup also logs this |
 | Brief relay-failure spike during a rollout | Terminating pods still in the peer set | Expected; resolves after a later discovery refresh removes the pod |
-| Selective stream still broadcasts to every peer | Interest endpoint unavailable/invalid, or peer running an older version; filtering fails open | Verify HTTPS peer URLs, TLS trust, matching `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` values, and opt-in on both manifests |
+| Selective stream still broadcasts to every peer | Interest endpoint unavailable/invalid, or peer running an older version; filtering fails open | Verify the HTTPS peer URL, TLS trust, loopback backend, proxy scheme header, matching interest tokens, and opt-in on both manifests |
 | Newly subscribed peer misses the first selective events | Interest advertisement has not refreshed yet | Keep this stream on unconditional broadcast if the first-event window is unacceptable; otherwise lower `WSS_MUX_PEER_DNS_REFRESH_SECS` |
 | Producer sees latency or timeouts | **Not** peer-relay — it is fire-and-forget and never blocks the producer | Look at the producer path, manifest load (`/ready`), or the client side |
 | `413` from `POST /events` | Payload exceeds the stream's `max_payload_bytes` | Raise the cap in the manifest or shrink the payload |

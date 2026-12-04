@@ -594,7 +594,11 @@ subscription can cause temporary extra relay traffic. Missing interest data
 fails open to broadcast.
 Selective filtering requires HTTPS peer URLs and a fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`, separate from the producer push token;
-without it, peers cannot read advertisements and continue broadcasting.
+an unset or blank token leaves peers on broadcast. To serve advertisements
+from a Rust embedder, use `wss_mux::server::serve(listener, state)` on a
+loopback listener behind the local TLS terminator. Pass `listener.local_addr()?`
+to `wss_mux::peers::discover` to exclude the bound endpoint from a static
+fleet. Passing only a port preserves the configured static list.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
 

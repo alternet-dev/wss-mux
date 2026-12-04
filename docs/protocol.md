@@ -371,8 +371,10 @@ dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer, not the producer or
 relay-injection `WSS_MUX_PUSH_AUTH_TOKEN`. The dedicated secret prevents a
 producer from enumerating subscriber keys. Startup rejects equal tokens. Peers
 exchange advertisements over TLS and ignore redirects. HTTP peers receive
-unconditional broadcast. With the interest token unset, the endpoint returns
-503 and senders broadcast.
+unconditional broadcast. The receiving TLS proxy forwards the request with
+`X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
+HTTP listeners return 404 for this route. On the proxy path, an unset or
+blank interest token yields 503 and senders broadcast.
 
 Request:
 
