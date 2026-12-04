@@ -116,36 +116,39 @@ fn spawn_peer_refresher(state: AppState, listener: std::net::SocketAddr) {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
         return;
     };
-    tokio::spawn(async move {
-        let refresh_membership = || async {
-            let peers = wss_mux::peers::discover(&peer_cfg, listener).await;
-            tracing::debug!(peers = peers.len(), "peer set refreshed");
-            state.set_peers(peers);
-        };
-        refresh_membership().await;
-        spawn_interest_refresher(state.clone(), refresh_interval);
-        if peer_cfg.static_peers.is_empty() {
+    if peer_cfg.static_peers.is_empty() {
+        // DNS discovery yields HTTP peers, which always receive broadcast.
+        tokio::spawn(async move {
             loop {
+                let peers = wss_mux::peers::discover(&peer_cfg, listener.port()).await;
+                tracing::debug!(peers = peers.len(), "peer set refreshed");
+                state.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
-                refresh_membership().await;
             }
-        }
-    });
-}
-
-fn spawn_interest_refresher(state: AppState, refresh_interval: std::time::Duration) {
+        });
+        return;
+    }
     if state.config().peer_interest_auth_token.is_none() {
+        state.set_peers(peer_cfg.static_peers);
         return;
     }
     let mut manifests = state.subscribe_manifest();
     tokio::spawn(async move {
+        let mut previous_selective = None;
         loop {
-            // Wake on a manifest change even in static fleets. A broadcast-only
-            // manifest stays idle until a reload opts a stream into filtering.
             let selective = manifests
                 .borrow_and_update()
                 .as_ref()
                 .is_some_and(|m| m.streams.iter().any(|stream| stream.selective_relay));
+            if previous_selective != Some(selective) {
+                let peers = if selective {
+                    wss_mux::peers::discover(&peer_cfg, listener).await
+                } else {
+                    peer_cfg.static_peers.clone()
+                };
+                state.set_peers(peers);
+                previous_selective = Some(selective);
+            }
             wss_mux::server::relay::refresh_peer_interests(&state).await;
             tokio::select! {
                 _ = tokio::time::sleep(refresh_interval), if selective => {}

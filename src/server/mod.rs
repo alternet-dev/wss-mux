@@ -326,6 +326,10 @@ impl AppState {
         &self.inner.relay_client
     }
 
+    fn interest_client(&self) -> Option<&reqwest::Client> {
+        self.inner.interest_client.as_ref()
+    }
+
     /// Relay-coalescing sender (clone per enqueue). `None` ⇒ coalescing
     /// disabled (or peer-relay off) — caller falls back to direct relay.
     pub fn relay_tx(&self) -> Option<tokio::sync::mpsc::Sender<RelayBatch>> {

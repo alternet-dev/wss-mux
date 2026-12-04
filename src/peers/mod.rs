@@ -57,9 +57,8 @@ pub const DEFAULT_RELAY_TIMEOUT_MS: u64 = 500;
 /// a long scale-up/down blind spot.
 pub const DEFAULT_DNS_REFRESH_SECS: u64 = 3;
 
-/// The bound endpoint used for discovery. Pass the listener's actual
-/// socket address to exclude it from a static fleet. The legacy port-only
-/// form preserves the configured static list because the bound IP is unknown.
+/// Pass a port to publish a static list as configured without looking up
+/// hostnames. Pass the listener's socket address to exclude it from the list.
 #[derive(Debug, Clone, Copy)]
 pub struct DiscoveryListener {
     port: u16,
@@ -85,7 +84,8 @@ impl From<u16> for DiscoveryListener {
 }
 
 /// Resolve the live peer set from configuration. Precedence: relay-off
-/// ⇒ none; static list ⇒ exclude the listener once; explicit `peer_dns` ⇒ resolve;
+/// ⇒ none; static list ⇒ use the configured URLs (exclude self if given a
+/// socket address); explicit `peer_dns` ⇒ resolve;
 /// otherwise compose the conventional headless-Service FQDN from the
 /// resolved namespace and resolve that. DNS-discovered peers are plain
 /// `http` (the in-cluster norm). Self is dropped via `probe`. `read_ns`

@@ -18,42 +18,50 @@ use crate::server::{AppState, CachedPeerInterest};
 /// Maximum exact keys advertised for one stream. Above this bound the
 /// peer advertises `all_keys`, preserving delivery while bounding each
 /// cached snapshot.
-pub const MAX_INTEREST_KEYS_PER_STREAM: usize = 4096;
+const MAX_INTEREST_KEYS_PER_STREAM: usize = 4096;
 /// Maximum peer-interest response retained before CBOR decoding. This
 /// bounds memory consumed by an untrusted discovered endpoint; oversized
 /// data simply leaves that peer on fail-open broadcast.
-pub const MAX_INTEREST_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_INTEREST_RESPONSE_BYTES: usize = 1024 * 1024;
+
+mod wire {
+    use serde::{Deserialize, Serialize};
+
+    // Receivers own their events. Senders can borrow a chunk or a selection
+    // of its events. Both use this CBOR map.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct RelayBatch<Events> {
+        pub events: Events,
+    }
+}
 
 /// Internal relay body: a batch of already-canonical envelopes,
 /// CBOR-encoded. Independent of the producer-facing `WSS_MUX_ENVELOPE_*`
 /// config — peers exchange canonical envelopes, so receiving a relay
 /// needs no envelope-path coupling. A single producer event relays as a
 /// one-element batch so relay code stays uniform.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RelayBatch {
-    pub events: Vec<EventEnvelope>,
-}
+pub type RelayBatch = wire::RelayBatch<Vec<EventEnvelope>>;
 
 /// Streams for which a sender wants aggregate peer interest. Keeping
 /// this request explicit avoids advertising unused non-selective
 /// streams and stays safe across mixed-manifest rolling deploys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InterestRequest {
-    pub streams: Vec<String>,
+pub(super) struct InterestRequest {
+    pub(super) streams: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamInterest {
-    pub stream: String,
-    pub all_keys: bool,
-    pub keys: Vec<String>,
+struct StreamInterest {
+    stream: String,
+    all_keys: bool,
+    keys: Vec<String>,
 }
 
 /// Aggregate, identity-free subscription interest advertised by one
 /// peer. An absent stream means that peer has no matching subscriber.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InterestSnapshot {
-    pub streams: Vec<StreamInterest>,
+pub(super) struct InterestSnapshot {
+    streams: Vec<StreamInterest>,
 }
 
 impl InterestSnapshot {
@@ -207,7 +215,7 @@ pub async fn refresh_peer_interests(state: &AppState) {
     }
     let (Some(token), Some(client)) = (
         state.config().peer_interest_auth_token.as_deref(),
-        &state.inner.interest_client,
+        state.interest_client(),
     ) else {
         state.clear_peer_interests();
         return;
@@ -458,12 +466,8 @@ impl<'a> RelayChunk<'a> {
 }
 
 fn encode_batch<T: Serialize>(state: &AppState, events: &[T]) -> Option<Bytes> {
-    #[derive(Serialize)]
-    struct Batch<'a, T> {
-        events: &'a [T],
-    }
     let mut body = Vec::new();
-    if ciborium::into_writer(&Batch { events }, &mut body).is_err() {
+    if ciborium::into_writer(&wire::RelayBatch { events }, &mut body).is_err() {
         state
             .metrics()
             .relay_failed
