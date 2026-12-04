@@ -377,8 +377,25 @@ async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
         "http://127.0.0.1:8080,http://localhost:8080,https://localhost:8443,http://192.0.2.4:8080",
     )
     .unwrap();
-    let peers = discover_with(&config, 8080, || None, |ip| ip.is_loopback().then_some(ip)).await;
+    let listener: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let peers = discover_with(
+        &config,
+        listener,
+        || None,
+        |ip| ip.is_loopback().then_some(ip),
+    )
+    .await;
     assert_eq!(peers, config.static_peers[2..]);
+}
+
+#[tokio::test]
+async fn port_only_discovery_preserves_configured_peers_when_bind_ip_is_unknown() {
+    use wss_mux::peers::{discover_with, parse_static_peers};
+
+    let mut config = test_config().peers;
+    config.static_peers = parse_static_peers("127.0.0.2:8080").unwrap();
+    let peers = discover_with(&config, 8080, || None, Some).await;
+    assert_eq!(peers, config.static_peers);
 }
 
 #[tokio::test]
