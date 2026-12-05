@@ -25,16 +25,22 @@ scripts/release/upload-macos.sh "$tag"
 The script requires a clean worktree at the tag's commit and checks the tag
 against GitHub before building. It uploads
 `wss-mux-<tag>-aarch64-apple-darwin.tar.gz` and then its `.sha256` file. If the
-upload or tap dispatch is interrupted, rerun the script. It reuses the
-published tarball, uploads the checksum if missing, and verifies an existing
-checksum before triggering the tap update. A checksum without a tarball
-requires restoring the matching tarball before retrying.
+upload or tap dispatch is interrupted, rerun the script. It reuses a
+published tarball after checking the `SOURCE_COMMIT` file inside the archive
+against the tag's commit. It uploads the checksum if missing and verifies an
+existing checksum before triggering the tap update. If the tag moved or the
+source commit record is missing, publish under a new tag. A checksum without
+a tarball requires restoring the matching tarball before retrying.
 
-The Linux tap workflow verifies that the dispatched tag has a published
-release with all three tarballs and their checksums. It renders the formula
-using the default-branch commit that started the workflow, then writes to
-the tap. Each successful update points the formula at the dispatched
-release, including a prerelease or a maintenance release for an older version.
+The macOS uploader triggers the Linux tap workflow after uploading both
+files. The Linux publisher also triggers it if the macOS files are already
+present, so a Linux retry can finish a partial release. The tap workflow
+checks that the published release has all three tarballs and checksums and
+that the macOS archive records the current tag's commit. It renders the
+formula using the default-branch commit that started the workflow. A
+prerelease or maintenance release can update the formula on its first
+publication. Once the tap has moved on, retrying a previously published tag
+leaves the formula at its current release.
 
 ## Verify a fresh download
 

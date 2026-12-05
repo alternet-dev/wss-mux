@@ -2,7 +2,10 @@ name: Update Homebrew tap
 
 on:
   repository_dispatch:
-    types: [macos-release-uploaded]
+    types: [macos-release-uploaded, linux-release-uploaded]
+
+concurrency:
+  group: homebrew-tap-${{ github.event.client_payload.tag }}
 
 permissions:
   contents: read
@@ -55,6 +58,21 @@ jobs:
           path: source
           persist-credentials: false
 
+      - name: Verify macOS source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git -C source fetch --depth=1 --no-tags origin "refs/tags/$REF_NAME"
+          tag_commit=$(git -C source rev-parse 'FETCH_HEAD^{commit}')
+          stage="wss-mux-$REF_NAME-aarch64-apple-darwin"
+          if ! source_commit=$(gh release download "$REF_NAME" --repo "$REPO" \
+            --pattern "$stage.tar.gz" --output - | tar -xOzf - "$stage/SOURCE_COMMIT") ||
+            [[ $source_commit != "$tag_commit" ]]; then
+            echo "The published $stage.tar.gz was not built from $tag_commit or has no source commit record." >&2
+            exit 1
+          fi
+
       - name: Render formula
         run: |
           set -euo pipefail
@@ -88,6 +106,7 @@ jobs:
           repository: alternet-dev/homebrew-tap
           token: ${{ steps.app-token.outputs.token }}
           path: tap
+          fetch-depth: 0
 
       - name: Commit + push to tap
         working-directory: tap
@@ -96,6 +115,15 @@ jobs:
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
         run: |
           set -euo pipefail
+          # Earlier release workflows used the same commit subject.
+          published=$(git log --full-history --format=%s -- Formula/wss-mux.rb)
+          if grep -Fxq -- "wss-mux $REF_NAME" <<< "$published"; then
+            tag_path=$(jq -rn --arg tag "$REF_NAME" '$tag | @uri')
+            if [[ ! -f Formula/wss-mux.rb ]] || ! grep -Fq "/releases/download/$tag_path/" Formula/wss-mux.rb; then
+              echo "The tap already published $REF_NAME and has since moved on."
+              exit 0
+            fi
+          fi
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
           cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb

@@ -43,6 +43,9 @@ checksum="$tarball.sha256"
 if has_asset "$tarball"; then
   cd "$work_dir"
   gh release download "$tag" --repo "$repo" --pattern "$tarball"
+  if ! source_commit=$(tar -xOzf "$tarball" "$stage/SOURCE_COMMIT") || [[ $source_commit != "$tag_commit" ]]; then
+    die "The published $tarball was not built from $tag_commit or has no source commit record."
+  fi
 else
   if has_asset "$checksum"; then
     die "The checksum exists without its tarball. Restore the matching tarball before retrying."
@@ -50,6 +53,7 @@ else
   cargo build --locked --release --target "$target" --target-dir "$work_dir/target" --bin wss-mux
   mkdir "$work_dir/$stage"
   cp "$work_dir/target/$target/release/wss-mux" README.md LICENSE-MIT LICENSE-APACHE "$work_dir/$stage/"
+  printf '%s\n' "$tag_commit" > "$work_dir/$stage/SOURCE_COMMIT"
   cd "$work_dir"
   COPYFILE_DISABLE=1 tar -czf "$tarball" "$stage"
   gh release upload "$tag" "$tarball" --repo "$repo"

@@ -152,3 +152,15 @@ test -x "$stage/wss-mux"
 test -f "$stage/README.md"
 test -f "$stage/LICENSE-APACHE"
 test -f "$stage/LICENSE-MIT"
+test "$(cat "$stage/SOURCE_COMMIT")" = "$(git -C "$tmp/source" rev-parse HEAD)"
+
+cd "$tmp/source"
+# Both refs now agree on a different commit, while the original assets remain published.
+git -c commit.gpgsign=false commit -qm 'Move the release' --allow-empty
+git -c tag.gpgsign=false tag -fa "$tag" -m 'Moved release fixture' >/dev/null
+git -C "$tmp/remote.git" fetch -q "$tmp/source" "refs/tags/$tag"
+git -C "$tmp/remote.git" update-ref "refs/tags/$tag" FETCH_HEAD
+expect_refusal 'was not built from'
+test ! -e "$tmp/dispatched"
+cmp "$tmp/original.tar.gz" "$tmp/download/$stage.tar.gz"
+cmp "$tmp/original.sha256" "$tmp/download/$stage.tar.gz.sha256"
