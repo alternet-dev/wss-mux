@@ -7,23 +7,34 @@ tmp=$(mktemp -d "$root/target/test-homebrew-tap.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 workflow="$root/.github/workflows/homebrew-tap.yml"
 
-yaml_step() {
-  ruby -ryaml -e '
-    steps = YAML.load_file(ARGV[0]).fetch("jobs").fetch("homebrew-tap").fetch("steps")
-    step = steps.find { |s| s["name"] == ARGV[1] || s.dig("with", "path") == ARGV[1] }
-    abort "Missing workflow step: #{ARGV[1]}" unless step
-    puts step.dig(*ARGV.drop(2))
-  ' "$workflow" "$@"
-}
+ruby -ryaml - "$workflow" "$tmp" <<'RUBY'
+steps = YAML.load_file(ARGV[0]).fetch("jobs").fetch("homebrew-tap").fetch("steps")
+source = steps.find { |step| step.dig("with", "path") == "source" }
+unless source && source.dig("with", "ref") == '${{ github.sha }}' &&
+       source.dig("with", "persist-credentials") == false
+  abort "Check out the workflow commit without persisted credentials"
+end
 
-# shellcheck disable=SC2016
-if [[ $(yaml_step source with ref) != 'refs/tags/${{ github.event.client_payload.tag }}' ]]; then
-  echo 'Check out the dispatch tag to render its formula' >&2
-  exit 1
-fi
+def step_index(steps, name)
+  steps.index { |step| step["name"] == name } || abort("Missing workflow step: #{name}")
+end
 
-yaml_step 'Validate tag' run > "$tmp/validate.sh"
-yaml_step 'Render formula' run > "$tmp/render.sh"
+checks = ["Validate tag", "Verify published release assets", "Render formula"]
+positions = checks.map { |name| step_index(steps, name) }
+token = step_index(steps, "Mint tap-write token")
+tap = step_index(steps, "Checkout tap")
+unless positions == positions.sort && positions.last < token && token < tap
+  abort "Validate and render the release before granting tap access"
+end
+
+steps_to_run = checks.zip(%w[validate verify render])
+steps_to_run << ["Commit + push to tap", "publish"]
+steps_to_run.each do |name, file|
+  step = steps.fetch(step_index(steps, name))
+  File.write(File.join(ARGV[1], "#{file}.sh"), step.fetch("run"))
+end
+RUBY
+
 REF_NAME=v1.2 bash "$tmp/validate.sh"
 if REF_NAME=v1.2/other bash "$tmp/validate.sh"; then
   echo 'Expected a tag outside the hosted release pattern to fail' >&2
@@ -31,50 +42,75 @@ if REF_NAME=v1.2/other bash "$tmp/validate.sh"; then
 fi
 
 cd "$tmp"
-export REPO=alternet-dev/wss-mux
-mkdir -p bin tap/Formula source/scripts/release
-git init -q source
-git -C source -c user.name='Release Test' -c user.email=release-test@example.invalid \
-  -c commit.gpgsign=false commit -qm Fixture --allow-empty
-for tag in v1.2 v1.3.0-rc.1 v1.3.0 v1.10.0; do
-  git -C source -c tag.gpgsign=false tag "$tag"
-done
-git -C source remote add origin .
+export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp"
+mkdir -p bin source/scripts/release tap/Formula
+git init -q tap
+git -C tap config commit.gpgsign false
+REAL_GIT=$(command -v git)
+export REAL_GIT
 cp "$root/scripts/release/render-homebrew-formula.sh" source/scripts/release/
-cat > bin/curl <<'EOF'
+cat > bin/git <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+if [[ $# == 1 && $1 == push ]]; then
+  printf 'push\n' >> "$RUNNER_TEMP/pushes"
+else
+  exec "$REAL_GIT" "$@"
+fi
+MOCK
+cat > bin/gh <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+[[ $* == "release view $REF_NAME --repo $REPO --json tagName,isDraft,assets" ]]
+if [[ ${FIXTURE_RELEASE:-complete} == absent ]]; then
+  exit 1
+fi
+jq -n --arg tag "$REF_NAME" --arg state "${FIXTURE_RELEASE:-complete}" '
+  { tagName: (if $state == "mismatched" then "v0.1.0" else $tag end),
+    isDraft: ($state == "draft"),
+    assets: [
+      ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu") as $target |
+      (".tar.gz", ".tar.gz.sha256") as $suffix |
+      select($state != "missing" or $target != "aarch64-apple-darwin" or $suffix != ".tar.gz.sha256") |
+      { name: "wss-mux-\($tag)-\($target)\($suffix)",
+        state: (if $state == "incomplete" and $target == "x86_64-unknown-linux-gnu" then "starter" else "uploaded" end) }
+    ]
+  }'
+MOCK
+cat > bin/curl <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 [[ $5 == "https://github.com/$REPO/releases/download/$REF_NAME/wss-mux-$REF_NAME-"*.tar.gz.sha256 ]]
-printf '%064d  fixture.tar.gz\n' 0
-EOF
-chmod +x bin/curl
+if [[ ${FIXTURE_CHECKSUM:-valid} == invalid ]]; then
+  printf 'invalid checksum\n'
+else
+  printf '%064d  fixture.tar.gz\n' 0
+fi
+MOCK
+chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
-formula=tap/Formula/wss-mux.rb
-render() {
-  REF_NAME=$1 bash "$tmp/render.sh"
-}
-
-assert_tag() {
-  if ! grep -Fq "/releases/download/$1/" "$formula"; then
-    echo "Expected the tap to point to $1" >&2
+for state in absent mismatched draft missing incomplete; do
+  if REF_NAME=v1.2 FIXTURE_RELEASE=$state bash "$tmp/verify.sh"; then
+    echo "Expected release verification to reject: $state" >&2
     exit 1
   fi
-}
+done
 
-render v1.2
-assert_tag v1.2
-render v1.3.0-rc.1
-assert_tag v1.3.0-rc.1
-render v1.3.0
-assert_tag v1.3.0
-render v1.3.0-rc.1
-assert_tag v1.3.0
-render v1.10.0
-assert_tag v1.10.0
-render v1.2
-assert_tag v1.10.0
-render v1.3.0
-assert_tag v1.10.0
-render v1.10.0
-assert_tag v1.10.0
+if REF_NAME=v1.2 FIXTURE_CHECKSUM=invalid bash "$tmp/render.sh"; then
+  echo 'Expected rendering to reject an invalid checksum' >&2
+  exit 1
+fi
+
+for tag in v1.3.0 v1.3.0-rc.1 v1.10.0 v1.2 v1.2; do
+  REF_NAME=$tag bash "$tmp/verify.sh"
+  REF_NAME=$tag bash "$tmp/render.sh"
+  (cd tap && REF_NAME=$tag APP_SLUG=fixture BOT_USER_ID=123 bash "$tmp/publish.sh")
+  if ! grep -Fq "/releases/download/$tag/" tap/Formula/wss-mux.rb; then
+    echo "Expected the formula to point to $tag" >&2
+    exit 1
+  fi
+  ruby -c tap/Formula/wss-mux.rb
+done
+test "$(git -C tap rev-list --count HEAD)" -eq 4
+test "$(grep -c '^push$' "$tmp/pushes")" -eq 4

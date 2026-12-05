@@ -30,10 +30,11 @@ published tarball, uploads the checksum if missing, and verifies an existing
 checksum before triggering the tap update. A checksum without a tarball
 requires restoring the matching tarball before retrying.
 
-The Linux tap workflow uses the formula renderer from the release tag. The
-tap advances in Git version order, with prereleases before their corresponding
-final tags. Uploading assets for an older release leaves the tap on its
-current version.
+The Linux tap workflow verifies that the dispatched tag has a published
+release with all three tarballs and their checksums. It renders the formula
+using the default-branch commit that started the workflow, then writes to
+the tap. Each successful update points the formula at the dispatched
+release, including a prerelease or a maintenance release for an older version.
 
 ## Verify a fresh download
 

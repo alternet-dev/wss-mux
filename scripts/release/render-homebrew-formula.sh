@@ -17,8 +17,14 @@ BASE_URL="https://github.com/${REPO}/releases/download/${TAG_PATH}"
 fetch_sha() {
   local target="$1"
   local url="${BASE_URL}/wss-mux-${TAG_PATH}-${target}.tar.gz.sha256"
+  local sha
   # The .sha256 file is `<sha>  <filename>`; emit just the sha.
-  curl --fail --silent --show-error --location "$url" | awk '{print $1}'
+  sha=$(curl --fail --silent --show-error --location "$url" | awk '{print $1}') || return 1
+  if [[ ! $sha =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "Invalid SHA-256 checksum in $url." >&2
+    return 1
+  fi
+  printf '%s\n' "$sha"
 }
 
 # The macOS release ships only an Apple Silicon binary. Intel Mac users on

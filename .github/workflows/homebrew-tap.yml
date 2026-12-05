@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       REF_NAME: ${{ github.event.client_payload.tag }}
+      REPO: ${{ github.repository }}
     steps:
       - name: Validate tag
         run: |
@@ -24,11 +25,43 @@ jobs:
             exit 1
           fi
 
+      - name: Verify published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! uploaded=$(gh release view "$REF_NAME" --repo "$REPO" --json tagName,isDraft,assets |
+            jq -er --arg tag "$REF_NAME" '
+              select(.tagName == $tag and .isDraft == false) |
+              .assets[] | select(.state == "uploaded") | .name
+            '); then
+            echo "Could not find a published release with uploaded assets for $REF_NAME." >&2
+            exit 1
+          fi
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            archive="wss-mux-$REF_NAME-$target.tar.gz"
+            for asset in "$archive" "$archive.sha256"; do
+              if ! grep -Fxq -- "$asset" <<< "$uploaded"; then
+                echo "Release $REF_NAME is missing uploaded asset $asset." >&2
+                exit 1
+              fi
+            done
+          done
+
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ github.event.client_payload.tag }}
+          # repository_dispatch runs at a commit on the default branch.
+          ref: ${{ github.sha }}
           path: source
           persist-credentials: false
+
+      - name: Render formula
+        run: |
+          set -euo pipefail
+          bash source/scripts/release/render-homebrew-formula.sh \
+            "$REF_NAME" \
+            "$REPO" \
+            > "$RUNNER_TEMP/wss-mux.rb"
 
       - name: Mint tap-write token
         id: app-token
@@ -56,42 +89,6 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           path: tap
 
-      - name: Render formula
-        env:
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          formula=tap/Formula/wss-mux.rb
-          if [[ -f "$formula" ]]; then
-            url=$(awk -F '"' '$1 ~ /^[[:space:]]*url $/ { print $2; exit }' "$formula")
-            prefix="https://github.com/$REPO/releases/download/"
-            if [[ "$url" != "$prefix"*/* ]]; then
-              echo "Could not read the current release tag from $formula." >&2
-              exit 1
-            fi
-            current_tag=${url#"$prefix"}
-            current_tag=$(ruby -ruri -e 'puts URI::DEFAULT_PARSER.unescape(ARGV.fetch(0))' "${current_tag%%/*}")
-
-            if [[ "$current_tag" != "$REF_NAME" ]]; then
-              # Put suffixed tags before their final versions.
-              refs=$(git -C source -c versionsort.suffix=- ls-remote --refs --tags \
-                --sort=-version:refname origin "refs/tags/$current_tag" "refs/tags/$REF_NAME")
-              if [[ "$refs" != *$'\n'* ]]; then
-                echo "Could not resolve both release tags for the tap update." >&2
-                exit 1
-              fi
-              newest=${refs%%$'\n'*}
-              if [[ "${newest#*$'\t'}" != "refs/tags/$REF_NAME" ]]; then
-                echo "The tap already points to $current_tag. Skipping $REF_NAME."
-                exit 0
-              fi
-            fi
-          fi
-          bash source/scripts/release/render-homebrew-formula.sh \
-            "$REF_NAME" \
-            "$REPO" \
-            > "$formula"
-
       - name: Commit + push to tap
         working-directory: tap
         env:
@@ -101,11 +98,12 @@ jobs:
           set -euo pipefail
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb
           git add Formula/wss-mux.rb
           if git diff --cached --quiet; then
             echo "no formula change"
             exit 0
           fi
           git commit -m "wss-mux $REF_NAME"
-          # A concurrent tap update makes this push fail. A rerun checks the new tip.
+          # A concurrent tap update makes this push fail. Rerun from the new tip.
           git push
