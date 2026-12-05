@@ -24,9 +24,16 @@ scripts/release/upload-macos.sh "$tag"
 
 The script requires a clean worktree at the tag's commit and checks the tag
 against GitHub before building. It uploads
-`wss-mux-<tag>-aarch64-apple-darwin.tar.gz` and its `.sha256` file, then triggers
-the Linux workflow that updates the Homebrew tap. If the upload is interrupted,
-rerun the script to replace the two macOS assets and trigger the tap update.
+`wss-mux-<tag>-aarch64-apple-darwin.tar.gz` and then its `.sha256` file. If the
+upload or tap dispatch is interrupted, rerun the script. It reuses the
+published tarball, uploads the checksum if missing, and verifies an existing
+checksum before triggering the tap update. A checksum without a tarball
+requires restoring the matching tarball before retrying.
+
+The Linux tap workflow uses the formula renderer from the release tag. The
+tap advances in Git version order, with prereleases before their corresponding
+final tags. Uploading assets for an older release leaves the tap on its
+current version.
 
 ## Verify a fresh download
 

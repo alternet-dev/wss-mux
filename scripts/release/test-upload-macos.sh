@@ -6,7 +6,7 @@ mkdir -p "$root/target"
 tmp=$(mktemp -d "$root/target/test-macos-release.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-tag=v0.0.1-rc.1
+tag=${1:-v0.0.1-rc.1}
 target=aarch64-apple-darwin
 stage="wss-mux-$tag-$target"
 export RELEASE_TEST_DIR="$tmp" RELEASE_TEST_TAG="$tag" RELEASE_TEST_STAGE="$stage"
@@ -43,16 +43,37 @@ cat > "$tmp/bin/gh" <<'EOF'
 set -eu
 case "$1 $2" in
   'release view')
-    [[ $* == "release view $RELEASE_TEST_TAG --repo alternet-dev/wss-mux --json isDraft --jq .isDraft" ]]
+    [[ $3 == "$RELEASE_TEST_TAG" ]]
     printf 'false\n'
+    if [[ $* == *'--json isDraft,assets '* ]]; then
+      for asset in "$RELEASE_TEST_DIR/download/"*.gz*; do
+        [[ ! -f $asset ]] || basename "$asset"
+      done
+    fi
+    ;;
+  'release download')
+    [[ $3 == "$RELEASE_TEST_TAG" && $4 == --repo && $5 == alternet-dev/wss-mux && $6 == --pattern ]]
+    [[ $7 == "$RELEASE_TEST_STAGE.tar.gz" || $7 == "$RELEASE_TEST_STAGE.tar.gz.sha256" ]]
+    cp "$RELEASE_TEST_DIR/download/$7" .
     ;;
   'release upload')
-    [[ $* == "release upload $RELEASE_TEST_TAG $RELEASE_TEST_STAGE.tar.gz $RELEASE_TEST_STAGE.tar.gz.sha256 --repo alternet-dev/wss-mux --clobber" ]]
-    cp "$4" "$5" "$RELEASE_TEST_DIR/download/"
+    if [[ $* == *--clobber* ]]; then
+      echo 'Release uploads must preserve published assets' >&2
+      exit 1
+    fi
+    [[ $# == 6 && $3 == "$RELEASE_TEST_TAG" && $5 == --repo && $6 == alternet-dev/wss-mux ]]
+    asset=$4
+    [[ $asset == "$RELEASE_TEST_STAGE.tar.gz" || $asset == "$RELEASE_TEST_STAGE.tar.gz.sha256" ]]
+    [[ ! -e "$RELEASE_TEST_DIR/download/$asset" ]]
+    if [[ $asset == *.sha256 && -e "$RELEASE_TEST_DIR/fail-checksum" ]]; then
+      exit 1
+    fi
+    cp "$asset" "$RELEASE_TEST_DIR/download/"
     ;;
   'api repos/alternet-dev/wss-mux/dispatches')
     [[ $* == "api repos/alternet-dev/wss-mux/dispatches --silent -f event_type=macos-release-uploaded -f client_payload[tag]=$RELEASE_TEST_TAG" ]]
     test -f "$RELEASE_TEST_DIR/download/$RELEASE_TEST_STAGE.tar.gz.sha256"
+    test ! -e "$RELEASE_TEST_DIR/fail-dispatch"
     touch "$RELEASE_TEST_DIR/dispatched"
     ;;
   *) exit 1 ;;
@@ -81,8 +102,49 @@ git -c tag.gpgsign=false tag -fa "$tag" -m 'Different local annotation' >/dev/nu
 expect_refusal 'differs from the tag on'
 git fetch -q --force "$tmp/remote.git" "refs/tags/$tag:refs/tags/$tag"
 
-bash "$root/scripts/release/upload-macos.sh" "$tag"
+upload() {
+  bash "$root/scripts/release/upload-macos.sh" "$tag"
+}
+
+touch "$tmp/fail-checksum"
+if upload; then
+  echo 'Expected the checksum upload to fail' >&2
+  exit 1
+fi
+test -f "$tmp/built"
+test -f "$tmp/download/$stage.tar.gz"
+test ! -e "$tmp/dispatched"
+cp "$tmp/download/$stage.tar.gz" "$tmp/original.tar.gz"
+rm "$tmp/built" "$tmp/fail-checksum"
+
+touch "$tmp/fail-dispatch"
+if upload; then
+  echo 'Expected the dispatch to fail' >&2
+  exit 1
+fi
+test ! -e "$tmp/built"
+test -f "$tmp/download/$stage.tar.gz.sha256"
+test ! -e "$tmp/dispatched"
+cp "$tmp/download/$stage.tar.gz.sha256" "$tmp/original.sha256"
+rm "$tmp/fail-dispatch"
+
+upload
+test ! -e "$tmp/built"
 test -f "$tmp/dispatched"
+cmp "$tmp/original.tar.gz" "$tmp/download/$stage.tar.gz"
+cmp "$tmp/original.sha256" "$tmp/download/$stage.tar.gz.sha256"
+
+rm "$tmp/dispatched"
+printf 'bad checksum\n' > "$tmp/download/$stage.tar.gz.sha256"
+expect_refusal 'checksum does not match'
+test ! -e "$tmp/dispatched"
+cp "$tmp/original.sha256" "$tmp/download/$stage.tar.gz.sha256"
+
+rm "$tmp/download/$stage.tar.gz"
+expect_refusal 'checksum exists without its tarball'
+test ! -e "$tmp/dispatched"
+cp "$tmp/original.tar.gz" "$tmp/download/$stage.tar.gz"
+
 cd "$tmp/download"
 shasum -a 256 -c "$stage.tar.gz.sha256"
 tar -xzf "$stage.tar.gz"

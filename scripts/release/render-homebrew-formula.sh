@@ -11,11 +11,12 @@ set -euo pipefail
 
 REF_NAME="${1:?ref name required (e.g., v0.5.1)}"
 REPO="${2:?repo required (e.g., alternet-dev/wss-mux)}"
-BASE_URL="https://github.com/${REPO}/releases/download/${REF_NAME}"
+TAG_PATH=$(jq -rn --arg tag "$REF_NAME" '$tag | @uri')
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG_PATH}"
 
 fetch_sha() {
   local target="$1"
-  local url="${BASE_URL}/wss-mux-${REF_NAME}-${target}.tar.gz.sha256"
+  local url="${BASE_URL}/wss-mux-${TAG_PATH}-${target}.tar.gz.sha256"
   # The .sha256 file is `<sha>  <filename>`; emit just the sha.
   curl --fail --silent --show-error --location "$url" | awk '{print $1}'
 }
@@ -42,22 +43,22 @@ class WssMux < Formula
     # actually downloaded in a real install on Intel macOS.
     depends_on arch: :arm64
     on_arm do
-      url "${BASE_URL}/wss-mux-${REF_NAME}-aarch64-apple-darwin.tar.gz"
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-aarch64-apple-darwin.tar.gz"
       sha256 "${SHA_DARWIN_ARM}"
     end
     on_intel do
-      url "${BASE_URL}/wss-mux-${REF_NAME}-aarch64-apple-darwin.tar.gz"
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-aarch64-apple-darwin.tar.gz"
       sha256 "${SHA_DARWIN_ARM}"
     end
   end
 
   on_linux do
     on_intel do
-      url "${BASE_URL}/wss-mux-${REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "${SHA_LINUX_X86}"
     end
     on_arm do
-      url "${BASE_URL}/wss-mux-${REF_NAME}-aarch64-unknown-linux-gnu.tar.gz"
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "${SHA_LINUX_ARM}"
     end
   end
