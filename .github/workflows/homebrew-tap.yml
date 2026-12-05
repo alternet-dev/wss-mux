@@ -1,0 +1,78 @@
+name: Update Homebrew tap
+
+on:
+  repository_dispatch:
+    types: [macos-release-uploaded]
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  homebrew-tap:
+    runs-on: ubuntu-latest
+    env:
+      REF_NAME: ${{ github.event.client_payload.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Mint tap-write token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: alternet-dev
+          repositories: homebrew-tap
+
+      - name: Resolve App bot user id
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tap
+        uses: actions/checkout@v4
+        with:
+          repository: alternet-dev/homebrew-tap
+          token: ${{ steps.app-token.outputs.token }}
+          path: tap
+
+      - name: Render formula
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a release version tag in the dispatch payload." >&2
+            exit 1
+          fi
+          bash source/scripts/release/render-homebrew-formula.sh \
+            "$REF_NAME" \
+            "$REPO" \
+            > tap/Formula/wss-mux.rb
+
+      - name: Commit + push to tap
+        working-directory: tap
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
+        run: |
+          set -euo pipefail
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add Formula/wss-mux.rb
+          if git diff --cached --quiet; then
+            echo "no formula change"
+            exit 0
+          fi
+          git commit -m "wss-mux $REF_NAME"
+          git push

@@ -5,13 +5,12 @@
 #
 # Pulls the .sha256 files from the GitHub Release (created earlier in the
 # release workflow) and emits a formula to stdout. Run inside the CI
-# workflow after `github-release` has uploaded the tarballs.
+# workflow after the maintainer has uploaded the macOS tarball.
 
 set -euo pipefail
 
 REF_NAME="${1:?ref name required (e.g., v0.5.1)}"
 REPO="${2:?repo required (e.g., alternet-dev/wss-mux)}"
-VERSION="${REF_NAME#v}"
 BASE_URL="https://github.com/${REPO}/releases/download/${REF_NAME}"
 
 fetch_sha() {
@@ -21,8 +20,7 @@ fetch_sha() {
   curl --fail --silent --show-error --location "$url" | awk '{print $1}'
 }
 
-# Intel-Mac (x86_64-apple-darwin) is intentionally not built — see the
-# matrix comment in .github/workflows/release.yml. Intel Mac users on
+# The macOS release ships only an Apple Silicon binary. Intel Mac users on
 # Homebrew will get a "no available formula" message; they can install
 # via `cargo install --git https://github.com/${REPO}` from source.
 SHA_DARWIN_ARM=$(fetch_sha aarch64-apple-darwin)
