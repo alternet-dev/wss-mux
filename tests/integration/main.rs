@@ -1,6 +1,7 @@
 mod auth_ed25519;
 mod auth_oidc;
 mod cbor;
+mod cli_version;
 mod coalescing;
 mod common;
 mod envelope_shape;
