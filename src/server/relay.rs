@@ -195,6 +195,9 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
 pub async fn refresh_peer_interests(state: &AppState) {
+    if !state.config().peers.relay_enabled {
+        return;
+    }
     let routing = state.relay_routing();
     if routing.selective_streams.is_empty() || routing.peers.is_empty() {
         state.clear_peer_interests();

@@ -32,16 +32,14 @@ pub fn spawn_peer_refresher(
         state.set_peers(peer_cfg.static_peers);
         return None;
     }
-    // Publish broadcast membership before yielding to DNS. Selective events
-    // can also reach other ports immediately. Same-port entries wait for
-    // discovery to distinguish the listener from its peers.
-    let other_ports = peer_cfg
-        .static_peers
-        .iter()
-        .filter(|peer| peer.port != listener.port())
-        .cloned()
-        .collect();
-    state.set_relay_peers(peer_cfg.static_peers.clone(), Some(other_ports));
+    // Publish membership before yielding to DNS. Selective events can
+    // reach any configured destination that has not been identified as
+    // the listener.
+    let eligible = crate::peers::initial_static_peers(&peer_cfg.static_peers, listener);
+    state.set_relay_peers(
+        peer_cfg.static_peers.clone(),
+        Some(eligible.into_iter().collect()),
+    );
     let mut manifests = state.subscribe_manifest();
     Some(tokio::spawn(async move {
         let mut was_selective = false;

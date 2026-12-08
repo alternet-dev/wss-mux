@@ -95,8 +95,8 @@ pub struct Config {
     pub listen_addr: SocketAddr,
     pub push_auth_token: String,
     /// Optional bearer secret dedicated to internal peer-interest
-    /// advertisements. Keeping it distinct from the producer push
-    /// token prevents a producer from enumerating subscriber keys.
+    /// advertisements. Keeping it distinct from the producer and SSE
+    /// read tokens protects aggregate subscription keys.
     /// Unset disables interest snapshots and relay fails open.
     pub peer_interest_auth_token: Option<String>,
     pub handshake_keys: HandshakeKeyConfig,
@@ -278,7 +278,10 @@ pub enum ConfigError {
          WSS_MUX_PUSH_OVERLOAD_RATE is enabled"
     )]
     InvalidPushOverloadBurst,
-    #[error("WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN")]
+    #[error(
+        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN \
+         and WSS_MUX_READ_AUTH_TOKEN"
+    )]
     ReusedPeerInterestToken,
     #[error("invalid WSS_MUX_PEERS: {0}")]
     InvalidPeers(#[source] peers::PeerUrlError),
@@ -339,7 +342,14 @@ impl Config {
 
     pub(crate) fn normalize_peer_interest_token(&mut self) -> Result<(), ConfigError> {
         self.peer_interest_auth_token = non_blank(self.peer_interest_auth_token.take());
-        if self.peer_interest_auth_token.as_deref() == Some(self.push_auth_token.trim()) {
+        if self
+            .peer_interest_auth_token
+            .as_deref()
+            .is_some_and(|token| {
+                token == self.push_auth_token.trim()
+                    || Some(token) == self.read_auth_token.as_deref().map(str::trim)
+            })
+        {
             return Err(ConfigError::ReusedPeerInterestToken);
         }
         Ok(())

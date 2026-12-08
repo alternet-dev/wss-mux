@@ -137,22 +137,41 @@ pub async fn discover(cfg: &PeerConfig, listener: impl Into<DiscoveryListener>) 
     .await
 }
 
+/// Keep hostnames eligible until discovery resolves them. An IP literal
+/// can identify the listener before the asynchronous lookup starts.
+pub(crate) fn initial_static_peers(configured: &[PeerUrl], listener: SocketAddr) -> Vec<PeerUrl> {
+    configured
+        .iter()
+        .filter(|peer| {
+            peer.port != listener.port()
+                || !peer
+                    .host
+                    .parse()
+                    .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
+    let bound = bound.to_canonical();
+    let ip = ip.to_canonical();
+    if bound.is_unspecified() {
+        (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip)
+    } else {
+        ip == bound
+    }
+}
+
 async fn exclude_static_self(
     configured: &[PeerUrl],
     listener: DiscoveryListener,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
 ) -> Vec<PeerUrl> {
-    let Some(bound) = listener.bind_ip.map(|ip| ip.to_canonical()) else {
+    let Some(bound) = listener.bind_ip else {
         return configured.to_vec();
     };
-    let is_self = |ip: IpAddr| {
-        let ip = ip.to_canonical();
-        if bound.is_unspecified() {
-            (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip)
-        } else {
-            ip == bound
-        }
-    };
+    let is_self = |ip| is_listener_ip(bound, ip, &probe);
     let mut peers = Vec::new();
     for peer in configured {
         if peer.port == listener.port {
