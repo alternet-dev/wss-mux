@@ -85,3 +85,53 @@ async fn broadcast_reaches_static_ip_before_selective_discovery_runs() {
         .expect("the first broadcast push must reach the static IP peer");
     assert_eq!(received, Some(batch));
 }
+
+#[tokio::test]
+async fn selective_events_reach_same_port_http_peer_before_discovery() {
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::{spawn_relay, spawn_relay_flusher, RelayBatch};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let app = axum::Router::new().route(
+        "/internal/relay",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                tx.send(batch).await.unwrap();
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for coalesce_ms in [0, 1] {
+        let local_addr = std::net::SocketAddr::from(([127, 0, 0, 2], peer_addr.port()));
+        let mut config = static_config();
+        config.peers.static_peers = parse_static_peers(&peer_addr.to_string()).unwrap();
+        config.relay_coalesce_ms = coalesce_ms;
+        let state = AppState::new(config);
+        state.set_manifest(manifest(true));
+
+        // Keep the startup routing snapshot for both direct sends and coalescer flushes.
+        spawn_peer_refresher(state.clone(), local_addr)
+            .unwrap()
+            .abort();
+        spawn_relay_flusher(state.clone());
+        let batch = RelayBatch {
+            events: vec![EventEnvelope {
+                stream: "s".into(),
+                key: None,
+                payload: "first selective push".into(),
+            }],
+        };
+        spawn_relay(&state, batch.clone());
+        let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("same-port peer missed the startup push (coalesce_ms={coalesce_ms})")
+            });
+        assert_eq!(received, Some(batch));
+    }
+}

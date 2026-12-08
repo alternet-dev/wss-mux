@@ -61,21 +61,23 @@ fn cbor_batch(value: &serde_json::Value) -> Vec<u8> {
     buf
 }
 
-fn selective_state() -> AppState {
-    let state = test_state();
-    state.set_manifest(
-        Manifest::from_str(
-            r#"
+fn selective_manifest() -> Manifest {
+    Manifest::from_str(
+        r#"
 version: 1
 streams:
   - stream: chat_messages
     subscribe: [role:member]
     selective_relay: true
 "#,
-            std::path::Path::new("test.yaml"),
-        )
-        .expect("selective manifest"),
-    );
+        std::path::Path::new("test.yaml"),
+    )
+    .expect("selective manifest")
+}
+
+fn selective_state() -> AppState {
+    let state = test_state();
+    state.set_manifest(selective_manifest());
     state
 }
 
@@ -363,6 +365,35 @@ fn padded_interest_credentials_are_rejected_at_startup() {
     assert!(AppState::try_new(config).is_err());
 }
 
+#[test]
+fn read_and_interest_credentials_must_be_distinct_at_binary_startup() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .env_clear()
+        .env("WSS_MUX_PUSH_AUTH_TOKEN", "producer-token")
+        .env("WSS_MUX_READ_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " shared ")
+        .env("WSS_MUX_HANDSHAKE_SIGNING_KEY", "test-key")
+        .env("WSS_MUX_STREAMS_MANIFEST_PATH", "missing-test-manifest")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("WSS_MUX_READ_AUTH_TOKEN"),
+        "binary startup must reject a shared read and interest token before loading the manifest"
+    );
+}
+
+#[test]
+fn read_and_interest_credentials_must_be_distinct_at_embedded_startup() {
+    let mut config = test_config();
+    config.read_auth_token = Some("shared".into());
+    config.peer_interest_auth_token = Some(" shared ".into());
+    assert!(
+        AppState::try_new(config).is_err(),
+        "embedded startup accepted a shared read and interest token"
+    );
+}
+
 #[tokio::test]
 async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
     use wss_mux::peers::{discover_with, parse_static_peers};
@@ -423,6 +454,32 @@ async fn interest_refresh_skips_plaintext_peers() {
         result = listener.accept() => panic!("interest refresh connected to an HTTP peer: {result:?}"),
         () = refresh_peer_interests(&state) => {}
     }
+}
+
+#[tokio::test]
+async fn manual_interest_refresh_respects_disabled_relay() {
+    let mut config = test_config();
+    config.peers.relay_enabled = false;
+    let state = AppState::new(config);
+    state.set_manifest(selective_manifest());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.set_peers(vec![PeerUrl {
+        scheme: Scheme::Https,
+        ..peer(listener.local_addr().unwrap())
+    }]);
+
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("disabled relay attempted an interest connection: {result:?}"),
+        () = refresh_peer_interests(&state) => {}
+    }
+    assert!(
+        !state
+            .metrics()
+            .encode()
+            .contains("wss_mux_relay_interest_refresh_total{result="),
+        "disabled relay attempted an interest refresh"
+    );
 }
 
 #[tokio::test]
