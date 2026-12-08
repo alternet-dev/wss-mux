@@ -49,6 +49,32 @@ fn validate_manifest_with_ok_yaml_exits_0_and_prints_summary() {
 }
 
 #[test]
+fn validate_manifest_rejects_unknown_stream_key() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    max_payload_byte: 4096
+"#,
+    )
+    .unwrap();
+
+    let out = binary()
+        .arg("validate-manifest")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("`max_payload_byte`"), "stderr: {stderr}");
+}
+
+#[test]
 fn validate_manifest_with_bad_yaml_exits_nonzero_and_prints_error() {
     let tmp = tempdir();
     let path = tmp.path().join("bad.yaml");
