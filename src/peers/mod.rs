@@ -60,42 +60,15 @@ pub const DEFAULT_RELAY_TIMEOUT_MS: u64 = 500;
 /// a long scale-up/down blind spot.
 pub const DEFAULT_DNS_REFRESH_SECS: u64 = 3;
 
-/// Pass a port to publish a static list as configured without looking up
-/// hostnames. Pass the listener's socket address to exclude it from the list.
-#[derive(Debug, Clone, Copy)]
-pub struct DiscoveryListener {
-    port: u16,
-    bind_ip: Option<IpAddr>,
-}
-
-impl From<SocketAddr> for DiscoveryListener {
-    fn from(addr: SocketAddr) -> Self {
-        Self {
-            port: addr.port(),
-            bind_ip: Some(addr.ip()),
-        }
-    }
-}
-
-impl From<u16> for DiscoveryListener {
-    fn from(port: u16) -> Self {
-        Self {
-            port,
-            bind_ip: None,
-        }
-    }
-}
-
 /// Resolve the live peer set from configuration. Precedence: relay-off
-/// ⇒ none; static list ⇒ use the configured URLs (exclude self if given a
-/// socket address); explicit `peer_dns` ⇒ resolve;
+/// ⇒ none; static list ⇒ as-is (no DNS); explicit `peer_dns` ⇒ resolve;
 /// otherwise compose the conventional headless-Service FQDN from the
 /// resolved namespace and resolve that. DNS-discovered peers are plain
 /// `http` (the in-cluster norm). Self is dropped via `probe`. `read_ns`
 /// and `probe` are injected for testability.
 pub async fn discover_with<R, P>(
     cfg: &PeerConfig,
-    listener: impl Into<DiscoveryListener>,
+    self_port: u16,
     read_ns: R,
     probe: P,
 ) -> Vec<PeerUrl>
@@ -106,12 +79,8 @@ where
     if !cfg.relay_enabled {
         return Vec::new();
     }
-    let listener = listener.into();
     if !cfg.static_peers.is_empty() {
-        return exclude_static_self(&cfg.static_peers, listener, probe, |peer| {
-            resolve_fqdn(&peer.host, peer.port)
-        })
-        .await;
+        return cfg.static_peers.clone();
     }
     let fqdn = match &cfg.peer_dns {
         Some(dns) => dns.clone(),
@@ -120,7 +89,7 @@ where
             None => return Vec::new(),
         },
     };
-    let resolved = resolve_fqdn(&fqdn, listener.port).await;
+    let resolved = resolve_fqdn(&fqdn, self_port).await;
     exclude_self(resolved, probe)
         .into_iter()
         .map(|sa| PeerUrl {
@@ -133,10 +102,10 @@ where
 
 /// Production discovery: real ServiceAccount-file namespace read and
 /// real OS source-IP probe.
-pub async fn discover(cfg: &PeerConfig, listener: impl Into<DiscoveryListener>) -> Vec<PeerUrl> {
+pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
     discover_with(
         cfg,
-        listener,
+        self_port,
         || std::fs::read_to_string(SERVICEACCOUNT_NAMESPACE_PATH).ok(),
         os_source_ip,
     )
@@ -169,31 +138,43 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
     }
 }
 
+/// Look up same-port static hostnames before selecting peers for interest
+/// refresh and selective deliveries.
+pub(crate) async fn static_peers_for_listener(
+    configured: &[PeerUrl],
+    listener: SocketAddr,
+) -> Vec<PeerUrl> {
+    exclude_static_self(configured, listener, os_source_ip, |peer| {
+        resolve_fqdn(&peer.host, peer.port)
+    })
+    .await
+}
+
 async fn exclude_static_self<'a, F>(
     configured: &'a [PeerUrl],
-    listener: DiscoveryListener,
+    listener: SocketAddr,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
     resolve: impl Fn(&'a PeerUrl) -> F,
 ) -> Vec<PeerUrl>
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
-    let Some(bound) = listener.bind_ip else {
-        return configured.to_vec();
-    };
-    let is_self = |ip| is_listener_ip(bound, ip, &probe);
+    let is_self = |ip| is_listener_ip(listener.ip(), ip, &probe);
     let mut peers = Vec::new();
     for peer in configured {
-        if peer.port == listener.port {
+        if peer.port == listener.port() {
             let local = match peer.host.parse::<IpAddr>() {
                 Ok(ip) => is_self(ip),
-                Err(_) => resolve(peer).await.iter().any(|addr| is_self(addr.ip())),
+                Err(_) => {
+                    let addresses = resolve(peer).await;
+                    !addresses.is_empty() && addresses.iter().all(|addr| is_self(addr.ip()))
+                }
             };
             if local {
                 continue;
             }
         }
-        // Preserve the hostname for TLS and keep unresolved peers eligible.
+        // Preserve the configured hostname for TLS.
         peers.push(peer.clone());
     }
     peers

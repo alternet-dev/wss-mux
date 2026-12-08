@@ -47,7 +47,9 @@ pub fn spawn_peer_refresher(
             manifests.borrow_and_update();
             let selective = !state.relay_routing().selective_streams.is_empty();
             if selective && !was_selective {
-                state.set_selective_peers(crate::peers::discover(&peer_cfg, listener).await);
+                state.set_selective_peers(
+                    crate::peers::static_peers_for_listener(&peer_cfg.static_peers, listener).await,
+                );
             }
             was_selective = selective;
             super::refresh_peer_interests(&state).await;

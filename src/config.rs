@@ -279,8 +279,8 @@ pub enum ConfigError {
     )]
     InvalidPushOverloadBurst,
     #[error(
-        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN \
-         and WSS_MUX_READ_AUTH_TOKEN"
+        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN, \
+         WSS_MUX_READ_AUTH_TOKEN, and WSS_MUX_HANDSHAKE_SIGNING_KEY"
     )]
     ReusedPeerInterestToken,
     #[error("invalid WSS_MUX_PEERS: {0}")]
@@ -348,6 +348,7 @@ impl Config {
             .is_some_and(|token| {
                 token == self.push_auth_token.trim()
                     || Some(token) == self.read_auth_token.as_deref().map(str::trim)
+                    || Some(token) == self.handshake_keys.hs256_secret.as_deref().map(str::trim)
             })
         {
             return Err(ConfigError::ReusedPeerInterestToken);
