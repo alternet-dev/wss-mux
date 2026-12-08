@@ -141,7 +141,7 @@ All configuration is environment variables, read once at startup.
 | Var | Default | Meaning |
 |---|---|---|
 | `WSS_MUX_PUSH_AUTH_TOKEN` | — (required) | shared bearer secret for `POST /events*` |
-| `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push and SSE read tokens |
+| `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push token, SSE read token, and HS256 signing key |
 | `WSS_MUX_HANDSHAKE_SIGNING_KEY` | — | HS256 client-token secret; optional if an Ed25519 key is set |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY` | — | Ed25519 (EdDSA) client-token public key, inline PEM |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE` | — | path to the Ed25519 public-key PEM file (alternative to inline) |
@@ -218,8 +218,9 @@ Operational notes:
   interest can opt into `selective_relay: true` in the manifest; the
   default remains unconditional broadcast. Selective filtering also
   requires HTTPS peers and a fleet-shared `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`
-  distinct from the producer token. Each receiver runs behind a same-host
-  TLS terminator with a loopback backend. See
+  distinct from the push token, SSE read token, and HS256 signing key.
+  Each receiver runs behind a same-host TLS terminator with a loopback
+  backend. See
   [docs/operations.md](docs/operations.md#selective-relay-opt-in) for
   the data gate and staleness tradeoff.
 

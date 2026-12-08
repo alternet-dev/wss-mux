@@ -400,7 +400,8 @@ has no stream label, so it cannot make that choice on its own. Absent or
 
 Configure HTTPS peer URLs in `WSS_MUX_PEERS` and set one fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The server rejects a value equal to
-`WSS_MUX_PUSH_AUTH_TOKEN` or `WSS_MUX_READ_AUTH_TOKEN` at startup. Senders
+`WSS_MUX_PUSH_AUTH_TOKEN`, `WSS_MUX_READ_AUTH_TOKEN`, or
+`WSS_MUX_HANDSHAKE_SIGNING_KEY` at startup. Senders
 skip interest requests to HTTP peers, including peers from DNS discovery,
 and broadcast to them.
 A missing, blank, or mismatched interest token also leaves the peer on broadcast.
@@ -473,8 +474,10 @@ to local subscribers twice. `wss_mux_peers_known` counts the configured URLs.
 
 With a selective stream and an interest token, same-port peers are eligible
 for selective events at startup. The worker excludes an IP literal pointing
-at the bound listener immediately and excludes a hostname once a lookup
-identifies it as the local listener. Disabling selective relay on a stream
+at the bound listener immediately. It excludes a hostname only when a
+lookup returns one or more addresses and every address points at the
+listener. A hostname stays eligible when a lookup yields a remote
+address or returns no addresses. Disabling selective relay on a stream
 immediately restores broadcast delivery for that stream.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,

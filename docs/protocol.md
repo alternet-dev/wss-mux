@@ -395,9 +395,10 @@ When at least one local stream is selective, an instance periodically
 asks each HTTPS peer for its aggregate interest with
 `POST /internal/interest`. The request and response are CBOR and use the
 dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
-interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN` or
-`WSS_MUX_READ_AUTH_TOKEN` after trimming whitespace. Peers exchange
-advertisements over TLS and ignore redirects. HTTP peers receive
+interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
+`WSS_MUX_READ_AUTH_TOKEN`, or `WSS_MUX_HANDSHAKE_SIGNING_KEY` after
+trimming whitespace for the comparison. Peers exchange advertisements
+over TLS and ignore redirects. HTTP peers receive
 unconditional broadcast. The receiving TLS proxy forwards the request with
 `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
