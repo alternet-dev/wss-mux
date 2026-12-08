@@ -7,26 +7,52 @@ tmp=$(mktemp -d "$root/target/test-homebrew-tap.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 ruby -ryaml - "$root/.github/workflows" "$tmp" <<'RUBY'
-Dir.glob(File.join(ARGV[0], "*.{yml,yaml}")).each do |path|
-  YAML.load_file(path).fetch("jobs").each_value do |job|
-    labels = job["runs-on"]
-    labels = labels["labels"] if labels.is_a?(Hash)
-    runners = Array(labels).flat_map do |label|
-      if label == '${{ matrix.runner }}'
-        matrix = job.fetch("strategy").fetch("matrix")
-        Array(matrix["runner"]) + Array(matrix["include"]).map { |entry| entry["runner"] }.compact
-      else
-        label
-      end
-    end
-    if runners.any? { |runner| runner.match?(/\A(?:macos|darwin|windows)(?:-|\z)/i) }
-      abort "Expected Linux runners in #{path}"
-    end
+def linux_runners?(job)
+  labels = job["runs-on"]
+  labels = labels["labels"] if labels.is_a?(Hash)
+  choices = Array(labels).map do |label|
+    reference = /\A\$\{\{\s*matrix\.([\w-]+)\s*\}\}\z/.match(label.to_s)
+    next [label] unless reference
+
+    matrix = job.dig("strategy", "matrix")
+    return false unless matrix.is_a?(Hash)
+
+    key = reference[1]
+    Array(matrix[key]) + Array(matrix["include"]).map { |entry| entry[key] }.compact
+  end
+  return false if choices.empty? || choices.any?(&:empty?)
+
+  choices.first.product(*choices.drop(1)).all? do |selection|
+    runner = selection.flatten
+    next false unless runner.all? { |label| label.is_a?(String) && !label.include?('${{') }
+    next false if runner.any? { |label| label.match?(/\A(?:macos|darwin|windows)(?:-|\z)/i) }
+
+    runner.any? { |label| label.match?(/\A(?:linux|ubuntu(?:-(?:latest|slim|\d+\.\d+(?:-arm)?))?)\z/i) }
   end
 end
 
+Dir.glob(File.join(ARGV[0], "*.{yml,yaml}")).each do |path|
+  YAML.load_file(path).fetch("jobs").each do |name, job|
+    abort "Expected Linux runners for #{name} in #{path}" unless linux_runners?(job)
+  end
+end
+
+def matrix_runner(matrix)
+  {"runs-on" => '${{ matrix.os }}', "strategy" => {"matrix" => matrix}}
+end
+
+abort "Accepted a macOS runner from matrix.os" if linux_runners?(matrix_runner("os" => %w[ubuntu-latest macos-14]))
+abort "Accepted a macOS runner from matrix.include" if linux_runners?(matrix_runner("include" => [{"os" => "macos-14"}]))
+abort "Rejected Linux runners from matrix.os" unless linux_runners?(matrix_runner("os" => %w[ubuntu-latest ubuntu-24.04-arm]))
+abort "Rejected a self-hosted Linux runner" unless linux_runners?({"runs-on" => {"labels" => %w[self-hosted Linux ARM64]}})
+abort "Accepted a self-hosted Windows runner" if linux_runners?({"runs-on" => %w[self-hosted Windows X64]})
+abort "Accepted a runner without a known OS" if linux_runners?({"runs-on" => "custom"})
+abort "Accepted an unresolved runner expression" if linux_runners?({"runs-on" => '${{ inputs.runner }}'})
+
 jobs = YAML.load_file(File.join(ARGV[0], "release.yml")).fetch("jobs")
 release = jobs.fetch("github-release")
+publish_release = release.fetch("steps").find { |step| step["name"] == "Create or update GitHub Release" }
+File.write(File.join(ARGV[1], "release.sh"), publish_release.fetch("run"))
 abort "Expected GitHub publication to depend on Linux binaries" unless release.fetch("needs") == "build-binaries"
 targets = jobs.dig("build-binaries", "strategy", "matrix", "include").map { |entry| entry.fetch("target") }
 abort "Expected only Linux release binaries" unless targets.sort == %w[aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu]
@@ -44,9 +70,6 @@ abort "Expected the formula to render before granting tap access" unless render 
   File.write(File.join(ARGV[1], "#{file}.sh"), step.fetch("run"))
 end
 RUBY
-
-test ! -e "$root/scripts/release/upload-macos.sh"
-test ! -e "$root/.github/workflows/homebrew-tap.yml"
 
 cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123
@@ -74,6 +97,20 @@ fi
 MOCK
 cat > bin/gh <<'MOCK'
 #!/usr/bin/env bash
+set -eu
+if [[ $# == 3 && $1 == release && $2 == view && $3 == "$REF_NAME" ]]; then
+  exit 1
+fi
+if [[ $1 == release && $2 == create && $3 == "$REF_NAME" ]]; then
+  shift 3
+  while [[ $# -gt 1 ]]; do
+    if [[ $1 == --notes ]]; then
+      printf '%s' "$2" > "$RUNNER_TEMP/release-notes"
+      exit 0
+    fi
+    shift
+  done
+fi
 echo 'Unexpected GitHub CLI call in the tap regression' >&2
 exit 1
 MOCK
@@ -94,37 +131,40 @@ MOCK
 chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
+export REF_NAME=v1.3.0
 for checksum in missing invalid; do
-  if REF_NAME=v1.2 FIXTURE_CHECKSUM=$checksum bash "$tmp/render.sh"; then
+  if FIXTURE_CHECKSUM=$checksum bash "$tmp/render.sh"; then
     echo "Expected rendering to fail with a $checksum Linux checksum" >&2
     exit 1
   fi
 done
 
-# An older tag can update the tap.
-cat > tap/Formula/wss-mux.rb <<'RUBY'
-class WssMux < Formula
-  url "https://github.com/alternet-dev/wss-mux/releases/download/v1.10.0/wss-mux-v1.10.0-x86_64-unknown-linux-gnu.tar.gz"
-end
-RUBY
-git -C tap add Formula/wss-mux.rb
-git -C tap commit -qm 'Update and format formulae'
-for tag in v1.3.0 v1.2 v1.3.0-rc.1; do
-  REF_NAME=$tag bash "$tmp/render.sh"
-  ruby -c "$tmp/wss-mux.rb"
-  grep -Fq "url \"https://github.com/$REPO.git\", tag: \"$tag\", revision: \"$source_commit\"" "$tmp/wss-mux.rb"
-  grep -Fq 'depends_on "rust" => :build' "$tmp/wss-mux.rb"
-  grep -Fq 'system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"' "$tmp/wss-mux.rb"
-  for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-    grep -Fq "/releases/download/$tag/wss-mux-$tag-$target.tar.gz" "$tmp/wss-mux.rb"
-  done
-  (cd tap && REF_NAME=$tag bash "$tmp/publish.sh")
-  cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
+bash "$tmp/render.sh"
+ruby -c "$tmp/wss-mux.rb"
+sed -n '/^  on_macos do$/,/^  end$/p' "$tmp/wss-mux.rb" > macos-formula
+grep -Fq "url \"https://github.com/$REPO.git\", tag: \"$REF_NAME\", revision: \"$source_commit\"" macos-formula
+if ! grep -Fq 'depends_on arch: :arm64' macos-formula; then
+  echo 'Expected the macOS formula to require Apple Silicon' >&2
+  exit 1
+fi
+grep -Fq 'depends_on "rust" => :build' macos-formula
+grep -Fq 'system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"' "$tmp/wss-mux.rb"
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+  grep -Fq "/releases/download/$REF_NAME/wss-mux-$REF_NAME-$target.tar.gz" "$tmp/wss-mux.rb"
 done
+(cd tap && bash "$tmp/publish.sh")
+cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 
 # A repaired checksum updates the current release once.
-REF_NAME=v1.3.0-rc.1 FIXTURE_CHECKSUM=1 bash "$tmp/render.sh"
-(cd tap && REF_NAME=v1.3.0-rc.1 bash "$tmp/publish.sh")
+FIXTURE_CHECKSUM=1 bash "$tmp/render.sh"
+(cd tap && bash "$tmp/publish.sh")
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
-(cd tap && REF_NAME=v1.3.0-rc.1 bash "$tmp/publish.sh")
-test "$(grep -c '^push$' "$tmp/pushes")" -eq 4
+(cd tap && bash "$tmp/publish.sh")
+test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
+
+GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
+if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
+  echo 'Expected the release notes to identify the prebuilt archives as Linux archives' >&2
+  exit 1
+fi
+grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"

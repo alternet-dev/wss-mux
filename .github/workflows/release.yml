@@ -191,13 +191,13 @@ jobs:
               --clobber
             exit 0
           fi
-          flags=()
+          flags=(--verify-tag)
           [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
+          build_guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releasing.md#build-from-source-on-macos"
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
-            --notes "On macOS, [build from the tagged source](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releasing.md#build-from-source-on-macos)."$'\n' \
+            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n' \
             --notes-from-tag \
-            --verify-tag \
             "${flags[@]}" \
             /tmp/binaries/*.tar.gz \
             /tmp/binaries/*.sha256

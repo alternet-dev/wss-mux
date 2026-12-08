@@ -44,6 +44,7 @@ class WssMux < Formula
 
   on_macos do
     url "https://github.com/${REPO}.git", tag: ${RUBY_TAG}, revision: "${SOURCE_COMMIT}"
+    depends_on arch: :arm64
     depends_on "rust" => :build
   end
 
