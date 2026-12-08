@@ -9,16 +9,17 @@ use wss_mux::server::metrics::{ReloadResult, ReloadResultLabel};
 use wss_mux::server::{build_app, AppState};
 
 fn main() -> ExitCode {
-    // Subcommands run synchronously and exit; the async server runtime
-    // only spins up when no subcommand matched. Putting this dispatch
-    // ahead of `Config::from_env` means embedders running
-    // `wss-mux validate-manifest …` don't need to satisfy the server's
-    // env-var contract.
+    // Handle CLI commands before creating the server runtime or reading
+    // server configuration.
     let argv: Vec<String> = std::env::args().collect();
     if let Some(cmd) = argv.get(1).map(String::as_str) {
         match cmd {
             "validate-manifest" => {
                 return run_validate_manifest(&argv[2..]);
+            }
+            "--version" => {
+                println!("wss-mux {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
             }
             "--help" | "-h" | "help" => {
                 print_usage();
@@ -51,6 +52,7 @@ async fn server_main() -> ExitCode {
 fn print_usage() {
     eprintln!("usage:");
     eprintln!("  wss-mux                              run the server (configure via env vars)");
+    eprintln!("  wss-mux --version                    print the version and exit");
     eprintln!(
         "  wss-mux validate-manifest <path>     parse + validate a streams manifest; exit 0 if ok"
     );
