@@ -394,10 +394,10 @@ one-hop relay receipt path are unchanged.
 When at least one local stream is selective, an instance periodically
 asks each HTTPS peer for its aggregate interest with
 `POST /internal/interest`. The request and response are CBOR and use the
-dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer, not the producer or
-relay-injection `WSS_MUX_PUSH_AUTH_TOKEN`. The dedicated secret prevents a
-producer from enumerating subscriber keys. Startup rejects equal tokens. Peers
-exchange advertisements over TLS and ignore redirects. HTTP peers receive
+dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
+interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN` or
+`WSS_MUX_READ_AUTH_TOKEN` after trimming whitespace. Peers exchange
+advertisements over TLS and ignore redirects. HTTP peers receive
 unconditional broadcast. The receiving TLS proxy forwards the request with
 `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
@@ -445,8 +445,9 @@ responses are also treated as unknown and fail open to unconditional relay.
 This makes rolling upgrades and temporary coordination failures delivery-safe.
 
 Interest is refreshed on `WSS_MUX_PEER_DNS_REFRESH_SECS`. The refresh loop
-sleeps for that interval between rounds of interest requests. Discovery runs
-independently. Request time adds to the interval between snapshots. A new
+sleeps for that interval between rounds of interest requests.
+`WSS_MUX_PEER_RELAY=off` disables outbound interest requests, including
+manual refreshes. Request time adds to the interval between snapshots. A new
 subscription can miss selective events until a later refresh completes. A
 removed subscription can leave stale interest and cause unnecessary relay
 traffic to its peer, but that peer has already removed the subscription, so no

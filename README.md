@@ -141,7 +141,7 @@ All configuration is environment variables, read once at startup.
 | Var | Default | Meaning |
 |---|---|---|
 | `WSS_MUX_PUSH_AUTH_TOKEN` | — (required) | shared bearer secret for `POST /events*` |
-| `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push token |
+| `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push and SSE read tokens |
 | `WSS_MUX_HANDSHAKE_SIGNING_KEY` | — | HS256 client-token secret; optional if an Ed25519 key is set |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY` | — | Ed25519 (EdDSA) client-token public key, inline PEM |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE` | — | path to the Ed25519 public-key PEM file (alternative to inline) |

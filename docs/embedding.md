@@ -593,8 +593,8 @@ sleep between rounds and the time spent requesting advertisements. A removed
 subscription can cause temporary extra relay traffic. Missing interest data
 fails open to broadcast.
 Selective filtering requires HTTPS peer URLs and a fleet-shared
-`WSS_MUX_PEER_INTEREST_AUTH_TOKEN`, separate from the producer push token;
-an unset or blank token leaves peers on broadcast. To serve advertisements
+`WSS_MUX_PEER_INTEREST_AUTH_TOKEN` distinct from the producer push and SSE
+read tokens. An unset or blank token leaves peers on broadcast. To serve advertisements
 from a Rust embedder, use `wss_mux::server::serve(listener, state)` on a
 loopback listener behind the local TLS terminator.
 
@@ -611,16 +611,17 @@ result?;
 ```
 
 For a fixed fleet the worker publishes every configured URL for broadcast
-immediately. It excludes the bound listener from selective streams when it
-checks same-port addresses. A manifest reload updates which streams use
-that selection.
+immediately. Same-port peers can receive selective events at startup.
+The worker excludes the bound listener from selective relay when its IP
+matches a configured address or a later hostname lookup identifies it.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run
 `wss_mux::server::relay::refresh_peer_interests(&state).await` after peer
 or manifest changes. While selective relay is enabled, repeat it after
 each `state.config().peers.dns_refresh` interval. Await each refresh before
-scheduling the next.
+scheduling the next. The function returns immediately when
+`WSS_MUX_PEER_RELAY=off`, even with membership supplied by the embedder.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
 

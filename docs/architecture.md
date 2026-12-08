@@ -226,8 +226,8 @@ occupancy is near zero outside fanout bursts.
   after each round of interest requests. DNS discovery runs independently.
   These snapshots contain aggregate keys and stay in memory. Missing data
   falls back to broadcast. The HTTPS client uses a dedicated peer-interest
-  bearer, so producers cannot read advertisements. A snapshot records its request
-  scope; streams outside that scope fail open rather than looking unwanted.
+  bearer distinct from the producer and SSE read tokens. A snapshot records
+  its request scope; streams outside that scope fail open rather than looking unwanted.
   The counters are process-wide and unlabeled: the unwanted/relayed ratio
   measures aggregate waste, not a specific stream.
   `wss_mux_relay_events_skipped_total` counts aggregate event-peer

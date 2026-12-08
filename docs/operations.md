@@ -400,8 +400,9 @@ has no stream label, so it cannot make that choice on its own. Absent or
 
 Configure HTTPS peer URLs in `WSS_MUX_PEERS` and set one fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The server rejects a value equal to
-`WSS_MUX_PUSH_AUTH_TOKEN` at startup. Senders skip interest requests to
-HTTP peers, including peers from DNS discovery, and broadcast to them.
+`WSS_MUX_PUSH_AUTH_TOKEN` or `WSS_MUX_READ_AUTH_TOKEN` at startup. Senders
+skip interest requests to HTTP peers, including peers from DNS discovery,
+and broadcast to them.
 A missing, blank, or mismatched interest token also leaves the peer on broadcast.
 
 On each receiver, bind `WSS_MUX_LISTEN_ADDR` to a loopback endpoint such as
@@ -428,8 +429,9 @@ produces a wildcard, bounding memory while preserving delivery.
 Senders refresh advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`
 (default 3 seconds). Each round uses
 the current peer set. The interest worker sleeps for the configured interval
-after requests complete. DNS discovery runs independently. Filtering happens
-after coalescing, so peers can receive different subsets of the same batch.
+after requests complete. Set `WSS_MUX_PEER_RELAY=off` to disable outbound
+interest requests. Filtering happens after coalescing, so peers can receive
+different subsets of the same batch.
 
 The freshness tradeoff is explicit:
 
@@ -469,11 +471,11 @@ as soon as the server starts, including when another stream opts into
 selective relay. Including the local listener can deliver a broadcast event
 to local subscribers twice. `wss_mux_peers_known` counts the configured URLs.
 
-With a selective stream and an interest token, a background worker checks
-same-port addresses against the bound listener. Selective events can reach
-other ports immediately. Same-port hostnames become eligible for selective
-events after the lookup excludes the local listener. Disabling selective
-relay on a stream immediately restores broadcast delivery for that stream.
+With a selective stream and an interest token, same-port peers are eligible
+for selective events at startup. The worker excludes an IP literal pointing
+at the bound listener immediately and excludes a hostname once a lookup
+identifies it as the local listener. Disabling selective relay on a stream
+immediately restores broadcast delivery for that stream.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a
