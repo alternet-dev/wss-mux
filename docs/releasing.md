@@ -25,6 +25,5 @@ architecture.
 ## Retry a Homebrew update
 
 Rerun the `homebrew-tap` job if the formula update fails after publication.
-When the tap points to a release published later, it keeps that formula.
-Rerunning the tap job for the current release can pick up corrected Linux
-checksums.
+The job renders the workflow's tag using the Linux checksums currently on
+that release.

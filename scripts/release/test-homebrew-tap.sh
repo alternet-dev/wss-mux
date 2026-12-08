@@ -7,14 +7,21 @@ tmp=$(mktemp -d "$root/target/test-homebrew-tap.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 ruby -ryaml - "$root/.github/workflows" "$tmp" <<'RUBY'
-Dir.glob(File.join(ARGV[0], "*.yml")).each do |path|
+Dir.glob(File.join(ARGV[0], "*.{yml,yaml}")).each do |path|
   YAML.load_file(path).fetch("jobs").each_value do |job|
-    runners = if job["runs-on"] == '${{ matrix.runner }}'
-      job.dig("strategy", "matrix", "include").map { |entry| entry.fetch("runner") }
-    else
-      Array(job.fetch("runs-on"))
+    labels = job["runs-on"]
+    labels = labels["labels"] if labels.is_a?(Hash)
+    runners = Array(labels).flat_map do |label|
+      if label == '${{ matrix.runner }}'
+        matrix = job.fetch("strategy").fetch("matrix")
+        Array(matrix["runner"]) + Array(matrix["include"]).map { |entry| entry["runner"] }.compact
+      else
+        label
+      end
     end
-    abort "Expected Linux runners in #{path}" unless runners.all? { |runner| runner.start_with?("ubuntu-") }
+    if runners.any? { |runner| runner.match?(/\A(?:macos|darwin|windows)(?:-|\z)/i) }
+      abort "Expected Linux runners in #{path}"
+    end
   end
 end
 
@@ -67,16 +74,8 @@ fi
 MOCK
 cat > bin/gh <<'MOCK'
 #!/usr/bin/env bash
-set -eu
-[[ $# == 2 && $1 == api ]]
-case "$2" in
-  "repos/$REPO/releases/tags/v1.3.0") release_id=99; day=1 ;;
-  "repos/$REPO/releases/tags/v1.10.0") release_id=100; day=1 ;;
-  "repos/$REPO/releases/tags/v1.2") release_id=101; day=2 ;;
-  "repos/$REPO/releases/tags/v1.3.0-rc.1") release_id=102; day=3 ;;
-  *) exit 1 ;;
-esac
-printf '{"draft":false,"id":%d,"published_at":"2026-06-0%dT00:00:00Z"}\n' "$release_id" "$day"
+echo 'Unexpected GitHub CLI call in the tap regression' >&2
+exit 1
 MOCK
 cat > bin/curl <<'MOCK'
 #!/usr/bin/env bash
@@ -102,7 +101,7 @@ for checksum in missing invalid; do
   fi
 done
 
-# A legacy formula's Linux URL identifies the release after a squash.
+# An older tag can update the tap.
 cat > tap/Formula/wss-mux.rb <<'RUBY'
 class WssMux < Formula
   url "https://github.com/alternet-dev/wss-mux/releases/download/v1.10.0/wss-mux-v1.10.0-x86_64-unknown-linux-gnu.tar.gz"
@@ -110,14 +109,7 @@ end
 RUBY
 git -C tap add Formula/wss-mux.rb
 git -C tap commit -qm 'Update and format formulae'
-tip=$(git -C tap rev-parse HEAD)
-REF_NAME=v1.3.0 bash "$tmp/render.sh"
-(cd tap && REF_NAME=v1.3.0 bash "$tmp/publish.sh")
-test "$(git -C tap rev-parse HEAD)" = "$tip"
-test ! -e "$tmp/pushes"
-
-# A new maintenance release and a prerelease can both update the tap.
-for tag in v1.2 v1.3.0-rc.1; do
+for tag in v1.3.0 v1.2 v1.3.0-rc.1; do
   REF_NAME=$tag bash "$tmp/render.sh"
   ruby -c "$tmp/wss-mux.rb"
   grep -Fq "url \"https://github.com/$REPO.git\", tag: \"$tag\", revision: \"$source_commit\"" "$tmp/wss-mux.rb"
@@ -135,4 +127,4 @@ REF_NAME=v1.3.0-rc.1 FIXTURE_CHECKSUM=1 bash "$tmp/render.sh"
 (cd tap && REF_NAME=v1.3.0-rc.1 bash "$tmp/publish.sh")
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && REF_NAME=v1.3.0-rc.1 bash "$tmp/publish.sh")
-test "$(grep -c '^push$' "$tmp/pushes")" -eq 3
+test "$(grep -c '^push$' "$tmp/pushes")" -eq 4

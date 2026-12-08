@@ -380,41 +380,14 @@ jobs:
       - name: Commit + push to tap
         working-directory: tap
         env:
-          GH_TOKEN: ${{ github.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
         run: |
           set -euo pipefail
-          release_order() {
-            local release published_at id
-            release=$(gh api "repos/$REPO/releases/tags/$1" |
-              jq -er 'select(.draft == false and .published_at != null) | [.published_at, .id] | @tsv') || return 1
-            read -r published_at id <<< "$release"
-            printf '%s %020d\n' "$published_at" "$id"
-          }
-
-          formula=Formula/wss-mux.rb
-          if [[ -f $formula ]]; then
-            # The Linux URL identifies the release even after tap history is squashed.
-            current_tag_path=$(awk -F/ -v repo="$REPO" '
-              $1 ~ /^[[:space:]]*url "https:$/ && $3 "/" $4 "/" $5 == "github.com/" repo &&
-                $6 == "releases" && $7 == "download" {print $8; exit}
-            ' "$formula")
-            tag_path=$(jq -rn --arg tag "$REF_NAME" '$tag | @uri')
-            if [[ -n $current_tag_path && $current_tag_path != "$tag_path" ]]; then
-              current=$(release_order "$current_tag_path")
-              candidate=$(release_order "$tag_path")
-              if [[ $candidate < $current ]]; then
-                echo "The tap already points to a release published after $REF_NAME."
-                exit 0
-              fi
-            fi
-          fi
-
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          cp "$RUNNER_TEMP/wss-mux.rb" "$formula"
-          git add "$formula"
+          cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb
+          git add Formula/wss-mux.rb
           if git diff --cached --quiet; then
             echo "no formula change"
             exit 0
