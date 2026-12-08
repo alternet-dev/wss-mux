@@ -166,7 +166,7 @@ def run(binary, directory, peer, coalesce_ms, tls):
         "WSS_MUX_HANDSHAKE_SIGNING_KEY": "test-key",
         "WSS_MUX_STREAMS_MANIFEST_PATH": str(manifest),
         "WSS_MUX_PEER_CA_FILE": str(directory / "ca.pem"),
-        "WSS_MUX_PEERS": f"http://localhost:{port},https://127.0.0.1:{peer.server_port}",
+        "WSS_MUX_PEERS": f"http://127.0.0.1:{port},https://127.0.0.1:{peer.server_port}",
         "WSS_MUX_PEER_DNS_REFRESH_SECS": "1",
         "WSS_MUX_RELAY_COALESCE_MS": str(coalesce_ms),
         "WSS_MUX_RELAY_COALESCE_MAX_EVENTS": "2",

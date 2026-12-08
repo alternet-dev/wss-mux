@@ -25,6 +25,9 @@
 
 mod client;
 mod discovery;
+#[cfg(test)]
+#[path = "../../tests/peers/static_discovery.rs"]
+mod static_discovery_tests;
 mod url;
 
 pub(crate) use client::build_interest_client;
@@ -105,7 +108,10 @@ where
     }
     let listener = listener.into();
     if !cfg.static_peers.is_empty() {
-        return exclude_static_self(&cfg.static_peers, listener, probe).await;
+        return exclude_static_self(&cfg.static_peers, listener, probe, |peer| {
+            resolve_fqdn(&peer.host, peer.port)
+        })
+        .await;
     }
     let fqdn = match &cfg.peer_dns {
         Some(dns) => dns.clone(),
@@ -163,11 +169,15 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
     }
 }
 
-async fn exclude_static_self(
-    configured: &[PeerUrl],
+async fn exclude_static_self<'a, F>(
+    configured: &'a [PeerUrl],
     listener: DiscoveryListener,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
-) -> Vec<PeerUrl> {
+    resolve: impl Fn(&'a PeerUrl) -> F,
+) -> Vec<PeerUrl>
+where
+    F: std::future::Future<Output = Vec<SocketAddr>>,
+{
     let Some(bound) = listener.bind_ip else {
         return configured.to_vec();
     };
@@ -177,10 +187,7 @@ async fn exclude_static_self(
         if peer.port == listener.port {
             let local = match peer.host.parse::<IpAddr>() {
                 Ok(ip) => is_self(ip),
-                Err(_) => resolve_fqdn(&peer.host, peer.port)
-                    .await
-                    .iter()
-                    .any(|addr| is_self(addr.ip())),
+                Err(_) => resolve(peer).await.iter().any(|addr| is_self(addr.ip())),
             };
             if local {
                 continue;

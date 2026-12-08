@@ -12,7 +12,7 @@ use wss_mux::server::AppState;
 use crate::common::{
     connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
     spawn_server, spawn_server_on, test_config, test_state, test_state_with_manifest, Ws,
-    PEER_INTEREST_TOKEN, PUSH_TOKEN,
+    PEER_INTEREST_TOKEN, PUSH_TOKEN, SIGNING_KEY,
 };
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
@@ -394,51 +394,55 @@ fn read_and_interest_credentials_must_be_distinct_at_embedded_startup() {
     );
 }
 
-#[tokio::test]
-async fn static_discovery_excludes_the_listener_and_preserves_other_ports() {
-    use wss_mux::peers::{discover_with, parse_static_peers};
+#[test]
+fn signing_key_and_interest_bearer_must_be_distinct_at_binary_startup() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .env_clear()
+        .env("WSS_MUX_PUSH_AUTH_TOKEN", PUSH_TOKEN)
+        .env(
+            "WSS_MUX_PEER_INTEREST_AUTH_TOKEN",
+            format!(" {SIGNING_KEY} "),
+        )
+        .env("WSS_MUX_HANDSHAKE_SIGNING_KEY", SIGNING_KEY)
+        .env("WSS_MUX_STREAMS_MANIFEST_PATH", "missing-test-manifest")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("must differ") && error.contains("WSS_MUX_HANDSHAKE_SIGNING_KEY"),
+        "binary startup must reject a shared signing key before loading the manifest"
+    );
+    assert!(!error.contains(SIGNING_KEY));
+}
 
-    let mut config = test_config().peers;
-    config.static_peers = parse_static_peers(
-        "http://127.0.0.1:8080,http://localhost:8080,https://localhost:8443,http://192.0.2.4:8080",
-    )
-    .unwrap();
-    let listener: SocketAddr = "0.0.0.0:8080".parse().unwrap();
-    let peers = discover_with(
-        &config,
-        listener,
-        || None,
-        |ip| ip.is_loopback().then_some(ip),
-    )
-    .await;
-    assert_eq!(peers, config.static_peers[2..]);
+#[test]
+fn signing_key_and_interest_bearer_must_be_distinct_at_embedded_startup() {
+    for signing_key in [SIGNING_KEY.to_owned(), format!(" {SIGNING_KEY} ")] {
+        let mut config = test_config();
+        config.handshake_keys.hs256_secret = Some(signing_key);
+        config.peer_interest_auth_token = Some(format!(" {SIGNING_KEY} "));
+        assert!(
+            AppState::try_new(config).is_err(),
+            "embedded startup accepted a shared signing key and interest bearer"
+        );
+    }
 }
 
 #[tokio::test]
 async fn port_only_discovery_preserves_configured_peers_when_bind_ip_is_unknown() {
-    use wss_mux::peers::{discover_with, parse_static_peers};
-
-    let mut config = test_config().peers;
-    config.static_peers = parse_static_peers("127.0.0.2:8080").unwrap();
-    let peers = discover_with(&config, 8080, || None, Some).await;
-    assert_eq!(peers, config.static_peers);
-}
-
-#[tokio::test]
-async fn specific_bind_keeps_other_listener_addresses_on_the_same_port() {
     use wss_mux::peers::{discover, discover_with, parse_static_peers};
 
     let mut config = test_config().peers;
-    config.static_peers = parse_static_peers(
-        "127.0.0.1:8080,http://[::ffff:127.0.0.1]:8080,127.0.0.2:8080,https://localhost:8443",
-    )
-    .unwrap();
-    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let expected = &config.static_peers[2..];
-    assert_eq!(discover(&config, listener).await, expected);
+    config.static_peers = parse_static_peers("127.0.0.2:8080,https://localhost:8080").unwrap();
+    let port = "8080";
     assert_eq!(
-        discover_with(&config, listener, || None, Some).await,
-        expected
+        discover(&config, port.parse().unwrap()).await,
+        config.static_peers
+    );
+    assert_eq!(
+        discover_with(&config, port.parse().unwrap(), || None, Some).await,
+        config.static_peers
     );
 }
 
