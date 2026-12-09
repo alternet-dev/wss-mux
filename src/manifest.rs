@@ -145,19 +145,20 @@ impl Manifest {
                 })
                 .collect(),
         };
-        manifest.validate()?;
-
-        for (key, index) in ignored_fields {
-            // Resolve stream names after decoding so the `stream` key can
-            // appear anywhere in an entry.
-            let stream = index.and_then(|index| manifest.streams.get(index));
-            tracing::warn!(
-                manifest = %path.display(),
-                key,
-                stream = stream.map(|stream| stream.name.as_str()),
-                "ignoring unknown manifest key"
-            );
+        if manifest.version == 1 {
+            for (key, index) in ignored_fields {
+                // Resolve stream names after decoding so the `stream` key can
+                // appear anywhere in an entry.
+                let stream = index.and_then(|index| manifest.streams.get(index));
+                tracing::warn!(
+                    manifest = %path.display(),
+                    key,
+                    stream = stream.map(|stream| stream.name.as_str()),
+                    "ignoring unknown manifest key"
+                );
+            }
         }
+        manifest.validate()?;
         Ok(manifest)
     }
 

@@ -368,8 +368,9 @@ At v1.0 and later, manifest changes follow these SemVer rules:
 When the server loads or reloads a version 1 manifest, it ignores
 unknown keys at the top level and in stream entries. It logs one
 warning per unknown key and includes the stream name for stream keys.
-Rejecting unknown keys at server load time requires a new manifest
-schema version.
+The server logs these warnings even if the decoded manifest fails
+validation. Rejecting unknown keys at server load time requires a
+new manifest schema version.
 
 `wss-mux validate-manifest` rejects unknown keys. Run it with the
 target release before deployment to catch misspelled options and keys
