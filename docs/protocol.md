@@ -398,12 +398,15 @@ dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
 interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
 `WSS_MUX_READ_AUTH_TOKEN`, or `WSS_MUX_HANDSHAKE_SIGNING_KEY` after
 trimming whitespace for the comparison. The sender uses the same direct
-HTTPS address for the advertisement and relay deliveries that include
-selective events retained by its filter. DNS hostnames still supply the
-TLS identity. Both requests ignore redirects. A delivery containing only
-broadcast events follows the ordinary relay client's redirect policy.
-HTTP peers and HTTPS hostnames with zero or multiple resolved addresses
-receive unconditional broadcast. The receiving TLS proxy forwards the request
+HTTPS address for the advertisement and the relay of events selected by that
+advertisement. DNS hostnames still supply the TLS identity. Both requests
+ignore redirects. Broadcast events and events outside a snapshot's scope
+use the ordinary relay client's redirect policy. A batch with both kinds
+of delivery is split into consecutive POSTs to preserve event order.
+A static HTTPS hostname on the listener's port whose addresses all match
+the listener is excluded for selective events. HTTP peers and other HTTPS
+hostnames with zero or multiple resolved addresses receive unconditional
+broadcast. The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
 blank interest token yields 503 and senders broadcast.
