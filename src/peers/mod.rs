@@ -120,15 +120,6 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
         || (bound.is_unspecified() && (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip))
 }
 
-pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: SocketAddr) -> bool {
-    peer.port == listener.port()
-        && peer
-            .host
-            .trim_matches(['[', ']'])
-            .parse()
-            .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StaticInterestAddress {
     Listener,
@@ -165,7 +156,7 @@ where
         .iter()
         .filter(|peer| peer.scheme == Scheme::Https && peer.port == listener.port())
     {
-        if let Ok(ip) = peer.host.parse() {
+        if let Ok(ip) = peer.host.trim_matches(['[', ']']).parse() {
             if is_listener_ip(listener.ip(), ip, &probe) {
                 interest_addresses.insert(peer.clone(), StaticInterestAddress::Listener);
             }

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use wss_mux::config::Config;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
@@ -12,8 +13,10 @@ use wss_mux::server::{build_server, serve, AppState};
 use crate::common::{
     connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
     spawn_server, spawn_server_on, test_config, test_state, test_state_with_manifest, Ws,
-    PEER_INTEREST_TOKEN, PUSH_TOKEN, SIGNING_KEY,
+    PUSH_TOKEN, SIGNING_KEY,
 };
+
+const PEER_INTEREST_TOKEN: &str = "test-peer-interest-token";
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
 fn peer(addr: SocketAddr) -> PeerUrl {
@@ -75,8 +78,14 @@ streams:
     .expect("selective manifest")
 }
 
+fn interest_config() -> Config {
+    let mut config = test_config();
+    config.peer_interest_auth_token = Some(PEER_INTEREST_TOKEN.into());
+    config
+}
+
 fn selective_state() -> AppState {
-    let state = test_state();
+    let state = AppState::new(interest_config());
     state.set_manifest(selective_manifest());
     state
 }
@@ -396,7 +405,7 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
 
 #[tokio::test]
 async fn interest_response_budget_preserves_small_and_absent_streams() {
-    let state = test_state();
+    let state = AppState::new(interest_config());
     state.set_manifest(
         Manifest::from_str(
             "version: 1\nstreams:\n  - {stream: a_large, subscribe: [member], selective_relay: true}\n  - {stream: b_large, subscribe: [member], selective_relay: true}\n  - {stream: small, subscribe: [member], selective_relay: true}\n  - {stream: absent, subscribe: [member], selective_relay: true}\n",
@@ -594,7 +603,7 @@ async fn interest_refresh_skips_plaintext_peers() {
 
 #[tokio::test]
 async fn manual_interest_refresh_respects_disabled_relay() {
-    let mut config = test_config();
+    let mut config = interest_config();
     config.peers.relay_enabled = false;
     let state = AppState::new(config);
     state.set_manifest(selective_manifest());
@@ -643,7 +652,7 @@ async fn canceling_embedded_server_stops_peer_refresher() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_addr = listener.local_addr().unwrap();
     let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = test_config();
+    let mut config = interest_config();
     config.peers.static_peers = vec![PeerUrl {
         scheme: Scheme::Https,
         ..peer(remote.local_addr().unwrap())

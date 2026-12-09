@@ -274,15 +274,16 @@ async fn refresh_peer_interests_with<F>(
         return;
     }
     let body = Bytes::from(body);
-    let addresses = static_interest_addresses(&routing.peers, listener, resolve).await;
+    let addresses = static_interest_addresses(&routing.peers, listener, &resolve).await;
     state.set_static_interest_addresses(addresses.clone());
     let fetches = routing.peers.iter().map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
         let addresses = &addresses;
+        let resolve = &resolve;
         async move {
             let Some((address, client)) =
-                peer_interest_endpoint(state, peer, client, addresses).await
+                peer_interest_endpoint(state, peer, client, addresses, resolve).await
             else {
                 state.set_peer_interest(peer, None);
                 return;
@@ -326,12 +327,16 @@ async fn refresh_peer_interests_with<F>(
 
 /// An advertisement can suppress delivery only to the endpoint that supplied
 /// it. Resolve hostnames before querying and leave ambiguous DNS on broadcast.
-async fn peer_interest_endpoint(
+async fn peer_interest_endpoint<F>(
     state: &AppState,
     peer: &PeerUrl,
     ip_client: &reqwest::Client,
     discovered: &StaticInterestAddresses,
-) -> Option<(SocketAddr, reqwest::Client)> {
+    resolve: impl FnOnce(&PeerUrl) -> F,
+) -> Option<(SocketAddr, reqwest::Client)>
+where
+    F: Future<Output = Vec<SocketAddr>>,
+{
     if peer.scheme != Scheme::Https {
         return None;
     }
@@ -346,7 +351,7 @@ async fn peer_interest_endpoint(
     let address = match discovered.get(peer) {
         Some(StaticInterestAddress::Remote(address)) => *address,
         Some(StaticInterestAddress::Listener | StaticInterestAddress::Unpinnable) => return None,
-        None => unique_peer_address(&resolve_peer_addresses(peer, cfg.relay_timeout).await)?,
+        None => unique_peer_address(&resolve(peer).await)?,
     };
     if let Some(cached) = state.peer_interest(peer) {
         if cached.address == address {

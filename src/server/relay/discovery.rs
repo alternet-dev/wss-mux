@@ -1,5 +1,5 @@
 use crate::config::PeerConfig;
-use crate::peers::{static_peer_is_listener, PeerUrl};
+use crate::peers::PeerUrl;
 use crate::server::AppState;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -54,14 +54,7 @@ pub fn spawn_peer_refresher(state: AppState, listener: SocketAddr) -> Option<Pee
             }
         })
     } else {
-        state.set_peers(
-            peer_cfg
-                .static_peers
-                .iter()
-                .filter(|peer| !static_peer_is_listener(peer, listener))
-                .cloned()
-                .collect(),
-        );
+        state.set_peers(peer_cfg.static_peers.clone());
         state.config().peer_interest_auth_token.as_ref()?;
         let timeout = peer_cfg.relay_timeout;
         tokio::spawn(refresh_static_peers(
