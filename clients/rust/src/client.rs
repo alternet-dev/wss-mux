@@ -16,20 +16,21 @@
 //! never touches them directly. That keeps the locking story trivial —
 //! all WS access is single-threaded inside the task.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::sink::SinkExt;
 use futures_util::stream::StreamExt;
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::error::WssMuxError;
 use crate::types::{
@@ -63,7 +64,7 @@ pub enum ConnectionState {
     /// WS open; the auth frame is being / has just been written.
     /// Auth is acked by absence — a 4401 close shortly after means
     /// the token was rejected and the drive will transition to
-    /// `Reconnecting`.
+    /// `Reconnecting`. Reconnects also check for a Pong after auth.
     Authenticating,
     /// Connection is up and serving subscribe / publish.
     Ready,
@@ -103,7 +104,30 @@ pub struct ClientBuilder {
     get_token: Option<BoxedTokenSource>,
     reconnect: ReconnectOptions,
     publish_settle: Duration,
+    options: ClientOptions,
 }
+
+struct ClientOptions {
+    subscription_capacity: usize,
+    token_timeout: Duration,
+    connect_timeout: Duration,
+    ping_interval: Duration,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            subscription_capacity: 1024,
+            token_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+const MAX_SUBSCRIBE_RETRIES: u32 = 8;
+const STABLE_CONNECTION: Duration = Duration::from_secs(5);
+const RECONNECT_PING: &[u8] = b"wss-mux reconnect";
 
 /// Default time `publish()` waits for a possible error frame before
 /// resolving. Matches the TypeScript SDK's `publishSettleMs` default.
@@ -124,6 +148,7 @@ impl ClientBuilder {
             get_token: None,
             reconnect: ReconnectOptions::default(),
             publish_settle: DEFAULT_PUBLISH_SETTLE,
+            options: ClientOptions::default(),
         }
     }
 
@@ -160,6 +185,33 @@ impl ClientBuilder {
         self
     }
 
+    /// Maximum queued events per subscription. Defaults to 1024.
+    /// Must be between 1 and [`tokio::sync::Semaphore::MAX_PERMITS`].
+    pub fn subscription_capacity(mut self, capacity: usize) -> Self {
+        self.options.subscription_capacity = capacity;
+        self
+    }
+
+    /// Time allowed for each token request. Defaults to 30 seconds.
+    pub fn token_timeout(mut self, timeout: Duration) -> Self {
+        self.options.token_timeout = timeout;
+        self
+    }
+
+    /// Time allowed to establish a WebSocket connection, including writing
+    /// auth and checking that a reconnect is usable. Defaults to 30 seconds.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.options.connect_timeout = timeout;
+        self
+    }
+
+    /// Interval between WebSocket Pings. Defaults to 30 seconds.
+    /// Must be positive. Two intervals of silence end the connection.
+    pub fn ping_interval(mut self, interval: Duration) -> Self {
+        self.options.ping_interval = interval;
+        self
+    }
+
     /// Connect and authenticate, returning a client handle.
     ///
     /// Returns once the WebSocket is open and the auth frame has been
@@ -174,19 +226,36 @@ impl ClientBuilder {
             .get_token
             .ok_or_else(|| WssMuxError::Usage("get_token is required".into()))?;
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), WssMuxError>>();
-        // Pre-seeded at `Idle`; the drive task pushes every transition
-        // through this sender. Consumers obtain receivers via
-        // `WssMuxClient::state_changes`.
-        let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.options.subscription_capacity)
+        {
+            return Err(WssMuxError::Usage("invalid subscription capacity".into()));
+        }
+        let interval = self.options.ping_interval;
+        if interval.is_zero()
+            || Instant::now()
+                .checked_add(interval.saturating_mul(2))
+                .is_none()
+        {
+            return Err(WssMuxError::Usage("invalid ping interval".into()));
+        }
 
-        let drive = Drive {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
+        let shutdown = Arc::new(Notify::new());
+        let inner = Arc::new(ClientInner {
+            cmd_tx,
+            shutdown: shutdown.clone(),
+            state_rx,
+        });
+
+        let mut drive = Drive {
             url,
             get_token,
             reconnect: self.reconnect,
             publish_settle: self.publish_settle,
+            options: self.options,
             cmd_rx,
+            client: Arc::downgrade(&inner),
             cached_token: None,
             subs: HashMap::new(),
             next_sub_counter: 1,
@@ -194,21 +263,10 @@ impl ClientBuilder {
             next_pub_counter: 1,
             state_tx,
         };
-        let join = tokio::spawn(drive.run(ready_tx));
-
-        // Block on the initial connect attempt. After this returns the
-        // drive task owns the WS and stays alive for subscribe/close.
-        ready_rx
-            .await
-            .map_err(|_| WssMuxError::Transport("drive task aborted before ready".into()))??;
-
-        Ok(WssMuxClient {
-            inner: Arc::new(ClientInner {
-                cmd_tx,
-                drive_join: Mutex::new(Some(join)),
-                state_rx,
-            }),
-        })
+        let conn = drive.connect(false).await?;
+        drive.set_state(ConnectionState::Ready);
+        tokio::spawn(drive.run(conn, shutdown));
+        Ok(WssMuxClient { inner })
     }
 }
 
@@ -220,8 +278,14 @@ pub struct WssMuxClient {
 
 struct ClientInner {
     cmd_tx: mpsc::UnboundedSender<Command>,
-    drive_join: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.shutdown.notify_one();
+    }
 }
 
 impl WssMuxClient {
@@ -237,8 +301,8 @@ impl WssMuxClient {
         *self.inner.state_rx.borrow()
     }
 
-    /// Returns a [`watch::Receiver`] that yields every connection-state
-    /// transition. Each call returns a fresh receiver initialized at
+    /// Returns a [`watch::Receiver`] that observes connection-state
+    /// transitions. Each call returns a fresh receiver initialized at
     /// the current state, so awaiting `changed()` once yields the
     /// *next* transition, not the current one. Mirrors the TS SDK's
     /// `onStateChange` callback in idiomatic async Rust.
@@ -253,7 +317,9 @@ impl WssMuxClient {
     /// # }
     /// ```
     pub fn state_changes(&self) -> watch::Receiver<ConnectionState> {
-        self.inner.state_rx.clone()
+        let mut rx = self.inner.state_rx.clone();
+        rx.borrow_and_update();
+        rx
     }
 
     /// Subscribe to events on `stream`, optionally narrowed by `key`.
@@ -272,7 +338,6 @@ impl WssMuxClient {
             .send(Command::Subscribe {
                 stream: stream.into(),
                 key: key.map(str::to_owned),
-                drop_tx: self.inner.cmd_tx.clone(),
                 resp: resp_tx,
             })
             .map_err(|_| WssMuxError::Closed)?;
@@ -313,16 +378,13 @@ impl WssMuxClient {
     /// Graceful close. After this call no more operations are accepted.
     /// Active subscriptions' receivers will return `None`.
     pub async fn close(self) -> Result<(), WssMuxError> {
-        // Best-effort: if drive task already gone, this is a no-op.
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let _ = self.inner.cmd_tx.send(Command::Close { ack: ack_tx });
-        // Wait for the drive task's ack; if it dropped without acking,
-        // we still consider close complete.
-        let _ = ack_rx.await;
-        if let Some(handle) = self.inner.drive_join.lock().await.take() {
-            // Bound the join so a stuck drive task can't wedge close().
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        }
+        self.inner.shutdown.notify_one();
+        let mut states = self.state_changes();
+        let _ = time::timeout(
+            Duration::from_millis(1500),
+            states.wait_for(|state| *state == ConnectionState::Closed),
+        )
+        .await;
         Ok(())
     }
 }
@@ -332,8 +394,9 @@ impl WssMuxClient {
 /// already gone, the drop is silent).
 pub struct Subscription {
     id: SubscriptionId,
-    rx: mpsc::UnboundedReceiver<Result<EventFrame, WssMuxError>>,
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    rx: mpsc::Receiver<EventFrame>,
+    terminal: Option<oneshot::Receiver<WssMuxError>>,
+    client: Arc<ClientInner>,
 }
 
 impl Subscription {
@@ -346,12 +409,16 @@ impl Subscription {
     /// when the subscription is terminated (server-side fatal error,
     /// client close, or unsubscribe).
     pub async fn recv(&mut self) -> Option<Result<EventFrame, WssMuxError>> {
-        self.rx.recv().await
+        if let Some(event) = self.rx.recv().await {
+            return Some(Ok(event));
+        }
+        let error = self.terminal.as_mut()?.await.ok();
+        self.terminal = None;
+        error.map(Err)
     }
 
     /// Explicitly unsubscribe. Idempotent; equivalent to dropping the
-    /// subscription but lets the caller await acknowledgement that the
-    /// drive task has processed the command.
+    /// subscription.
     pub async fn unsubscribe(mut self) -> Result<(), WssMuxError> {
         let id = std::mem::take(&mut self.id);
         if id.is_empty() {
@@ -362,8 +429,12 @@ impl Subscription {
         Ok(())
     }
 
-    fn send_unsub(&self, id: &str) {
-        let _ = self.cmd_tx.send(Command::Unsubscribe { id: id.into() });
+    fn send_unsub(&mut self, id: &str) {
+        self.rx.close();
+        let _ = self
+            .client
+            .cmd_tx
+            .send(Command::Unsubscribe { id: id.into() });
     }
 }
 
@@ -378,20 +449,14 @@ impl Drop for Subscription {
 
 // --- internals ---
 
+type SubscribeResponse = oneshot::Sender<Result<Subscription, WssMuxError>>;
+type PublishResponse = oneshot::Sender<Result<(), WssMuxError>>;
+
 enum Command {
     Subscribe {
         stream: String,
         key: Option<String>,
-        /// A clone of the public `cmd_tx`. Stashed into the new
-        /// `Subscription` so its `Drop` impl can post `Unsubscribe`
-        /// back through the same channel. Cloning into the command
-        /// (rather than holding a permanent clone in `Drive`) keeps
-        /// the drop semantics clean: when every public handle is
-        /// gone, the only senders left are the per-subscription
-        /// clones, and once those drop the receiver closes and the
-        /// drive task exits.
-        drop_tx: mpsc::UnboundedSender<Command>,
-        resp: oneshot::Sender<Result<Subscription, WssMuxError>>,
+        resp: SubscribeResponse,
     },
     Unsubscribe {
         id: SubscriptionId,
@@ -400,17 +465,73 @@ enum Command {
         stream: String,
         key: Option<String>,
         payload: Value,
-        resp: oneshot::Sender<Result<(), WssMuxError>>,
-    },
-    Close {
-        ack: oneshot::Sender<()>,
+        resp: PublishResponse,
     },
 }
 
 struct ActiveSub {
     stream: String,
     key: Option<String>,
-    tx: mpsc::UnboundedSender<Result<EventFrame, WssMuxError>>,
+    tx: mpsc::Sender<EventFrame>,
+    // Keep the terminal error outside the event queue so a full queue can
+    // drain in order before the receiver sees the error.
+    terminal: oneshot::Sender<WssMuxError>,
+    waiting: Option<WaitingSub>,
+    retries: u32,
+    retry_scheduled: bool,
+}
+
+struct WaitingSub {
+    resp: SubscribeResponse,
+    rx: mpsc::Receiver<EventFrame>,
+    terminal: oneshot::Receiver<WssMuxError>,
+}
+
+impl ActiveSub {
+    fn is_live(&self) -> bool {
+        !self.tx.is_closed()
+            && !self
+                .waiting
+                .as_ref()
+                .is_some_and(|sub| sub.resp.is_closed())
+    }
+
+    async fn subscribe(
+        &mut self,
+        conn: &mut Connection,
+        id: &str,
+        client: &Weak<ClientInner>,
+    ) -> Result<(), WssMuxError> {
+        send_frame(
+            conn,
+            &ClientFrame::Subscribe {
+                id: id.into(),
+                stream: self.stream.clone(),
+                key: self.key.clone(),
+            },
+        )
+        .await?;
+
+        if let Some(waiting) = self.waiting.take() {
+            if let Some(client) = client.upgrade() {
+                let _ = waiting.resp.send(Ok(Subscription {
+                    id: id.into(),
+                    rx: waiting.rx,
+                    terminal: Some(waiting.terminal),
+                    client,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn end(self, error: WssMuxError) {
+        if let Some(waiting) = self.waiting {
+            let _ = waiting.resp.send(Err(error));
+        } else {
+            let _ = self.terminal.send(error);
+        }
+    }
 }
 
 struct Drive {
@@ -418,268 +539,233 @@ struct Drive {
     get_token: BoxedTokenSource,
     reconnect: ReconnectOptions,
     publish_settle: Duration,
+    options: ClientOptions,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
+    client: Weak<ClientInner>,
     cached_token: Option<String>,
     subs: HashMap<SubscriptionId, ActiveSub>,
     next_sub_counter: u64,
-    /// Publishes that have been written to the wire but neither rejected
-    /// by an error frame nor passed their settle window. Resolved when
-    /// the settle timer fires; rejected when a matching error arrives or
-    /// the connection drops.
-    pending_pubs: HashMap<PublishId, oneshot::Sender<Result<(), WssMuxError>>>,
+    // Publishes stay here until their settle timer, a matching protocol
+    // error, or the end of their connection.
+    pending_pubs: HashMap<PublishId, PublishResponse>,
     next_pub_counter: u64,
-    /// Pushes every connection-state transition out to any
-    /// `WssMuxClient::state_changes` receivers. Initialised at `Idle`
-    /// in `ClientBuilder::build`.
     state_tx: watch::Sender<ConnectionState>,
 }
 
-/// Settle timer: yields a publish id when its settle window elapses.
-type SettleTimer = Pin<Box<dyn Future<Output = PublishId> + Send>>;
+type IdTimers = FuturesUnordered<Pin<Box<dyn Future<Output = String> + Send>>>;
 
 impl Drive {
-    /// Push a new connection state to the watch channel. Idempotent —
-    /// `watch::Sender::send` skips no-op transitions, so callers can
-    /// emit eagerly without guarding for duplicates.
-    fn set_state(&self, s: ConnectionState) {
-        // No receivers is not an error — `client.state()` still reads
-        // the latest value from the sender's side.
-        let _ = self.state_tx.send(s);
+    fn set_state(&self, state: ConnectionState) {
+        self.state_tx.send_if_modified(|current| {
+            if *current == state {
+                return false;
+            }
+            *current = state;
+            true
+        });
     }
 
-    async fn run(mut self, ready: oneshot::Sender<Result<(), WssMuxError>>) {
-        // Initial connect.
-        let mut conn = match self.connect(true).await {
-            Ok(c) => {
-                let _ = ready.send(Ok(()));
-                c
-            }
-            Err(e) => {
-                self.set_state(ConnectionState::Closed);
-                let _ = ready.send(Err(e));
-                return;
-            }
+    async fn run(mut self, initial: Connection, shutdown: Arc<Notify>) {
+        let mut connection = Some(initial);
+        // Closing takes precedence over queued work and can cancel any
+        // async network operation, including reconnect and socket writes.
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.notified() => Ok(()),
+            result = self.run_connections(&mut connection) => result,
         };
 
-        // Outer loop: each iteration drives one connection until it
-        // closes, then reconnects (or exits if exhausted).
-        let mut reconnect_attempt: u32 = 0;
-        loop {
-            let outcome = self.run_one_connection(&mut conn).await;
-            match outcome {
-                ConnectionOutcome::Closed => {
-                    self.fail_all_pending_pubs(WssMuxError::Closed);
-                    self.set_state(ConnectionState::Closed);
-                    break;
+        self.cmd_rx.close();
+        if result.is_ok() {
+            self.set_state(ConnectionState::Closing);
+            if let Some(mut conn) = connection.take() {
+                let close = Message::Close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "client close".into(),
+                }));
+                let _ = time::timeout(Duration::from_secs(1), conn.ws.send(close)).await;
+            }
+        }
+
+        let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
+        self.fail_pending_publishes(error);
+        for (_, sub) in self.subs.drain() {
+            if result.is_err() {
+                sub.end(error.clone());
+            }
+        }
+        // Calls queued during an outage receive the terminal error even
+        // though they never reached a socket.
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                Command::Subscribe { resp, .. } => {
+                    let _ = resp.send(Err(error.clone()));
                 }
-                ConnectionOutcome::ClosedByServer { code, reason } => {
-                    let refresh = code == CLOSE_UNAUTHENTICATED;
+                Command::Publish { resp, .. } => {
+                    let _ = resp.send(Err(error.clone()));
+                }
+                Command::Unsubscribe { .. } => {}
+            }
+        }
+        self.set_state(ConnectionState::Closed);
+    }
 
-                    // Pending publishes can't be acked across a fresh
-                    // connection — the server has no record of them.
-                    // Reject immediately rather than letting the settle
-                    // timer eventually resolve them to false-positive Ok.
-                    self.fail_all_pending_pubs(WssMuxError::ConnectionClosed {
-                        code,
-                        reason: reason.clone(),
-                    });
+    async fn run_connections(
+        &mut self,
+        connection: &mut Option<Connection>,
+    ) -> Result<(), WssMuxError> {
+        let mut attempt = 0u32;
+        let mut replay = false;
+        loop {
+            let conn = connection.as_mut().expect("a live connection");
+            let Err(mut error) = self.run_one_connection(conn, replay).await else {
+                return Ok(());
+            };
+            if conn.received_event || conn.opened_at.elapsed() >= STABLE_CONNECTION {
+                attempt = 0;
+            }
+            *connection = None;
+            self.fail_pending_publishes(&error);
 
-                    if code == CLOSE_BAD_FRAME {
-                        // Protocol bug on our side; don't loop reconnects.
-                        self.fail_all_subs(WssMuxError::ConnectionClosed { code, reason });
-                        self.set_state(ConnectionState::Closed);
-                        return;
+            loop {
+                match error {
+                    WssMuxError::ConnectionClosed {
+                        code: CLOSE_BAD_FRAME,
+                        ..
+                    } => return Err(error),
+                    WssMuxError::ConnectionClosed {
+                        code: CLOSE_UNAUTHENTICATED,
+                        ..
+                    } => {
+                        self.cached_token = None;
                     }
+                    _ => {}
+                }
+                if self
+                    .reconnect
+                    .max_attempts
+                    .is_some_and(|cap| attempt >= cap)
+                {
+                    return Err(WssMuxError::ReconnectExhausted);
+                }
 
-                    if let Some(cap) = self.reconnect.max_attempts {
-                        if reconnect_attempt >= cap {
-                            self.fail_all_subs(WssMuxError::ReconnectExhausted);
-                            self.set_state(ConnectionState::Closed);
-                            return;
-                        }
+                self.set_state(ConnectionState::Reconnecting);
+                self.subs.retain(|_, sub| sub.is_live());
+                time::sleep(backoff(attempt, &self.reconnect)).await;
+                attempt = attempt.saturating_add(1);
+
+                match self.connect(true).await {
+                    Ok(conn) => {
+                        *connection = Some(conn);
+                        replay = true;
+                        break;
                     }
-
-                    self.set_state(ConnectionState::Reconnecting);
-                    let backoff = backoff_at(reconnect_attempt, &self.reconnect);
-                    reconnect_attempt = reconnect_attempt.saturating_add(1);
-                    tokio::time::sleep(backoff).await;
-
-                    match self.connect(refresh).await {
-                        Ok(c) => {
-                            conn = c;
-                            reconnect_attempt = 0;
-                            // Replay subscriptions.
-                            for (id, sub) in &self.subs {
-                                let frame = ClientFrame::Subscribe {
-                                    id: id.clone(),
-                                    stream: sub.stream.clone(),
-                                    key: sub.key.clone(),
-                                };
-                                let _ = send_frame(&mut conn, &frame).await;
-                            }
-                        }
-                        Err(_) => {
-                            // Fall through; next iteration will see no
-                            // connection and try again or give up.
-                            continue;
-                        }
-                    }
+                    Err(failure) => error = failure,
                 }
             }
         }
     }
 
-    /// Drive a single connection until it closes for any reason.
-    async fn run_one_connection(&mut self, conn: &mut Connection) -> ConnectionOutcome {
-        // Per-connection settle timers. A FuturesUnordered lets the
-        // select loop wake on the next-firing timer without polling.
-        // On reconnect we drop the whole set — any timers that hadn't
-        // fired by then belong to publishes whose pending entry was
-        // already rejected by the disconnect path.
-        let mut settle_timers: FuturesUnordered<SettleTimer> = FuturesUnordered::new();
-        // FuturesUnordered::next() returns None when empty AND keeps
-        // returning None thereafter, so the select arm would spin.
-        // The pending() future never resolves; we swap to it whenever
-        // the timer set is empty.
+    async fn run_one_connection(
+        &mut self,
+        conn: &mut Connection,
+        replay: bool,
+    ) -> Result<(), WssMuxError> {
+        if replay {
+            self.subs.retain(|_, sub| sub.is_live());
+            for (id, sub) in &mut self.subs {
+                if sub.is_live() {
+                    sub.retries = 0;
+                    sub.retry_scheduled = false;
+                    sub.subscribe(conn, id, &self.client).await?;
+                }
+            }
+            self.set_state(ConnectionState::Ready);
+        }
+
+        let mut settles = IdTimers::new();
+        let mut retries = IdTimers::new();
+        let interval = self.options.ping_interval;
+        let mut pings = time::interval_at(Instant::now() + interval, interval);
+        pings.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => match cmd {
-                    Some(Command::Subscribe { stream, key, drop_tx, resp }) => {
-                        let id = self.next_sub_id();
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        self.subs.insert(id.clone(), ActiveSub {
-                            stream: stream.clone(),
-                            key: key.clone(),
+                    Some(Command::Subscribe { stream, key, resp }) if !resp.is_closed() => {
+                        let id = format!("sub-{}", self.next_sub_counter);
+                        self.next_sub_counter += 1;
+                        let (tx, rx) = mpsc::channel(self.options.subscription_capacity);
+                        let (terminal, error_rx) = oneshot::channel();
+                        let sub = self.subs.entry(id.clone()).or_insert(ActiveSub {
+                            stream,
+                            key,
                             tx,
+                            terminal,
+                            waiting: Some(WaitingSub { resp, rx, terminal: error_rx }),
+                            retries: 0,
+                            retry_scheduled: false,
                         });
-                        let frame = ClientFrame::Subscribe { id: id.clone(), stream, key };
-                        if let Err(e) = send_frame(conn, &frame).await {
-                            self.subs.remove(&id);
-                            let _ = resp.send(Err(e));
-                            return ConnectionOutcome::ClosedByServer {
-                                code: 1006,
-                                reason: "write failed".into(),
-                            };
-                        }
-                        let sub = Subscription {
-                            id,
-                            rx,
-                            cmd_tx: drop_tx,
-                        };
-                        let _ = resp.send(Ok(sub));
+                        // Keep the entry and the caller if this write fails.
+                        sub.subscribe(conn, &id, &self.client).await?;
                     }
                     Some(Command::Unsubscribe { id }) => {
                         if self.subs.remove(&id).is_some() {
-                            let frame = ClientFrame::Unsubscribe { id };
-                            let _ = send_frame(conn, &frame).await;
+                            send_frame(conn, &ClientFrame::Unsubscribe { id }).await?;
                         }
                     }
-                    Some(Command::Publish { stream, key, payload, resp }) => {
-                        let id = self.next_pub_id();
-                        let frame = ClientFrame::Publish {
-                            id: id.clone(),
-                            stream,
-                            key,
-                            payload,
-                        };
-                        if let Err(e) = send_frame(conn, &frame).await {
-                            let _ = resp.send(Err(e));
-                            return ConnectionOutcome::ClosedByServer {
-                                code: 1006,
-                                reason: "write failed".into(),
-                            };
+                    Some(Command::Publish { stream, key, payload, resp }) if !resp.is_closed() => {
+                        let id = format!("pub-{}", self.next_pub_counter);
+                        self.next_pub_counter += 1;
+                        let frame = ClientFrame::Publish { id: id.clone(), stream, key, payload };
+                        if let Err(error) = send_frame(conn, &frame).await {
+                            let _ = resp.send(Err(error.clone()));
+                            return Err(error);
                         }
                         self.pending_pubs.insert(id.clone(), resp);
-                        let dur = self.publish_settle;
-                        settle_timers.push(Box::pin(async move {
-                            tokio::time::sleep(dur).await;
-                            id
-                        }));
+                        schedule(&settles, id, self.publish_settle);
                     }
-                    Some(Command::Close { ack }) => {
-                        self.set_state(ConnectionState::Closing);
-                        // Best-effort clean close frame; ignore errors.
-                        let _ = conn.ws.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Normal,
-                            reason: "client close".into(),
-                        }))).await;
-                        let _ = ack.send(());
-                        return ConnectionOutcome::Closed;
-                    }
-                    None => {
-                        // All client handles dropped — close.
-                        return ConnectionOutcome::Closed;
-                    }
+                    Some(_) => {}
+                    None => return Ok(()),
                 },
-                // Settle next-firing publish, if any. The fallback to
-                // pending() keeps this arm dormant when no timers exist
-                // (FuturesUnordered::next would otherwise yield None
-                // immediately and spin the loop).
-                settled = next_settle_or_pending(&mut settle_timers) => {
-                    if let Some(resp) = self.pending_pubs.remove(&settled) {
+                Some(id) = settles.next(), if !settles.is_empty() => {
+                    if let Some(resp) = self.pending_pubs.remove(&id) {
                         let _ = resp.send(Ok(()));
                     }
                 }
-                msg = conn.ws.next() => match msg {
-                    Some(Ok(Message::Text(t))) => {
-                        if let Some(outcome) = self.dispatch_text(&t) {
-                            return outcome;
+                Some(id) = retries.next(), if !retries.is_empty() => {
+                    if let Some(sub) = self.subs.get_mut(&id).filter(|sub| sub.is_live()) {
+                        sub.retry_scheduled = false;
+                        sub.subscribe(conn, &id, &self.client).await?;
+                    }
+                }
+                _ = pings.tick() => conn.send(Message::Ping(Vec::new())).await?,
+                _ = time::sleep_until(conn.silence_deadline()) => return Err(silent_connection()),
+                message = conn.read() => {
+                    match message? {
+                        Message::Text(text) => {
+                            // Ignore malformed text and binary frames on the JSON subprotocol.
+                            if let Ok(frame) = serde_json::from_str(&text) {
+                                if let Some(id) = self.dispatch(frame, conn, &retries) {
+                                    send_frame(conn, &ClientFrame::Unsubscribe { id }).await?;
+                                }
+                            }
                         }
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        // Ignore — the JSON subprotocol is text.
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        // Respond explicitly. tungstenite surfaces Ping
-                        // to the consumer and expects us to echo the
-                        // payload back as Pong — the server's liveness
-                        // tracker uses this to keep us in the registry.
-                        if conn.ws.send(Message::Pong(data)).await.is_err() {
-                            return ConnectionOutcome::ClosedByServer {
-                                code: 1006,
-                                reason: "pong write failed".into(),
-                            };
+                        Message::Ping(_) => {
+                            // Tungstenite queues the Pong on read and flushes it on the next read or write.
                         }
+                        _ => {}
                     }
-                    Some(Ok(Message::Pong(_))) => {
-                        // The SDK doesn't initiate pings — Pong is unexpected
-                        // but harmless. Ignore.
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        let (code, reason) = frame
-                            .map(|f| (u16::from(f.code), f.reason.into_owned()))
-                            .unwrap_or((1006, String::new()));
-                        return ConnectionOutcome::ClosedByServer { code, reason };
-                    }
-                    Some(Ok(Message::Frame(_))) => { /* raw frame — unreachable in practice */ }
-                    Some(Err(_)) => {
-                        return ConnectionOutcome::ClosedByServer {
-                            code: 1006,
-                            reason: "ws error".into(),
-                        };
-                    }
-                    None => {
-                        return ConnectionOutcome::ClosedByServer {
-                            code: 1006,
-                            reason: "stream end".into(),
-                        };
-                    }
-                },
+                }
             }
         }
     }
 
-    /// Returns `Some(ClosedByServer)` if dispatch decided the connection
-    /// should be torn down (e.g. server-fatal error). `None` otherwise.
-    fn dispatch_text(&mut self, raw: &str) -> Option<ConnectionOutcome> {
-        let frame: ServerFrame = match serde_json::from_str(raw) {
-            Ok(f) => f,
-            Err(_) => {
-                // The server is well-behaved; ignore malformed frames
-                // defensively rather than tearing down the connection.
-                return None;
-            }
-        };
+    fn dispatch(
+        &mut self,
+        frame: ServerFrame,
+        conn: &mut Connection,
+        retries: &IdTimers,
+    ) -> Option<SubscriptionId> {
         match frame {
             ServerFrame::Event {
                 id,
@@ -687,169 +773,234 @@ impl Drive {
                 key,
                 payload,
             } => {
-                if let Some(sub) = self.subs.get(&id) {
-                    let _ = sub.tx.send(Ok(EventFrame {
-                        id,
-                        stream,
-                        key,
-                        payload,
-                    }));
-                }
-                None
-            }
-            ServerFrame::Error { code, message, id } => {
-                if let Some(id_str) = id {
-                    // Pending publish? Match by id and reject the
-                    // awaited promise. Server publish errors all carry
-                    // the originating publish's id back, so any
-                    // matching id is treated as the publish ack.
-                    if let Some(resp) = self.pending_pubs.remove(&id_str) {
-                        let _ = resp.send(Err(WssMuxError::Protocol {
-                            code,
-                            message,
-                            id: Some(id_str),
-                        }));
-                        return None;
-                    }
-                    if matches!(
-                        code,
-                        ErrorCode::UnknownStream
-                            | ErrorCode::UnauthorizedSubscribe
-                            | ErrorCode::DuplicateSubscriptionId
-                            | ErrorCode::Overflow
-                    ) {
-                        if let Some(sub) = self.subs.remove(&id_str) {
-                            let _ = sub.tx.send(Err(WssMuxError::Protocol {
-                                code,
-                                message,
-                                id: Some(id_str),
-                            }));
-                            // Drop tx → receiver gets None on next recv
+                conn.received_event = true;
+                let sub = self.subs.get(&id)?;
+                let event = EventFrame {
+                    id: id.clone(),
+                    stream,
+                    key,
+                    payload,
+                };
+                if let Err(error) = sub.tx.try_send(event) {
+                    if let Some(sub) = self.subs.remove(&id) {
+                        if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                            sub.end(WssMuxError::Protocol {
+                                code: ErrorCode::Overflow,
+                                message: "subscription event buffer is full".into(),
+                                id: Some(id.clone()),
+                            });
                         }
                     }
+                    return Some(id);
                 }
-                None
             }
+            ServerFrame::Error {
+                code,
+                message,
+                id: Some(id),
+            } => {
+                if let Some(resp) = self.pending_pubs.remove(&id) {
+                    let _ = resp.send(Err(WssMuxError::Protocol {
+                        code,
+                        message,
+                        id: Some(id),
+                    }));
+                    return None;
+                }
+                if code == ErrorCode::RateLimited {
+                    let sub = self.subs.get_mut(&id).filter(|sub| sub.is_live())?;
+                    if sub.retry_scheduled {
+                        return None;
+                    }
+                    if sub.retries < MAX_SUBSCRIBE_RETRIES {
+                        let delay = backoff(sub.retries, &self.reconnect);
+                        sub.retries += 1;
+                        sub.retry_scheduled = true;
+                        schedule(retries, id, delay);
+                        return None;
+                    }
+                }
+                if matches!(
+                    code,
+                    ErrorCode::RateLimited
+                        | ErrorCode::UnknownStream
+                        | ErrorCode::UnauthorizedSubscribe
+                        | ErrorCode::DuplicateSubscriptionId
+                        | ErrorCode::Overflow
+                ) {
+                    if let Some(sub) = self.subs.remove(&id) {
+                        sub.end(WssMuxError::Protocol {
+                            code,
+                            message,
+                            id: Some(id),
+                        });
+                    }
+                }
+            }
+            ServerFrame::Error { id: None, .. } => {}
         }
+        None
     }
 
-    async fn connect(&mut self, refresh_token: bool) -> Result<Connection, WssMuxError> {
+    async fn connect(&mut self, reconnecting: bool) -> Result<Connection, WssMuxError> {
         self.set_state(ConnectionState::Connecting);
-        if refresh_token || self.cached_token.is_none() {
-            let token = (self.get_token)().await?;
+        if self.cached_token.is_none() {
+            let token = time::timeout(self.options.token_timeout, (self.get_token)())
+                .await
+                .map_err(|_| WssMuxError::Transport("token request timed out".into()))??;
             self.cached_token = Some(token);
         }
-        let token = self
-            .cached_token
-            .clone()
-            .ok_or_else(|| WssMuxError::Usage("token unavailable".into()))?;
+        let token = self.cached_token.clone().expect("token available");
 
-        // Build the upgrade request and negotiate the JSON subprotocol.
-        let mut req = self
+        let mut request = self
             .url
             .as_str()
             .into_client_request()
             .map_err(|e| WssMuxError::Transport(format!("invalid URL: {e}")))?;
-        req.headers_mut().insert(
+        request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
             SUBPROTOCOL_JSON
                 .parse()
                 .expect("static header value parses"),
         );
 
-        let (ws, _resp) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| WssMuxError::Transport(e.to_string()))?;
+        let state_tx = &self.state_tx;
+        let silence_limit = self.options.ping_interval.saturating_mul(2);
+        time::timeout(self.options.connect_timeout, async move {
+            let (ws, _) = tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|e| WssMuxError::Transport(e.to_string()))?;
+            let now = Instant::now();
+            let mut conn = Connection {
+                ws,
+                opened_at: now,
+                last_received: now,
+                silence_limit,
+                received_event: false,
+            };
+            state_tx.send_replace(ConnectionState::Authenticating);
+            send_frame(&mut conn, &ClientFrame::Auth { token }).await?;
+            conn.last_received = Instant::now();
 
-        let mut conn = Connection { ws };
-
-        // Send auth frame. Ack-by-absence; a 4401 close arrives later if
-        // the token was rejected. The transition into `Authenticating`
-        // brackets the write so consumers can drive a "verifying token"
-        // affordance even on lossless local-loopback runs where the
-        // window is sub-millisecond.
-        self.set_state(ConnectionState::Authenticating);
-        send_frame(&mut conn, &ClientFrame::Auth { token }).await?;
-        self.set_state(ConnectionState::Ready);
-
-        Ok(conn)
+            if reconnecting {
+                // The server handles auth before reading the next message.
+                // A Pong lets queued calls wait through rejected tokens.
+                conn.send(Message::Ping(RECONNECT_PING.to_vec())).await?;
+                loop {
+                    if matches!(conn.read().await?, Message::Pong(data) if data == RECONNECT_PING) {
+                        break;
+                    }
+                }
+            }
+            Ok(conn)
+        })
+        .await
+        .map_err(|_| WssMuxError::Transport("WebSocket connect timed out".into()))?
     }
 
-    fn next_sub_id(&mut self) -> SubscriptionId {
-        let id = format!("sub-{}", self.next_sub_counter);
-        self.next_sub_counter += 1;
-        id
-    }
-
-    fn next_pub_id(&mut self) -> PublishId {
-        let id = format!("pub-{}", self.next_pub_counter);
-        self.next_pub_counter += 1;
-        id
-    }
-
-    fn fail_all_pending_pubs(&mut self, err: WssMuxError) {
+    fn fail_pending_publishes(&mut self, error: &WssMuxError) {
         for (_, resp) in self.pending_pubs.drain() {
-            let _ = resp.send(Err(err.clone()));
-        }
-    }
-
-    fn fail_all_subs(&mut self, err: WssMuxError) {
-        for (_, sub) in self.subs.drain() {
-            let _ = sub.tx.send(Err(err.clone()));
+            let _ = resp.send(Err(error.clone()));
         }
     }
 }
-
-// ----------------------------------------------------------------------
 
 struct Connection {
     ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    opened_at: Instant,
+    last_received: Instant,
+    silence_limit: Duration,
+    received_event: bool,
 }
 
-enum ConnectionOutcome {
-    /// Closed cleanly by the client (explicit `close()`).
-    Closed,
-    /// Closed by the server (or transport). Caller decides whether to
-    /// reconnect based on the close code.
-    ClosedByServer { code: u16, reason: String },
+impl Connection {
+    fn silence_deadline(&self) -> Instant {
+        self.last_received + self.silence_limit
+    }
+
+    async fn read(&mut self) -> Result<Message, WssMuxError> {
+        match self.ws.next().await {
+            Some(Ok(Message::Close(frame))) => {
+                let (code, reason) = frame
+                    .map(|f| (u16::from(f.code), f.reason.into_owned()))
+                    .unwrap_or((1006, String::new()));
+                Err(WssMuxError::ConnectionClosed { code, reason })
+            }
+            Some(Ok(message)) => {
+                self.last_received = Instant::now();
+                Ok(message)
+            }
+            Some(Err(error)) => Err(abnormal_close(error.to_string())),
+            None => Err(abnormal_close("stream end".into())),
+        }
+    }
+
+    async fn send(&mut self, message: Message) -> Result<(), WssMuxError> {
+        time::timeout_at(self.silence_deadline(), self.ws.send(message))
+            .await
+            .map_err(|_| silent_connection())?
+            .map_err(|e| abnormal_close(e.to_string()))
+    }
+}
+
+fn abnormal_close(reason: String) -> WssMuxError {
+    WssMuxError::ConnectionClosed { code: 1006, reason }
+}
+
+fn silent_connection() -> WssMuxError {
+    abnormal_close("WebSocket heartbeat timed out".into())
 }
 
 async fn send_frame(conn: &mut Connection, frame: &ClientFrame) -> Result<(), WssMuxError> {
     let json = serde_json::to_string(frame).map_err(|e| WssMuxError::Transport(e.to_string()))?;
-    conn.ws
-        .send(Message::Text(json))
-        .await
-        .map_err(map_ws_error)
+    conn.send(Message::Text(json)).await
 }
 
-fn map_ws_error(e: WsError) -> WssMuxError {
-    match e {
-        WsError::ConnectionClosed | WsError::AlreadyClosed => WssMuxError::Closed,
-        other => WssMuxError::Transport(other.to_string()),
+fn schedule(timers: &IdTimers, id: String, delay: Duration) {
+    let sleep = time::sleep(delay);
+    timers.push(Box::pin(async move {
+        sleep.await;
+        id
+    }));
+}
+
+fn backoff(attempt: u32, opts: &ReconnectOptions) -> Duration {
+    // RandomState supplies a fresh keyed hash for each draw.
+    backoff_at(attempt, opts, RandomState::new().hash_one(0u8))
+}
+
+fn backoff_at(attempt: u32, opts: &ReconnectOptions, sample: u64) -> Duration {
+    if opts.initial_backoff.is_zero() {
+        return Duration::ZERO;
     }
+    let scaled =
+        opts.initial_backoff.as_secs_f64() * opts.backoff_multiplier.powf(f64::from(attempt));
+    let limit = scaled.min(opts.max_backoff.as_secs_f64()).max(0.0);
+    let fraction = sample as f64 / u64::MAX as f64;
+    Duration::try_from_secs_f64(limit * fraction)
+        .unwrap_or(opts.max_backoff)
+        .min(opts.max_backoff)
 }
 
-/// Returns the next-settling publish id, or sleeps forever if the
-/// timer set is empty (so the select arm stays parked instead of
-/// busy-yielding `None` from an exhausted `FuturesUnordered`).
-async fn next_settle_or_pending(set: &mut FuturesUnordered<SettleTimer>) -> PublishId {
-    if set.is_empty() {
-        std::future::pending::<PublishId>().await
-    } else {
-        match set.next().await {
-            Some(id) => id,
-            None => std::future::pending::<PublishId>().await,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_jitter_covers_zero_through_the_computed_limit() {
+        let opts = ReconnectOptions::default();
+        assert_eq!(backoff_at(2, &opts, 0), Duration::ZERO);
+        assert_eq!(backoff_at(2, &opts, u64::MAX / 2), Duration::from_secs(2));
+        assert_eq!(backoff_at(2, &opts, u64::MAX), Duration::from_secs(4));
+        assert_eq!(backoff_at(8, &opts, u64::MAX), opts.max_backoff);
+        let immediate = ReconnectOptions {
+            initial_backoff: Duration::ZERO,
+            ..opts
+        };
+        assert_eq!(backoff_at(u32::MAX, &immediate, u64::MAX), Duration::ZERO);
     }
-}
-
-fn backoff_at(attempt: u32, opts: &ReconnectOptions) -> Duration {
-    let initial = opts.initial_backoff.as_secs_f64();
-    let max = opts.max_backoff.as_secs_f64();
-    let scaled = initial * opts.backoff_multiplier.powi(attempt as i32);
-    Duration::from_secs_f64(scaled.min(max))
 }
 
 // Clone helper: WssMuxError's inner String for Protocol/Closed reasons
