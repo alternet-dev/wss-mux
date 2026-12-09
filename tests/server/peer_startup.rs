@@ -45,7 +45,7 @@ async fn static_startup_without_interest_token_keeps_hostname_without_refreshing
 }
 
 #[tokio::test]
-async fn static_startup_preserves_configured_membership_and_peer_count() {
+async fn static_startup_excludes_bound_listener_literals_from_peer_count() {
     let local_addr = "127.0.0.1:8080".parse().unwrap();
     for (token, selective) in [
         (None, false),
@@ -62,10 +62,10 @@ async fn static_startup_preserves_configured_membership_and_peer_count() {
         let _refresher = spawn_peer_refresher(state.clone(), local_addr);
         assert_eq!(
             state.peers().as_slice(),
-            state.config().peers.static_peers,
-            "relay destinations must match the configured static list"
+            &state.config().peers.static_peers[2..],
+            "relay destinations must exclude the bound listener"
         );
-        assert_eq!(state.metrics().peers_known.get(), 3);
+        assert_eq!(state.metrics().peers_known.get(), 1);
     }
 }
 

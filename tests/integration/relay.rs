@@ -802,6 +802,56 @@ async fn producer_push_relays_to_peer_instance() {
 }
 
 #[tokio::test]
+async fn static_startup_broadcast_delivers_once_to_local_and_remote_subscribers() {
+    let state_b = test_state_with_manifest();
+    let addr_b = spawn_server(state_b.clone()).await;
+    let mut client_b = subscribe(addr_b).await;
+
+    for coalesce_ms in [0, 1] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener.local_addr().unwrap();
+        let mut config = test_config();
+        config.peers.static_peers = vec![peer(addr_a), peer(addr_b)];
+        config.relay_coalesce_ms = coalesce_ms;
+        let state_a = AppState::new(config);
+        state_a.set_manifest(sample_manifest());
+        let _refresher = spawn_peer_refresher(state_a.clone(), addr_a);
+        wss_mux::server::relay::spawn_relay_flusher(state_a.clone());
+        let server = tokio::spawn(serve(listener, state_a.clone()));
+        let mut client_a = subscribe(addr_a).await;
+        assert!(
+            poll_until(Duration::from_secs(2), || {
+                state_a.registry().binding_count("chat_messages") == 1
+                    && state_b.registry().binding_count("chat_messages") == 1
+            })
+            .await,
+            "subscriptions did not register"
+        );
+
+        let payload = serde_json::json!({"coalesce_ms": coalesce_ms});
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr_a}/events"))
+            .bearer_auth(PUSH_TOKEN)
+            .json(&serde_json::json!({
+                "stream": "chat_messages", "key": "room-42", "payload": payload
+            }))
+            .send()
+            .await
+            .expect("push to the origin");
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+
+        for client in [&mut client_a, &mut client_b] {
+            match recv_event(client).await {
+                ServerFrame::Event { payload: got, .. } => assert_eq!(got, payload),
+                other => panic!("expected one broadcast event, got {other:?}"),
+            }
+        }
+        assert_no_more_events(&mut client_a, Duration::from_millis(400)).await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn selective_relay_broadcasts_to_http_peers_after_refresh() {
     let state_a = selective_state();
     let state_b = selective_state();
