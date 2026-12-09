@@ -252,6 +252,37 @@ streams:
     }
 
     #[test]
+    fn direct_serde_rejects_unknown_manifest_key() {
+        let yaml = "version: 1\nstreams: []\ngenerated_by: stream-catalog\n";
+        let err = serde_yaml::from_str::<Manifest>(yaml).expect_err("unknown manifest key");
+        assert!(err.to_string().contains("unknown field `generated_by`"));
+    }
+
+    #[test]
+    fn direct_serde_rejects_unknown_nested_stream_key() {
+        let yaml = r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    max_payload_byte: 4096
+"#;
+        let err = serde_yaml::from_str::<Manifest>(yaml).expect_err("unknown nested stream key");
+        assert!(err.to_string().contains("unknown field `max_payload_byte`"));
+    }
+
+    #[test]
+    fn direct_serde_rejects_unknown_standalone_stream_key() {
+        let yaml = r#"
+stream: chat_messages
+subscribe: [role:member]
+max_payload_byte: 4096
+"#;
+        let err = serde_yaml::from_str::<Stream>(yaml).expect_err("unknown standalone stream key");
+        assert!(err.to_string().contains("unknown field `max_payload_byte`"));
+    }
+
+    #[test]
     fn rejects_empty_subscribe() {
         let s = r#"
 version: 1
