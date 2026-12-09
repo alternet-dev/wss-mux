@@ -239,7 +239,7 @@ mod tests {
             &cfg,
             8080,
             || panic!("ns read must not happen for static peers"),
-            |_| None,
+            |_| panic!("probe must not happen for static peers"),
         )
         .await;
         assert_eq!(peers, statics);

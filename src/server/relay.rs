@@ -449,7 +449,7 @@ struct RelayRun<'a> {
 
 struct FilteredDelivery<'a> {
     runs: Vec<RelayRun<'a>>,
-    interest: Option<Arc<CachedPeerInterest>>,
+    interest: Arc<CachedPeerInterest>,
 }
 
 impl<'a> RelayChunk<'a> {
@@ -477,25 +477,19 @@ impl<'a> RelayChunk<'a> {
         if !self.has_selective_events || peer.scheme != Scheme::Https {
             return None;
         }
-        let listener = self.routing.static_interest_addresses.get(peer)
-            == Some(&StaticInterestAddress::Listener);
+        // Discovery addresses determine which peers can supply a snapshot.
+        // Without one, ordinary delivery resolves the peer at send time.
         let interest = self
             .state
             .peer_interest(peer)
-            .filter(|interest| self.routing.accepts_interest(peer, interest.address));
-        if !listener && interest.is_none() {
-            return None;
-        }
+            .filter(|interest| self.routing.accepts_interest(peer, interest.address))?;
 
         let mut runs: Vec<RelayRun<'_>> = Vec::new();
         let mut skipped = 0;
         for event in self.events {
             let mut pinned = false;
             if self.routing.selective_streams.contains(&event.stream) {
-                if listener {
-                    continue;
-                }
-                match interest.as_ref().and_then(|interest| interest.wants(event)) {
+                match interest.wants(event) {
                     Some(false) => {
                         skipped += 1;
                         continue;
@@ -533,11 +527,11 @@ impl<'a> RelayChunk<'a> {
             return;
         };
         for run in delivery.runs {
-            let client = delivery
-                .interest
-                .as_ref()
-                .filter(|_| run.pinned)
-                .map_or(ordinary, |interest| &interest.client);
+            let client = if run.pinned {
+                &delivery.interest.client
+            } else {
+                ordinary
+            };
             let body = if run.events.len() == self.events.len() {
                 self.broadcast_body()
             } else {
