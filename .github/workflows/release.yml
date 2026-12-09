@@ -349,12 +349,13 @@ jobs:
           repository: alternet-dev/homebrew-tap
           path: tap
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Check formula version
         id: formula-version
         working-directory: tap
         run: |
-          ruby <<'RUBY'
+          ruby -ropen3 -rripper <<'RUBY'
           tag = ENV.fetch("REF_NAME")
           number = /0|[1-9][0-9]*/
           version = /v(#{number})\.(#{number})\.(#{number})/
@@ -372,12 +373,17 @@ jobs:
             target = /(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)/
             archive = %r{\A      url "#{repository}/releases/download/([^/"]+)/wss-mux-\1-#{target}\.tar\.gz"\z}
             error = "Cannot determine the current version in #{path}."
-            tags = File.foreach(path, chomp: true).map do |line|
-              next if line.lstrip.start_with?("#")
-              next if line == '    assert_match version.to_s, shell_output("#{bin}/wss-mux --version")'
-              next unless line.match?(/\b(?:url|version)\b/)
+            formula = File.read(path)
+            lines = formula.lines(chomp: true)
+            # Find declarations without matching words in strings, comments, or chained reads.
+            tokens = Ripper.lex(formula).reject { |_, type| type == :on_sp }
+            tags = tokens.each_with_index.map do |token, index|
+              position, type, name = token
+              next unless type == :on_ident && %w[url version url= version=].include?(name)
+              next if tokens.dig(index + 1, 1) == :on_period
 
-              match = source.match(line) || archive.match(line)
+              declaration = lines.fetch(position.first - 1)
+              match = source.match(declaration) || archive.match(declaration)
               abort error unless match
               match[1]
             end.compact.uniq
@@ -391,6 +397,16 @@ jobs:
               exit
             end
           else
+            history_error = "Cannot verify the tap history for #{path}."
+            shallow, status = Open3.capture2("git", "rev-parse", "--is-shallow-repository")
+            abort history_error unless status.success? && shallow.strip == "false"
+
+            previous, status = Open3.capture2("git", "log", "--full-history", "-1", "--format=%H", "HEAD", "--", path)
+            abort history_error unless status.success?
+            unless previous.empty?
+              puts "Skipping Homebrew update for #{tag}: #{path} was removed from the tap."
+              exit
+            end
             puts "Publishing Homebrew formula for #{tag}: #{path} is missing from the tap."
           end
 

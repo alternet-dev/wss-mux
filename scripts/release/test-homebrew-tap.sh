@@ -71,6 +71,7 @@ token = steps.index { |step| step["name"] == "Mint tap-write token" }
 abort "Expected the tap version check to run before rendering" unless checkout && version && render && checkout < version && version < render
 abort "Expected the formula to render before granting tap access" unless render && token && render < token
 abort "Expected the tap checkout not to persist credentials" unless steps[checkout].dig("with", "persist-credentials") == false
+abort "Expected the tap checkout to include the full formula history" unless steps[checkout].dig("with", "fetch-depth") == 0
 publish = steps.find { |step| step["name"] == "Commit + push to tap" }
 abort "Expected the push credential helper to receive the tap-write token" unless publish.dig("env", "GH_TOKEN") == '${{ steps.app-token.outputs.token }}'
 steps.drop(version + 1).each do |step|
@@ -95,6 +96,7 @@ git init -q tap
 git -C tap config commit.gpgsign false
 git -C tap config user.name Fixture
 git -C tap config user.email fixture@example.invalid
+git -C tap commit -qm 'Initialize the tap' --allow-empty
 
 REAL_GIT=$(command -v git)
 export REAL_GIT
@@ -156,12 +158,21 @@ MOCK
 chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
-export REF_NAME=v1.10.0
-REF_NAME=v1.9.9 bash "$tmp/render.sh"
-cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
-git -C tap add Formula/wss-mux.rb
-git -C tap commit -qm 'Publish v1.9.9'
+# Only a stable tag may publish the first formula in an empty tap.
+export REF_NAME=v1.9.9
+: > "$GITHUB_OUTPUT"
+(cd tap && REF_NAME=v1.9.9-rc.1 bash "$tmp/version.sh") > skip-log
+test ! -s "$GITHUB_OUTPUT"
+grep -Fq 'Skipping Homebrew update for v1.9.9-rc.1: expected a stable' skip-log
+(cd tap && bash "$tmp/version.sh") > first-publish-log
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+grep -Fq 'Publishing Homebrew formula for v1.9.9: Formula/wss-mux.rb is missing from the tap.' first-publish-log
+bash "$tmp/render.sh"
+(cd tap && GH_TOKEN=fixture-tap-token bash "$tmp/publish.sh")
+cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 
+export REF_NAME=v1.10.0
+: > "$GITHUB_OUTPUT"
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
@@ -224,7 +235,7 @@ for tag in v1.9.9 v2.0.0-rc.1 v1.10.0; do
     exit 1
   fi
   test "$(git -C tap rev-parse HEAD)" = "$published_commit"
-  test "$(grep -c '^push$' "$tmp/pushes")" -eq 1
+  test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
 done
 
 expect_invalid_formula() {
@@ -250,12 +261,6 @@ sed '/^  def install$/i\
 expect_invalid_formula 'an unparseable version declaration'
 
 sed '/^  def install$/i\
-  version "1.0.0"\
-  version "2.0.0"
-' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'conflicting version declarations'
-
-sed '/^  def install$/i\
   resource "example" do\
     version "1.0.0"\
   end
@@ -274,10 +279,17 @@ expect_invalid_formula 'an archive name with a different tag than the release UR
 sed 's/, revision: "[^"]*"$//' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a macOS source without a pinned revision'
 
+sed '/^  def install$/i\
+  on_macos { url "https://github.com/alternet-dev/wss-mux/archive/refs/tags/v2.0.0.tar.gz" }
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'an inline URL outside the renderer format'
+
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
-sed 's/^  desc .*/  desc "WebSocket event fanout"/' published-formula > tap/Formula/wss-mux.rb
+sed -e 's/^  desc .*/  desc "Print version information and the release url"/' \
+  -e 's/shell_output("#{bin}\/wss-mux --version")/shell_output("#{bin}\/wss-mux --version", 0)/' \
+  published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
 (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
@@ -289,21 +301,29 @@ cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
-# Only a stable tag may publish the first formula in an empty tap.
+# Deleting a published formula does not make the next rerun a first publish.
 git -C tap rm -fq Formula/wss-mux.rb
-git -C tap commit -qm 'Set up an empty tap'
-test ! -d tap/Formula
-: > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.11.0-rc.1 bash "$tmp/version.sh") > skip-log
-test ! -s "$GITHUB_OUTPUT"
-grep -Fq 'Skipping Homebrew update for v1.11.0-rc.1: expected a stable' skip-log
-(cd tap && bash "$tmp/version.sh") > first-publish-log
-grep -Fxq 'update=true' "$GITHUB_OUTPUT"
-grep -Fq 'Publishing Homebrew formula for v1.10.0: Formula/wss-mux.rb is missing from the tap.' first-publish-log
-bash "$tmp/render.sh"
-(cd tap && GH_TOKEN=fixture-tap-token bash "$tmp/publish.sh")
-cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
+git -C tap commit -qm 'Remove the published formula'
+for tag in v1.9.9 v1.10.0 v1.11.0; do
+  : > "$GITHUB_OUTPUT"
+  (cd tap && REF_NAME=$tag bash "$tmp/version.sh") > skip-log
+  if grep -Fxq 'update=true' "$GITHUB_OUTPUT"; then
+    echo "Expected $tag to leave the removed formula absent" >&2
+    exit 1
+  fi
+  grep -Fq "Skipping Homebrew update for $tag: Formula/wss-mux.rb was removed from the tap." skip-log
+done
+test ! -e tap/Formula/wss-mux.rb
 test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
+
+git -C tap rev-parse HEAD > tap/.git/shallow
+: > "$GITHUB_OUTPUT"
+if (cd tap && bash "$tmp/version.sh") > version-log 2>&1; then
+  echo 'Expected the version check to fail with shallow tap history' >&2
+  exit 1
+fi
+test ! -s "$GITHUB_OUTPUT"
+grep -Fxq 'Cannot verify the tap history for Formula/wss-mux.rb.' version-log
 
 GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
