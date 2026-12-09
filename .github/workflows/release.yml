@@ -332,19 +332,69 @@ jobs:
   homebrew-tap:
     needs: github-release
     runs-on: ubuntu-latest
+    concurrency:
+      group: wss-mux-homebrew-formula
+      queue: max
     permissions:
       contents: read
     env:
       REF_NAME: ${{ github.ref_name }}
       REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout tap
+        uses: actions/checkout@v4
+        with:
+          repository: alternet-dev/homebrew-tap
+          path: tap
+          persist-credentials: false
+
+      - name: Check formula version
+        id: formula-version
+        working-directory: tap
+        run: |
+          ruby -ruri <<'RUBY'
+          tag = ENV.fetch("REF_NAME")
+          number = /0|[1-9][0-9]*/
+          stable = /\Av(#{number})\.(#{number})\.(#{number})\z/
+          candidate = stable.match(tag)
+          unless candidate
+            puts "Skipping Homebrew update for #{tag}: expected a stable vMAJOR.MINOR.PATCH tag."
+            exit
+          end
+
+          path = "Formula/wss-mux.rb"
+          if File.exist?(path)
+            formula = File.read(path)
+            versions = formula.scan(/^\s*version\s+["']([^"']+)["']/).flatten
+            if versions.empty?
+              release_url = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}/releases/download/")
+              versions = formula.scan(/^\s*url\s+["']#{release_url}([^\/"']+)\//).flatten
+            end
+            versions = versions.map { |version| URI::DEFAULT_PARSER.unescape(version) }.uniq
+            installed = /\Av?(#{number})\.(#{number})\.(#{number})(-[\w.-]+)?(?:\+[\w.-]+)?\z/.match(versions.first.to_s)
+            abort "Cannot determine the current version in #{path}." unless versions.size == 1 && installed
+
+            candidate_key = candidate.captures.map(&:to_i) + [1]
+            installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
+            if (candidate_key <=> installed_key) <= 0
+              puts "Skipping Homebrew update for #{tag}: tap already has #{versions.first}."
+              exit
+            end
+          end
+
+          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |output| output.puts "update=true" }
+          RUBY
+
+      - name: Checkout release source
+        if: steps.formula-version.outputs.update == 'true'
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: source
           persist-credentials: false
 
       - name: Render formula
+        if: steps.formula-version.outputs.update == 'true'
         run: |
           set -euo pipefail
           bash source/scripts/release/render-homebrew-formula.sh \
@@ -352,6 +402,7 @@ jobs:
             > "$RUNNER_TEMP/wss-mux.rb"
 
       - name: Mint tap-write token
+        if: steps.formula-version.outputs.update == 'true'
         id: app-token
         uses: actions/create-github-app-token@v2
         with:
@@ -361,6 +412,7 @@ jobs:
           repositories: homebrew-tap
 
       - name: Resolve App bot user id
+        if: steps.formula-version.outputs.update == 'true'
         id: bot
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -370,16 +422,11 @@ jobs:
           user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout tap
-        uses: actions/checkout@v4
-        with:
-          repository: alternet-dev/homebrew-tap
-          token: ${{ steps.app-token.outputs.token }}
-          path: tap
-
       - name: Commit + push to tap
+        if: steps.formula-version.outputs.update == 'true'
         working-directory: tap
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
         run: |
@@ -393,5 +440,5 @@ jobs:
             exit 0
           fi
           git commit -m "wss-mux $REF_NAME"
-          # If another update wins the push, rerun from the new tap tip.
-          git push
+          # A concurrent push outside this job requires a fresh version check on retry.
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push

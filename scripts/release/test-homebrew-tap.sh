@@ -60,19 +60,28 @@ abort "Expected GitHub publication to run independently of the tap" if release.f
 
 tap = jobs["homebrew-tap"]
 abort "Expected a separate Homebrew job after GitHub publication" unless tap && tap["needs"] == "github-release"
+concurrency = tap.fetch("concurrency")
+abort "Expected all tap updates to wait in one concurrency group" unless
+  concurrency.fetch("group") == "wss-mux-homebrew-formula" && concurrency["queue"] == "max" && !concurrency["cancel-in-progress"]
 steps = tap.fetch("steps")
+checkout = steps.index { |step| step["name"] == "Checkout tap" }
+version = steps.index { |step| step["name"] == "Check formula version" }
 render = steps.index { |step| step["name"] == "Render formula" }
 token = steps.index { |step| step["name"] == "Mint tap-write token" }
+abort "Expected the tap version check to run before rendering" unless checkout && version && render && checkout < version && version < render
 abort "Expected the formula to render before granting tap access" unless render && token && render < token
+steps.drop(version + 1).each do |step|
+  abort "Expected #{step['name']} to require a newer stable release" unless step["if"] == "steps.formula-version.outputs.update == 'true'"
+end
 
-{"Render formula" => "render", "Commit + push to tap" => "publish"}.each do |name, file|
+{"Check formula version" => "version", "Render formula" => "render", "Commit + push to tap" => "publish"}.each do |name, file|
   step = steps.find { |item| item["name"] == name }
   File.write(File.join(ARGV[1], "#{file}.sh"), step.fetch("run"))
 end
 RUBY
 
 cd "$tmp"
-export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123
+export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
 mkdir -p bin source/scripts/release tap/Formula
 cp "$root/scripts/release/render-homebrew-formula.sh" source/scripts/release/
 git init -q source
@@ -89,7 +98,7 @@ export REAL_GIT
 cat > bin/git <<'MOCK'
 #!/usr/bin/env bash
 set -eu
-if [[ $# == 1 && $1 == push ]]; then
+if [[ ${!#} == push ]]; then
   printf 'push\n' >> "$RUNNER_TEMP/pushes"
 else
   exec "$REAL_GIT" "$@"
@@ -131,7 +140,18 @@ MOCK
 chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
-export REF_NAME=v1.3.0
+export REF_NAME=v1.10.0
+cat > tap/Formula/wss-mux.rb <<'FORMULA'
+class WssMux < Formula
+  url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.9/wss-mux-v1.9.9-x86_64-unknown-linux-gnu.tar.gz"
+end
+FORMULA
+git -C tap add Formula/wss-mux.rb
+git -C tap commit -qm 'Publish v1.9.9'
+
+(cd tap && bash "$tmp/version.sh")
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+
 for checksum in missing invalid; do
   if FIXTURE_CHECKSUM=$checksum bash "$tmp/render.sh"; then
     echo "Expected rendering to fail with a $checksum Linux checksum" >&2
@@ -155,12 +175,33 @@ done
 (cd tap && bash "$tmp/publish.sh")
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 
-# A repaired checksum updates the current release once.
-FIXTURE_CHECKSUM=1 bash "$tmp/render.sh"
-(cd tap && bash "$tmp/publish.sh")
-cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
-(cd tap && bash "$tmp/publish.sh")
-test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
+cp tap/Formula/wss-mux.rb published-formula
+published_commit=$(git -C tap rev-parse HEAD)
+for tag in v1.9.9 v2.0.0-rc.1 v1.10.0; do
+  : > "$GITHUB_OUTPUT"
+  (cd tap && REF_NAME=$tag bash "$tmp/version.sh") > skip-log
+  case "$tag" in
+    *-rc.*) grep -Fq "Skipping Homebrew update for $tag: expected a stable" skip-log ;;
+    *) grep -Fq "Skipping Homebrew update for $tag: tap already has v1.10.0" skip-log ;;
+  esac
+  if grep -Fxq 'update=true' "$GITHUB_OUTPUT"; then
+    REF_NAME=$tag FIXTURE_CHECKSUM=1 bash "$tmp/render.sh"
+    (cd tap && REF_NAME=$tag bash "$tmp/publish.sh")
+  fi
+  if ! cmp -s published-formula tap/Formula/wss-mux.rb; then
+    echo "Expected $tag to leave the v1.10.0 formula unchanged" >&2
+    exit 1
+  fi
+  test "$(git -C tap rev-parse HEAD)" = "$published_commit"
+  test "$(grep -c '^push$' "$tmp/pushes")" -eq 1
+done
+
+# Recover from a release candidate already in the tap with the same base version.
+REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
+cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
+: > "$GITHUB_OUTPUT"
+(cd tap && bash "$tmp/version.sh")
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
 GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then

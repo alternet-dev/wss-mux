@@ -3,6 +3,8 @@
 Pushing a `v*` release tag starts the Linux workflow. It publishes Linux
 tarballs, their SHA-256 checksums, and multi-architecture container images.
 The separate Homebrew job runs after the GitHub release is published.
+It advances the shared formula only when a stable release is newer than the
+version already in the tap.
 Homebrew installs the prebuilt binary on Linux. On Apple Silicon Macs,
 it uses Rust to build from the tagged source.
 
@@ -29,5 +31,7 @@ the example streams manifest from the checkout.
 ## Retry a Homebrew update
 
 Rerun the `homebrew-tap` job if the formula update fails after publication.
-The job renders the workflow's tag using the Linux checksums currently on
-that release.
+The job checks the current tap version each time it runs. It logs a skip
+for tags outside `vMAJOR.MINOR.PATCH` and for versions at or below the
+current formula. When the tag qualifies, the job uses that release's
+current Linux checksums to render the formula.
