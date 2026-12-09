@@ -600,11 +600,13 @@ address leaves peers on broadcast. To serve advertisements from a Rust
 embedder, use `wss_mux::server::serve(listener, state)` on a loopback listener
 behind the local TLS terminator.
 
-When embedding, call the binary's discovery worker before serving to use
-the same membership and outbound interest refresh behavior:
+Start the peer refresher and relay flusher before serving. The refresher
+manages membership and outbound interest requests. The flusher drains the
+outbound queue when coalescing is enabled and returns immediately otherwise.
 
 ```rust
 let worker = wss_mux::server::relay::spawn_peer_refresher(state.clone(), listener.local_addr()?);
+wss_mux::server::relay::spawn_relay_flusher(state.clone());
 let result = wss_mux::server::serve(listener, state).await;
 if let Some(task) = worker {
     task.abort();
@@ -613,10 +615,12 @@ result?;
 ```
 
 For a fixed fleet the worker publishes peers immediately and excludes IP
-literals that point at the listener. It checks same-port hostnames in the
-background at startup. It excludes a hostname from all streams when
-every resolved address points at the listener. Active selective relay
-rechecks those hostnames and reuses the answers for HTTPS interest requests.
+literals that point at the listener. With an interest token and a selective
+stream, the worker checks same-port hostnames each round. It excludes a
+hostname from all streams when every resolved address points at the listener
+and reuses the other answers for HTTPS interest requests. With selective
+relay inactive, static broadcast keeps the configured hostnames and the
+relay client's normal DNS resolution applies.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run

@@ -190,7 +190,7 @@ zero-config.
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | Overrides the namespace auto-read from the ServiceAccount file. |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS domain. |
 | `WSS_MUX_PEER_DNS` | — | Full FQDN override; skips composition (non-conventional Service names). |
-| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`). Same-port hostname checks run at startup. Active selective relay adds recurring hostname lookups. |
+| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`). Active selective relay checks same-port hostnames each round. |
 | `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | Re-resolution interval. |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | Per-relay request timeout. |
 | `WSS_MUX_PEER_CA_FILE` | — | Trust a private CA for `https://` peers. |
@@ -222,8 +222,9 @@ reverse proxy's job — this is a separate axis.
 With the conventional `wss-mux-headless` Service, autoscaling works
 out of the box: a new pod becomes a DNS A record once Ready, every
 instance picks it up on a later refresh cycle, and it then both relays
-to and receives relays from the rest of the fleet. The configured
-interval is the sleep between DNS lookups. Interest requests run independently.
+to and receives relays from the rest of the fleet. The worker sleeps for
+the configured interval after each DNS lookup. Headless DNS discovery
+produces HTTP peers and makes no interest requests.
 
 ### Recommended target: active connections
 
@@ -431,13 +432,14 @@ A keyless subscription, more than 4,096 distinct keys on a stream, or a
 key set that would exceed the remaining 1 MiB response budget produces
 a wildcard for that stream.
 
-Senders refresh advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`
-(default 3 seconds). Each round checks same-port hostnames and resolves
-other HTTPS hostnames for interest requests. The round reuses each
-same-port lookup for listener exclusion and for HTTPS interest requests.
-The interest worker sleeps for the configured interval after requests
-complete. Set `WSS_MUX_PEER_RELAY=off` to disable outbound interest
-requests. Filtering happens after coalescing, so peers can receive
+In a static fleet with active selective relay, each refresh round checks
+same-port hostnames, then fetches interest from eligible HTTPS peers. The
+round reuses each same-port lookup for listener exclusion and for HTTPS
+interest requests. The worker waits for those requests to complete before
+sleeping for `WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). Slow DNS
+lookups and interest requests therefore add to the time between membership
+checks. Set `WSS_MUX_PEER_RELAY=off` to disable outbound interest requests.
+Filtering happens after coalescing, so peers can receive
 different subsets of the same batch. A delivery containing only
 broadcast events uses the ordinary relay client, including its redirect
 handling.
@@ -476,16 +478,18 @@ WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
 List the other instances on each node. The server excludes IP literals
-that point at its listener before publishing the peer set, then checks
-same-port hostnames in the background. A hostname remains eligible
-while its first lookup is pending, when the lookup yields a remote
-address, or when the lookup returns no addresses. A hostname whose
-resolved addresses all point at the listener is excluded from every
-stream. `wss_mux_peers_known` counts the eligible URLs.
+that point at its listener before publishing the peer set. Static broadcast
+keeps configured hostnames and uses the relay client's normal DNS resolution.
+With an interest token and at least one selective stream, the refresh worker
+checks same-port hostnames. A hostname remains eligible while its first
+lookup is pending, when the lookup yields a remote address, or when the
+lookup returns no addresses. A hostname whose resolved addresses all point
+at the listener is excluded from every stream while selective relay is
+active. `wss_mux_peers_known` counts the eligible URLs.
 
-Same-port hostname checks recur while at least one stream is selective
-and the interest token is configured. Disabling selective relay on a
-stream immediately restores broadcast delivery to the current peer set.
+Disabling selective relay on a stream restores broadcast delivery to the
+current peer set. When the last stream opts out, the worker restores all
+configured hostname peers when it processes the manifest reload.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

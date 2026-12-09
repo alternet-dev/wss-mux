@@ -169,7 +169,7 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | namespace override; else auto-read from the ServiceAccount |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | cluster DNS domain |
 | `WSS_MUX_PEER_DNS` | — | full peer FQDN override (skips composition) |
-| `WSS_MUX_PEERS` | — | static peer CSV. The worker checks same-port hostnames at startup. Active selective relay rechecks them and resolves HTTPS hostnames each round. |
+| `WSS_MUX_PEERS` | — | static peer CSV. Active selective relay checks same-port hostnames and resolves HTTPS hostnames each round. |
 | `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | peer re-resolution interval |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | per-relay request timeout |
 | `WSS_MUX_PEER_CA_FILE` | — | private CA to trust for `https://` peers |
