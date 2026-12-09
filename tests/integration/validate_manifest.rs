@@ -3,6 +3,8 @@
 use std::fs;
 use std::process::Command;
 
+use wss_mux::manifest::Manifest;
+
 fn binary() -> Command {
     // `env!` is resolved by Cargo at compile time and points at the
     // built `wss-mux` binary for the current test profile.
@@ -19,6 +21,57 @@ streams:
 "#;
 
 const INVALID_MANIFEST_NOT_YAML: &str = "this: is: not [valid yaml\n";
+
+#[test]
+fn server_load_warns_once_per_unknown_v1_key() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+generated_by: stream-catalog
+streams:
+  - max_payload_byte: 4096
+    stream: chat_messages
+    subscribe: [role:member]
+    catalog_metadata: {team: chat}
+  - stream: presence
+    subscribe: ["*"]
+    max_payload_byte: 1024
+"#,
+    )
+    .unwrap();
+
+    let log_path = tmp.path().join("manifest.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(fs::File::create(&log_path).unwrap())
+        .finish();
+    let manifest = tracing::subscriber::with_default(subscriber, || Manifest::load(&path))
+        .expect("server to load a v1 manifest with unknown keys");
+    assert_eq!(manifest.streams.len(), 2);
+    assert_eq!(manifest.streams[0].max_payload_bytes, None);
+
+    let logs = fs::read_to_string(log_path).unwrap();
+    assert_eq!(logs.lines().count(), 4, "logs: {logs}");
+    assert_eq!(logs.matches("WARN").count(), 4, "logs: {logs}");
+    for (key, stream) in [
+        ("generated_by", None),
+        ("max_payload_byte", Some("chat_messages")),
+        ("catalog_metadata", Some("chat_messages")),
+        ("max_payload_byte", Some("presence")),
+    ] {
+        assert_eq!(
+            logs.lines()
+                .filter(|line| line.contains(key) && stream.map_or(true, |s| line.contains(s)))
+                .count(),
+            1,
+            "warning for {key} in {stream:?}, logs: {logs}"
+        );
+    }
+}
 
 #[test]
 fn validate_manifest_with_ok_yaml_exits_0_and_prints_summary() {
