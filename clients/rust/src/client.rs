@@ -984,25 +984,6 @@ fn backoff_at(attempt: u32, opts: &ReconnectOptions, sample: u64) -> Duration {
         .min(opts.max_backoff)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_jitter_covers_zero_through_the_computed_limit() {
-        let opts = ReconnectOptions::default();
-        assert_eq!(backoff_at(2, &opts, 0), Duration::ZERO);
-        assert_eq!(backoff_at(2, &opts, u64::MAX / 2), Duration::from_secs(2));
-        assert_eq!(backoff_at(2, &opts, u64::MAX), Duration::from_secs(4));
-        assert_eq!(backoff_at(8, &opts, u64::MAX), opts.max_backoff);
-        let immediate = ReconnectOptions {
-            initial_backoff: Duration::ZERO,
-            ..opts
-        };
-        assert_eq!(backoff_at(u32::MAX, &immediate, u64::MAX), Duration::ZERO);
-    }
-}
-
 // Clone helper: WssMuxError's inner String for Protocol/Closed reasons
 // is just String, so a manual Clone impl over the variants is mechanical.
 impl Clone for WssMuxError {
@@ -1022,5 +1003,24 @@ impl Clone for WssMuxError {
             Self::Usage(s) => Self::Usage(s.clone()),
             Self::Transport(s) => Self::Transport(s.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_jitter_covers_zero_through_the_computed_limit() {
+        let opts = ReconnectOptions::default();
+        assert_eq!(backoff_at(2, &opts, 0), Duration::ZERO);
+        assert_eq!(backoff_at(2, &opts, u64::MAX / 2), Duration::from_secs(2));
+        assert_eq!(backoff_at(2, &opts, u64::MAX), Duration::from_secs(4));
+        assert_eq!(backoff_at(8, &opts, u64::MAX), opts.max_backoff);
+        let immediate = ReconnectOptions {
+            initial_backoff: Duration::ZERO,
+            ..opts
+        };
+        assert_eq!(backoff_at(u32::MAX, &immediate, u64::MAX), Duration::ZERO);
     }
 }
