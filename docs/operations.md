@@ -481,13 +481,13 @@ WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
 List only the other instances on each node, using their hostnames, IP
-addresses, or TLS terminators. At startup, the server publishes the full
-configured list and counts its entries in `wss_mux_peers_known`. With active
-selective relay, the worker skips interest requests to HTTPS IP literals
-that match the listener and to same-port HTTPS hostnames that resolve only
-to the listener. Relay to those hostnames uses the ordinary client's DNS
-resolution. A hostname that moves to a remote peer can receive events before
-the next interest refresh.
+addresses, or TLS terminators. At startup, the server excludes static IP
+entries that match its bound listener and counts the published destinations
+in `wss_mux_peers_known`. With active selective relay, the
+worker skips interest requests to same-port HTTPS hostnames that point only
+at the listener. Delivery to those hostnames uses ordinary relay and its normal
+DNS resolution. A hostname that moves to a remote peer can receive events
+before the next interest refresh.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

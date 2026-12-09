@@ -620,12 +620,13 @@ plus `state.config().peers.relay_timeout` and delivery returns to broadcast.
 }
 ```
 
-For a fixed fleet the worker immediately publishes the full configured peer
-list. With an interest token and a selective stream, it skips interest
-requests to HTTPS IP literals that match the listener and to same-port HTTPS
-hostnames that resolve only to the listener. It reuses eligible same-port
-lookup results to pin interest requests. Ordinary relay uses the relay
-client's normal DNS resolution.
+For a fixed fleet the worker immediately publishes configured peers after
+excluding IP literals that match the listener's address and port. With an
+interest token and a selective stream, it checks same-port HTTPS hostnames
+each round. If all of a hostname's resolved addresses point at the listener,
+it skips the interest request and uses ordinary relay for that peer. Other
+lookup results are reused for HTTPS interest requests. Ordinary relay uses
+the relay client's normal DNS resolution.
 
 If you manage membership yourself, publish the other instances' destinations
 for all streams with `state.set_peers(peers)`. Run
