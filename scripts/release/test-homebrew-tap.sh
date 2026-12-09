@@ -310,6 +310,30 @@ FORMULA
   fi
 done
 
+cat > tap/Formula/wss-mux.rb <<'FORMULA'
+class WssMux < Formula
+  if OS.mac?
+    url "https://github.com/alternet-dev/wss-mux.git", tag: "v1.10.0"
+  end
+  on_linux do
+    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
+  end
+end
+FORMULA
+expect_invalid_formula 'a macOS source inside a Ruby conditional' v1.9.9
+
+cat > tap/Formula/wss-mux.rb <<'FORMULA'
+class WssMux < Formula
+  on_macos do
+    url("https://github.com/alternet-dev/wss-mux.git", tag: "v1.10.0") if OS.mac?
+  end
+  on_linux do
+    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
+  end
+end
+FORMULA
+expect_invalid_formula 'a conditional source inside a macOS platform block' v1.9.9
+
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
 cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb

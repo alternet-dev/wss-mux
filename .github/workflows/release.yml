@@ -356,16 +356,41 @@ jobs:
         run: |
           ruby -rripper -ruri <<'RUBY'
           def formula_call(node)
-            case node[0]
-            when :command
-              [node.dig(1, 1), node[2]]
-            when :method_add_arg
-              return [] unless node.dig(1, 0) == :fcall
+            name, arguments =
+              case node[0]
+              when :command
+                [node.dig(1, 1), node[2]]
+              when :method_add_arg
+                return [] unless node.dig(1, 0) == :fcall
 
-              [node.dig(1, 1, 1), node[2][1]]
+                [node.dig(1, 1, 1), node[2][1]]
+              end
+
+            return [name, []] if arguments.nil?
+            return [] unless arguments.first == :args_add_block && arguments[2] == false &&
+                             literal_arguments?(arguments[1])
+
+            [name, arguments[1]]
+          end
+
+          def literal_arguments?(node)
+            return true if node.nil?
+            return false unless node.is_a?(Array)
+            return node.all? { |child| literal_arguments?(child) } unless node.first.is_a?(Symbol)
+
+            case node.first
+            when :@ident, :@label, :@int, :@tstring_content
+              true
+            when :array, :hash, :bare_assoc_hash, :assoclist_from_args, :assoc_new,
+                 :string_literal, :string_content, :symbol_literal, :symbol
+              node.drop(1).all? { |child| literal_arguments?(child) }
             else
-              []
+              false
             end
+          end
+
+          def formula_body(node)
+            node[1] if node&.first == :bodystmt && node.drop(2).all?(&:nil?)
           end
 
           def literal_string(node)
@@ -376,22 +401,35 @@ jobs:
           end
 
           def formula_versions(statements, repository_url)
+            return unless statements
+
             release_url = %r{\A#{Regexp.escape(repository_url)}/releases/download/([^/]+)/}
             statements.each_with_object([]) do |statement, versions|
+              # Only inspect the declarative formula DSL. Other Ruby syntax,
+              # including conditionals, can hide a platform's source version.
+              next if %i[void_stmt def].include?(statement[0])
+
               if statement[0] == :method_add_block
                 name, = formula_call(statement[1])
-                if name&.start_with?("on_")
-                  block = statement[2]
-                  body = block[0] == :brace_block ? block[2] : block.dig(2, 1)
-                  versions.concat(formula_versions(body, repository_url))
-                end
+                return unless name
+                next if %w[resource test livecheck bottle].include?(name)
+
+                block = statement[2]
+                return unless name.start_with?("on_") && block[1].nil?
+
+                body = block[0] == :brace_block ? block[2] : formula_body(block[2])
+                platform_versions = formula_versions(body, repository_url)
+                return unless platform_versions
+
+                versions.concat(platform_versions)
                 next
               end
 
               name, arguments = formula_call(statement)
-              next unless %w[version url].include?(name)
+              return unless name
+              next if %w[desc homepage license sha256 depends_on].include?(name)
+              return unless %w[version url].include?(name)
 
-              arguments = arguments&.first == :args_add_block ? arguments[1] : []
               value = literal_string(arguments[0])
               # An unreadable URL can hide a newer version on another platform.
               version =
@@ -424,12 +462,17 @@ jobs:
             exit
           end
 
-          formula = Array(Ripper.sexp(File.read(path))&.dig(1)).select do |node|
-            node[0] == :class && node.dig(1, 1, 1) == "WssMux"
+          statements = Array(Ripper.sexp(File.read(path))&.dig(1)).reject { |node| node[0] == :void_stmt }
+          formula = statements.first
+          unless statements.size == 1 && formula[0] == :class &&
+                 formula[1].first == :const_ref && formula.dig(1, 1, 1) == "WssMux" &&
+                 formula[2]&.first == :var_ref && formula.dig(2, 1, 1) == "Formula"
+            abort "Cannot determine the current version in #{path}."
           end
-          abort "Cannot determine the current version in #{path}." unless formula.size == 1
 
-          versions = formula_versions(formula.first.dig(3, 1), "https://github.com/#{ENV.fetch('REPO')}")
+          versions = formula_versions(formula_body(formula[3]), "https://github.com/#{ENV.fetch('REPO')}")
+          abort "Cannot determine the current version in #{path}." unless versions
+
           versions = versions.map { |version| URI::DEFAULT_PARSER.unescape(version) if version }
           versions = versions.uniq { |version| version&.sub(/\Av/, "") }
           installed = /\Av?(#{number})\.(#{number})\.(#{number})(-[\w.-]+)?(?:\+[\w.-]+)?\z/.match(versions.first.to_s)
