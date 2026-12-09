@@ -6,6 +6,16 @@ The separate Homebrew job runs after the GitHub release is published.
 Homebrew installs the prebuilt binary on Linux. On Apple Silicon Macs,
 it uses Rust to build from the tagged source.
 
+## Verify a Linux download
+
+Download the tarball and its matching `.sha256` file into the same directory.
+From that directory, run the following command with the checksum filename
+for your release tag and architecture.
+
+```sh
+shasum -a 256 -c wss-mux-v1.2.3-x86_64-unknown-linux-gnu.tar.gz.sha256
+```
+
 ## Build from source on macOS
 
 Install the [Rust toolchain](https://rustup.rs/) and the Xcode command line
