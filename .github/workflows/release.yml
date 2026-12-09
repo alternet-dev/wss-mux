@@ -110,15 +110,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # Intel-Mac (x86_64-apple-darwin) is intentionally not built:
-        # GitHub's free-tier macos-13 runners are persistently backed up
-        # for tens of minutes to hours per release, and the Intel-Mac
-        # audience for a Rust server binary is effectively nil at this
-        # point. Anyone who needs it can `cargo install --git` from
-        # source; the Homebrew formula is arm64-only on macOS.
         include:
-          - target: aarch64-apple-darwin
-            runner: macos-14
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
@@ -164,9 +156,8 @@ jobs:
 
   # ---------- GitHub Release with binary tarballs ----------
   #
-  # Body is the tag's annotation message (we write a short release-style
-  # summary into every `git tag -a`); pre-1.0 RC/beta tags (any tag
-  # containing `-`) are marked prerelease. Idempotent: re-running after
+  # The body combines the macOS source build link with the tag annotation.
+  # Tags containing `-` are marked prerelease. Re-running after
   # a partial release uploads any missing binaries to the existing
   # release entry rather than failing.
 
@@ -200,12 +191,13 @@ jobs:
               --clobber
             exit 0
           fi
-          flags=()
+          flags=(--verify-tag)
           [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
+          build_guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releasing.md#build-from-source-on-macos"
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
+            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n' \
             --notes-from-tag \
-            --verify-tag \
             "${flags[@]}" \
             /tmp/binaries/*.tar.gz \
             /tmp/binaries/*.sha256
@@ -258,7 +250,7 @@ jobs:
         # Idempotent: if the package@version is already on the registry
         # (e.g. on a retag of an already-published version), skip rather
         # than fail. Matches the github-release job's same posture, so a
-        # retag re-runs binaries + homebrew + GH Release without erroring
+        # retag re-runs binaries + Homebrew + GH Release without erroring
         # on the one job that can't republish.
         run: |
           set -euo pipefail
@@ -338,13 +330,26 @@ jobs:
   # ---------- Homebrew tap formula update ----------
 
   homebrew-tap:
-    name: homebrew-tap
     needs: github-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: source
+          persist-credentials: false
+
+      - name: Render formula
+        run: |
+          set -euo pipefail
+          bash source/scripts/release/render-homebrew-formula.sh \
+            "$REF_NAME" "$REPO" "$(git -C source rev-parse HEAD)" \
+            > "$RUNNER_TEMP/wss-mux.rb"
 
       - name: Mint tap-write token
         id: app-token
@@ -372,31 +377,21 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           path: tap
 
-      - name: Render formula
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          bash source/scripts/release/render-homebrew-formula.sh \
-            "$REF_NAME" \
-            "$REPO" \
-            > tap/Formula/wss-mux.rb
-
       - name: Commit + push to tap
         working-directory: tap
         env:
-          REF_NAME: ${{ github.ref_name }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
         run: |
           set -euo pipefail
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb
           git add Formula/wss-mux.rb
           if git diff --cached --quiet; then
             echo "no formula change"
             exit 0
           fi
           git commit -m "wss-mux $REF_NAME"
+          # If another update wins the push, rerun from the new tap tip.
           git push

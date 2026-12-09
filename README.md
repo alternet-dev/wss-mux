@@ -227,6 +227,7 @@ covered end-to-end in [docs/operations.md](docs/operations.md).
 4. [docs/architecture.md](docs/architecture.md) — implementation shape
 5. [docs/operations.md](docs/operations.md) — running it (incl. multi-instance)
 6. [docs/deployment-patterns.md](docs/deployment-patterns.md) — choosing a fleet topology
+7. [docs/releasing.md](docs/releasing.md) — publishing and verifying release assets
 
 LLM agents: start with [AGENTS.md](AGENTS.md).
 
