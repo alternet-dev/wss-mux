@@ -38,12 +38,11 @@ pub fn spawn_peer_refresher(
         }));
     }
     // IP literals can identify the listener without waiting for DNS.
-    let peers = crate::peers::initial_static_peers(&peer_cfg.static_peers, listener);
-    let check_hostnames = peers
-        .iter()
-        .any(|peer| peer.port == listener.port() && peer.host.parse::<std::net::IpAddr>().is_err());
-    state.set_peers(peers);
-    if !check_hostnames && state.config().peer_interest_auth_token.is_none() {
+    state.set_peers(crate::peers::initial_static_peers(
+        &peer_cfg.static_peers,
+        listener,
+    ));
+    if state.config().peer_interest_auth_token.is_none() {
         return None;
     }
     let timeout = peer_cfg.relay_timeout;
@@ -67,29 +66,18 @@ async fn refresh_static_peers<F>(
     F: Future<Output = Vec<SocketAddr>>,
 {
     let mut manifests = state.subscribe_manifest();
-    let has_interest_token = state.config().peer_interest_auth_token.is_some();
-    let mut initial = true;
+    let configured = &state.config().peers.static_peers;
     loop {
         manifests.borrow_and_update();
-        let selective = has_interest_token && !state.relay_routing().selective_streams.is_empty();
-        if initial || selective {
-            let (peers, addresses) = crate::peers::static_peers_for_listener(
-                &state.config().peers.static_peers,
-                listener,
-                &resolve,
-            )
-            .await;
+        let selective = !state.relay_routing().selective_streams.is_empty();
+        if selective {
+            let (peers, addresses) =
+                crate::peers::static_peers_for_listener(configured, listener, &resolve).await;
             state.set_peers(peers);
-            initial = false;
-            if selective {
-                super::refresh_peer_interests_with(&state, &addresses).await;
-            }
-        }
-        if !selective {
+            super::refresh_peer_interests_with(&state, &addresses).await;
+        } else {
             state.clear_peer_interests();
-        }
-        if !has_interest_token {
-            return;
+            state.set_peers(crate::peers::initial_static_peers(configured, listener));
         }
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval), if selective => {}
