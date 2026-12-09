@@ -12,9 +12,9 @@
 //!   invoked on the initial connect and on close-code 4401; cached and
 //!   reused on other reconnects.
 //!
-//! The drive task is the only owner of the WS halves; the public surface
-//! never touches them directly. That keeps the locking story trivial —
-//! all WS access is single-threaded inside the task.
+//! `ClientBuilder::build` opens the initial WebSocket and writes auth.
+//! It then hands the socket to the drive task, which owns it and any
+//! reconnected sockets for the rest of the client's lifetime.
 
 use std::collections::{hash_map::RandomState, HashMap};
 use std::future::Future;
@@ -127,7 +127,6 @@ impl Default for ClientOptions {
 
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
-const RECONNECT_PING: &[u8] = b"wss-mux reconnect";
 
 /// Default time `publish()` waits for a possible error frame before
 /// resolving. Matches the TypeScript SDK's `publishSettleMs` default.
@@ -219,6 +218,14 @@ impl ClientBuilder {
     /// indicates the token was rejected; that surfaces on the next
     /// `subscribe()` call or via the subscription's `recv()`.
     pub async fn build(self) -> Result<WssMuxClient, WssMuxError> {
+        let (client, mut drive) = self.into_drive()?;
+        let conn = drive.connect().await?;
+        drive.set_state(ConnectionState::Ready);
+        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        Ok(client)
+    }
+
+    fn into_drive(self) -> Result<(WssMuxClient, Drive), WssMuxError> {
         let url = self
             .url
             .ok_or_else(|| WssMuxError::Usage("url is required".into()))?;
@@ -241,14 +248,13 @@ impl ClientBuilder {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
-        let shutdown = Arc::new(Notify::new());
         let inner = Arc::new(ClientInner {
             cmd_tx,
-            shutdown: shutdown.clone(),
+            shutdown: Arc::new(Notify::new()),
             state_rx,
         });
 
-        let mut drive = Drive {
+        let drive = Drive {
             url,
             get_token,
             reconnect: self.reconnect,
@@ -263,10 +269,7 @@ impl ClientBuilder {
             next_pub_counter: 1,
             state_tx,
         };
-        let conn = drive.connect(false).await?;
-        drive.set_state(ConnectionState::Ready);
-        tokio::spawn(drive.run(conn, shutdown));
-        Ok(WssMuxClient { inner })
+        Ok((WssMuxClient { inner }, drive))
     }
 }
 
@@ -654,7 +657,7 @@ impl Drive {
                 time::sleep(backoff(attempt, &self.reconnect)).await;
                 attempt = attempt.saturating_add(1);
 
-                match self.connect(true).await {
+                match self.connect().await {
                     Ok(conn) => {
                         *connection = Some(conn);
                         replay = true;
@@ -713,7 +716,7 @@ impl Drive {
                             send_frame(conn, &ClientFrame::Unsubscribe { id }).await?;
                         }
                     }
-                    Some(Command::Publish { stream, key, payload, resp }) if !resp.is_closed() => {
+                    Some(Command::Publish { stream, key, payload, resp }) => {
                         let id = format!("pub-{}", self.next_pub_counter);
                         self.next_pub_counter += 1;
                         let frame = ClientFrame::Publish { id: id.clone(), stream, key, payload };
@@ -842,7 +845,7 @@ impl Drive {
         None
     }
 
-    async fn connect(&mut self, reconnecting: bool) -> Result<Connection, WssMuxError> {
+    async fn connect(&mut self) -> Result<Connection, WssMuxError> {
         self.set_state(ConnectionState::Connecting);
         if self.cached_token.is_none() {
             let token = time::timeout(self.options.token_timeout, (self.get_token)())
@@ -881,17 +884,6 @@ impl Drive {
             state_tx.send_replace(ConnectionState::Authenticating);
             send_frame(&mut conn, &ClientFrame::Auth { token }).await?;
             conn.last_received = Instant::now();
-
-            if reconnecting {
-                // The server handles auth before reading the next message.
-                // A Pong lets queued calls wait through rejected tokens.
-                conn.send(Message::Ping(RECONNECT_PING.to_vec())).await?;
-                loop {
-                    if matches!(conn.read().await?, Message::Pong(data) if data == RECONNECT_PING) {
-                        break;
-                    }
-                }
-            }
             Ok(conn)
         })
         .await
@@ -1009,6 +1001,54 @@ impl Clone for WssMuxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    #[tokio::test]
+    async fn a_failed_publish_write_returns_connection_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream, peer) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let mut stream = stream.unwrap();
+        // Shut down only the client's write half. The peer remains open, so
+        // there is no inbound EOF or close frame to fail the publish instead.
+        stream.shutdown().await.unwrap();
+        let _peer = peer.unwrap();
+        let ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(stream), Role::Client, None)
+                .await;
+        let now = Instant::now();
+        let conn = Connection {
+            ws,
+            opened_at: now,
+            last_received: now,
+            silence_limit: Duration::from_secs(60),
+            received_event: false,
+        };
+        let (client, drive) = WssMuxClient::builder()
+            .url(format!("ws://{address}"))
+            .get_token(|| async { Ok("test-token".into()) })
+            .reconnect(ReconnectOptions {
+                max_attempts: Some(0),
+                ..ReconnectOptions::default()
+            })
+            .into_drive()
+            .unwrap();
+        drive.set_state(ConnectionState::Ready);
+        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        let result = time::timeout(
+            Duration::from_secs(2),
+            client.publish("chat", None, Value::Null),
+        )
+        .await
+        .expect("publish completed");
+        assert!(matches!(
+            result,
+            Err(WssMuxError::ConnectionClosed { code: 1006, .. })
+        ));
+    }
 
     #[test]
     fn backoff_jitter_covers_zero_through_the_computed_limit() {

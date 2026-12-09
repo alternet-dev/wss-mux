@@ -76,9 +76,8 @@ Optional:
   `30s`, must be positive). Two intervals without an incoming frame
   end the connection with code `1006` and start a reconnect.
 
-After writing auth on a reconnect, the SDK uses a WebSocket Ping to
-check that the server is still accepting frames before it replays
-subscriptions and processes calls waiting on that connection.
+Authentication is acknowledged by absence. After writing auth, the SDK
+replays subscriptions and processes calls waiting on that connection.
 
 ### `client.subscribe(stream, key) -> Subscription`
 

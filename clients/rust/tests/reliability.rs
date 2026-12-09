@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Message};
 use tokio_tungstenite::WebSocketStream;
@@ -169,39 +169,83 @@ async fn permanently_throttled_subscription_ends_after_eight_retries() {
     assert!(timeout(Duration::from_millis(60), ws.next()).await.is_err());
 }
 
+fn retry_backoff() -> ReconnectOptions {
+    ReconnectOptions {
+        initial_backoff: Duration::from_millis(150),
+        max_backoff: Duration::from_millis(150),
+        ..reconnect(None)
+    }
+}
+
 #[tokio::test]
-async fn refusing_tokens_exhausts_attempts_and_fails_waiting_calls() {
+async fn dropping_a_throttled_subscription_cancels_its_retry() {
     let listener = listener().await;
-    let refresh_started = Arc::new(Notify::new());
-    let resume_refresh = Arc::new(Notify::new());
+    let builder = builder(&listener).reconnect(retry_backoff());
+    let (client, mut ws) = connected(builder, &listener).await;
+    let sub = subscribed(&client, &mut ws, "chat").await;
+    let mut barrier = subscribed(&client, &mut ws, "barrier").await;
+    throttle(&mut ws, &sub).await;
+    event(&mut ws, &barrier, "barrier", 1).await;
+    assert_eq!(next_payload(&mut barrier).await, 1);
+    let id = sub.id().to_owned();
+    drop(sub);
+
+    // A retry may already have been sent before the drop reaches the drive task.
+    loop {
+        let request = frame(&mut ws).await;
+        assert_eq!(request["id"], id);
+        if request["type"] == "unsubscribe" {
+            break;
+        }
+        assert_eq!(request["type"], "subscribe");
+    }
+    assert!(timeout(retry_backoff().max_backoff, ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn replay_cancels_the_previous_connections_pending_retry() {
+    let listener = listener().await;
+    let builder = builder(&listener).reconnect(retry_backoff());
+    let (client, mut ws) = connected(builder, &listener).await;
+    let mut sub = subscribed(&client, &mut ws, "chat").await;
+    // Deliver the throttle and close together, before the retry timer can fire.
+    ws.feed(Message::Text(
+        json!({
+            "type": "error", "code": "rate_limited", "id": sub.id(), "message": "try again",
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    disconnect(&mut ws, 1012).await;
+
+    let mut ws = accept(&listener).await;
+    let replay = frame(&mut ws).await;
+    assert_eq!(replay["type"], "subscribe");
+    assert_eq!(replay["id"], sub.id());
+    event(&mut ws, &sub, "chat", 42).await;
+    assert_eq!(next_payload(&mut sub).await, 42);
+    assert!(timeout(retry_backoff().max_backoff, ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn refusing_tokens_exhausts_attempts_and_ends_active_subscriptions() {
+    let listener = listener().await;
     let token_calls = Arc::new(AtomicUsize::new(0));
     let builder = builder(&listener).reconnect(reconnect(Some(2))).get_token({
-        let (started, resume, calls) = (
-            refresh_started.clone(),
-            resume_refresh.clone(),
-            token_calls.clone(),
-        );
+        let calls = token_calls.clone();
         move || {
-            let (started, resume) = (started.clone(), resume.clone());
-            let attempt = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if attempt == 1 {
-                    started.notify_one();
-                    resume.notified().await;
-                }
-                Ok("refused-token".into())
-            }
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok("refused-token".into()) }
         }
     });
     let (client, mut ws) = connected(builder, &listener).await;
     let mut active = subscribed(&client, &mut ws, "existing").await;
     disconnect(&mut ws, 4401).await;
-    within(refresh_started.notified()).await;
-    let mut waiting_sub = Box::pin(client.subscribe("waiting", None));
-    let mut waiting_pub = Box::pin(client.publish("waiting", None, json!(42)));
-    assert!(is_pending(&mut waiting_sub).await);
-    assert!(is_pending(&mut waiting_pub).await);
-    resume_refresh.notify_one();
 
     for _ in 0..2 {
         let mut ws = accept(&listener).await;
@@ -214,6 +258,21 @@ async fn refusing_tokens_exhausts_attempts_and_fails_waiting_calls() {
         Some(Err(WssMuxError::ReconnectExhausted))
     ));
     assert!(within(active.recv()).await.is_none());
+}
+
+#[tokio::test]
+async fn exhausting_reconnects_fails_calls_still_waiting_for_a_socket() {
+    let listener = listener().await;
+    let builder = builder(&listener).reconnect(reconnect(Some(1)));
+    let (client, mut ws) = connected(builder, &listener).await;
+    disconnect(&mut ws, 4401).await;
+    let (stalled, _) = within(listener.accept()).await.unwrap();
+    let mut waiting_sub = Box::pin(client.subscribe("waiting", None));
+    let mut waiting_pub = Box::pin(client.publish("waiting", None, json!(42)));
+    assert!(is_pending(&mut waiting_sub).await);
+    assert!(is_pending(&mut waiting_pub).await);
+    drop(stalled);
+
     assert!(matches!(
         within(waiting_sub).await,
         Err(WssMuxError::ReconnectExhausted)
@@ -368,30 +427,85 @@ async fn close_cancels_a_stalled_connect() {
 #[tokio::test]
 async fn a_silent_connection_reports_abnormal_close_and_reconnects() {
     let listener = listener().await;
-    let interval = Duration::from_millis(80);
+    let interval = Duration::from_millis(150);
+    let tolerance = Duration::from_millis(50);
     let builder = builder(&listener)
         .ping_interval(interval)
         .publish_settle(Duration::from_secs(1));
-    let started = tokio::time::Instant::now();
     let (client, mut silent) = connected(builder, &listener).await;
+    let mut sub = subscribed(&client, &mut silent, "chat").await;
     let mut publish = Box::pin(client.publish("chat", None, json!(42)));
     assert!(is_pending(&mut publish).await);
     assert_eq!(frame(&mut silent).await["type"], "publish");
+
+    let sent_at = Instant::now();
+    event(&mut silent, &sub, "chat", 1).await;
+    assert_eq!(next_payload(&mut sub).await, 1);
+    let received_by = Instant::now();
+    let mut states = client.state_changes();
     // Leave the socket open without reading it or answering Pings.
+    assert!(
+        timeout_at(sent_at + interval * 2 - tolerance, states.changed())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.state(), ConnectionState::Ready);
+
+    let deadline = received_by + interval * 2 + tolerance;
+    timeout_at(
+        deadline,
+        states.wait_for(|current| *current != ConnectionState::Ready),
+    )
+    .await
+    .expect("client leaves Ready after two silent intervals")
+    .unwrap();
     assert!(matches!(
-        within(publish).await,
-        Err(WssMuxError::ConnectionClosed { code: 1006, .. })
+        timeout_at(deadline, publish).await,
+        Ok(Err(WssMuxError::ConnectionClosed { code: 1006, .. }))
     ));
-    assert!(started.elapsed() >= interval * 2);
+
     let mut ws = accept(&listener).await;
-    tokio::select! {
-        () = state(&client, ConnectionState::Ready) => {}
-        message = within(ws.next()) => {
-            assert!(matches!(message.unwrap().unwrap(), Message::Ping(_)));
-            within(ws.flush()).await.unwrap();
-            state(&client, ConnectionState::Ready).await;
-        }
+    assert_eq!(frame(&mut ws).await["id"], sub.id());
+    event(&mut ws, &sub, "chat", 2).await;
+    assert_eq!(next_payload(&mut sub).await, 2);
+}
+
+#[tokio::test]
+async fn reconnect_replays_and_releases_calls_without_a_pong() {
+    let listener = listener().await;
+    let (client, mut ws) = connected(builder(&listener), &listener).await;
+    let mut sub = subscribed(&client, &mut ws, "chat").await;
+    disconnect(&mut ws, 1012).await;
+    let (stream, _) = within(listener.accept()).await.unwrap();
+    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    assert!(is_pending(&mut publish).await);
+
+    let mut ws = within(tokio_tungstenite::accept_async(stream))
+        .await
+        .unwrap();
+    for expected in ["auth", "subscribe", "publish"] {
+        let Message::Text(text) = within(ws.next()).await.unwrap().unwrap() else {
+            panic!("expected {expected} without a Pong");
+        };
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["type"], expected);
     }
+    event(&mut ws, &sub, "chat", 42).await;
+    assert_eq!(next_payload(&mut sub).await, 42);
+    within(publish).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_queued_publish_is_sent_after_the_caller_stops_waiting() {
+    let listener = listener().await;
+    let (client, mut ws) = connected(builder(&listener), &listener).await;
+    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    assert!(is_pending(&mut publish).await);
+    drop(publish);
+
+    let request = frame(&mut ws).await;
+    assert_eq!(request["type"], "publish");
+    assert_eq!(request["payload"], 42);
 }
 
 #[tokio::test]
