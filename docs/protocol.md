@@ -372,10 +372,11 @@ The server logs these warnings even if the decoded manifest fails
 validation. Rejecting unknown keys at server load time requires a
 new manifest schema version.
 
-`wss-mux validate-manifest` rejects unknown keys. Run it with the
-target release before deployment to catch misspelled options and keys
-that the target release does not recognize. Upgrade every server to a
-release that recognizes a new key before relying on that key.
+`wss-mux validate-manifest` and the Rust library's `Manifest::load`
+reject unknown keys. Run `validate-manifest` with the target release
+before deployment to catch misspelled options and keys that the target
+release does not recognize. Upgrade every server to a release that
+recognizes a new key before relying on that key.
 
 ## Forward compatibility
 
