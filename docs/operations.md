@@ -399,7 +399,10 @@ has no stream label, so it cannot make that choice on its own. Absent or
 `false` keeps the pre-feature broadcast path.
 
 Configure HTTPS peer URLs in `WSS_MUX_PEERS` and set one fleet-shared
-`WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The server rejects a value equal to
+`WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. Give each peer a dedicated address
+that routes both internal endpoints to the same instance. An HTTPS
+hostname must resolve to one address for filtering. A hostname with
+multiple addresses stays on broadcast. The server rejects a value equal to
 `WSS_MUX_PUSH_AUTH_TOKEN`, `WSS_MUX_READ_AUTH_TOKEN`, or
 `WSS_MUX_HANDSHAKE_SIGNING_KEY` at startup. Senders
 skip interest requests to HTTP peers, including peers from DNS discovery,
@@ -424,8 +427,9 @@ For streams selected by both manifests, the receiving peer advertises
 aggregate local interest as all keys or a set of exact keys. Advertisements carry
 no connection IDs, subscription IDs, subscriber identities, or counts.
 Streams outside the receiver’s opt-in always advertise all keys.
-A keyless subscription or more than 4,096 distinct keys on a stream also
-produces a wildcard, bounding memory while preserving delivery.
+A keyless subscription, more than 4,096 distinct keys on a stream, or a
+key set that would exceed the remaining 1 MiB response budget produces
+a wildcard for that stream.
 
 Senders refresh advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`
 (default 3 seconds). Each round uses
@@ -474,10 +478,10 @@ to local subscribers twice. `wss_mux_peers_known` counts the configured URLs.
 
 With a selective stream and an interest token, same-port peers are eligible
 for selective events at startup. The worker excludes an IP literal pointing
-at the bound listener immediately. It excludes a hostname only when a
-lookup returns one or more addresses and every address points at the
-listener. A hostname stays eligible when a lookup yields a remote
-address or returns no addresses. Disabling selective relay on a stream
+at the bound listener immediately. Each active refresh rechecks
+same-port hostnames and excludes one only when every returned address
+points at the listener. A hostname is eligible when a lookup yields a
+remote address or returns no addresses. Disabling selective relay on a stream
 immediately restores broadcast delivery for that stream.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,

@@ -392,15 +392,17 @@ peers receive an event; local dispatch, producer responses, and the
 one-hop relay receipt path are unchanged.
 
 When at least one local stream is selective, an instance periodically
-asks each HTTPS peer for its aggregate interest with
-`POST /internal/interest`. The request and response are CBOR and use the
+asks each HTTPS peer with a single destination address for aggregate interest
+using `POST /internal/interest`. The request and response are CBOR and use the
 dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
 interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
 `WSS_MUX_READ_AUTH_TOKEN`, or `WSS_MUX_HANDSHAKE_SIGNING_KEY` after
-trimming whitespace for the comparison. Peers exchange advertisements
-over TLS and ignore redirects. HTTP peers receive
-unconditional broadcast. The receiving TLS proxy forwards the request with
-`X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
+trimming whitespace for the comparison. The sender uses the same direct
+HTTPS address for the advertisement and any relay filtered by it. DNS
+hostnames still supply the TLS identity. Both requests ignore redirects.
+HTTP peers and HTTPS hostnames with zero or multiple resolved addresses
+receive unconditional broadcast. The receiving TLS proxy forwards the request
+with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
 blank interest token yields 503 and senders broadcast.
 
@@ -437,12 +439,14 @@ only when its key appears in `keys`; a keyless event is not wanted by
 key-specific subscriptions. Advertisements contain no connection IDs,
 subscriber identities, or subscription counts.
 
-The key set is bounded at 4,096 distinct keys per stream. If a stream
-exceeds the bound, its advertisement uses `all_keys: true`, deliberately
-allowing extra relay traffic instead of dropping a potentially wanted
-event. A sender accepts at most 1 MiB of an interest response before CBOR
-decoding. Missing, oversized, invalid, unauthorized, or unreachable interest
-responses are also treated as unknown and fail open to unconditional relay.
+The responder caps the CBOR response at 1 MiB and each key set at 4,096
+distinct keys. If a stream's exact keys exceed either budget, its
+advertisement uses `all_keys: true`. Other streams can still advertise
+exact keys within the remaining budget. The responder returns 413 if
+the requested stream names cannot fit within the reserved response budget.
+The sender enforces the same 1 MiB limit before CBOR decoding. Missing,
+oversized, invalid, unauthorized, or unreachable responses are treated
+as unknown and fail open to unconditional relay.
 This makes rolling upgrades and temporary coordination failures delivery-safe.
 
 Interest is refreshed on `WSS_MUX_PEER_DNS_REFRESH_SECS`. The refresh loop

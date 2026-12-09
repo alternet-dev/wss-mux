@@ -594,10 +594,11 @@ subscription can cause temporary extra relay traffic. Missing interest data
 fails open to broadcast.
 Selective filtering requires HTTPS peer URLs and a fleet-shared
 `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` distinct from the push token, SSE read
-token, and HS256 signing key. An unset or blank token leaves peers on
-broadcast. To serve advertisements from a Rust embedder, use
-`wss_mux::server::serve(listener, state)` on a loopback listener behind
-the local TLS terminator.
+token, and HS256 signing key. Use a dedicated address per instance.
+An unset or blank token or an HTTPS hostname without a single resolved
+address leaves peers on broadcast. To serve advertisements from a Rust
+embedder, use `wss_mux::server::serve(listener, state)` on a loopback listener
+behind the local TLS terminator.
 
 When embedding, call the binary's discovery worker before serving to use
 the same membership and outbound interest refresh behavior:
@@ -614,8 +615,9 @@ result?;
 For a fixed fleet the worker publishes every configured URL for broadcast
 immediately. Same-port peers can receive selective events at startup.
 The worker excludes a same-port IP literal that points at the listener.
-A same-port hostname is excluded only when its lookup returns one or more
-addresses and every address points at the listener.
+Each active refresh rechecks same-port hostnames. A hostname is excluded
+only when its lookup returns one or more addresses and every address
+points at the listener.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run
