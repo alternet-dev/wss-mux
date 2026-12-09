@@ -597,21 +597,25 @@ Selective filtering requires HTTPS peer URLs and a fleet-shared
 token, and HS256 signing key. Use a dedicated address per instance.
 An unset or blank token or an HTTPS hostname without a single resolved
 address leaves peers on broadcast. To serve advertisements from a Rust
-embedder, use `wss_mux::server::serve(listener, state)` on a loopback listener
-behind the local TLS terminator.
+embedder, pass a loopback listener behind the local TLS terminator to
+`wss_mux::server::build_server`. It returns an Axum server that accepts your
+shutdown future through `with_graceful_shutdown`.
 
 Start the peer refresher and relay flusher before serving. The refresher
 manages membership and outbound interest requests. The flusher drains the
 outbound queue when coalescing is enabled and returns immediately otherwise.
+Keep the refresher handle in the serving scope so it stops when serving
+finishes or the serving task is canceled.
 
 ```rust
-let worker = wss_mux::server::relay::spawn_peer_refresher(state.clone(), listener.local_addr()?);
-wss_mux::server::relay::spawn_relay_flusher(state.clone());
-let result = wss_mux::server::serve(listener, state).await;
-if let Some(task) = worker {
-    task.abort();
+{
+    let local_addr = listener.local_addr()?;
+    let _refresher = wss_mux::server::relay::spawn_peer_refresher(state.clone(), local_addr);
+    wss_mux::server::relay::spawn_relay_flusher(state.clone());
+    wss_mux::server::build_server(listener, state)?
+        .with_graceful_shutdown(shutdown_signal)
+        .await?;
 }
-result?;
 ```
 
 For a fixed fleet the worker publishes all configured peers immediately.
@@ -624,10 +628,12 @@ DNS resolution.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run
-`wss_mux::server::relay::refresh_peer_interests(&state).await` after peer
-or manifest changes. While selective relay is enabled, repeat it after
-each `state.config().peers.dns_refresh` interval. Await each refresh before
-scheduling the next. The function returns immediately when
+`wss_mux::server::relay::refresh_peer_interests(&state, local_addr).await`
+after peer or manifest changes. Pass the bound listener address from
+`listener.local_addr()` so refresh applies the same peer eligibility checks
+as the background worker. While selective relay is enabled, repeat it
+after each `state.config().peers.dns_refresh` interval. Await each refresh
+before scheduling the next. The function returns immediately when
 `WSS_MUX_PEER_RELAY=off`, even with membership supplied by the embedder.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
