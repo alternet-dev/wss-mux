@@ -25,6 +25,14 @@ streams:
 
 const INVALID_MANIFEST_NOT_YAML: &str = "this: is: not [valid yaml\n";
 
+const MANIFEST_WITH_UNKNOWN_STREAM_KEY: &str = r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    max_payload_byte: 4096
+"#;
+
 fn capture_manifest_warnings<T>(tmp: &TempDir, load: impl FnOnce() -> T) -> (T, String) {
     let log_path = tmp.path().join("manifest.log");
     let subscriber = tracing_subscriber::fmt()
@@ -137,20 +145,21 @@ fn validate_manifest_with_ok_yaml_exits_0_and_prints_summary() {
 }
 
 #[test]
+fn manifest_load_rejects_unknown_stream_key() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(&path, MANIFEST_WITH_UNKNOWN_STREAM_KEY).unwrap();
+
+    let err = Manifest::load(&path).expect_err("Manifest::load should reject unknown keys");
+    assert!(matches!(err, ManifestError::Parse { .. }), "{err}");
+    assert!(err.to_string().contains("`max_payload_byte`"), "{err}");
+}
+
+#[test]
 fn validate_manifest_rejects_unknown_stream_key() {
     let tmp = tempdir();
     let path = tmp.path().join("streams.yaml");
-    fs::write(
-        &path,
-        r#"
-version: 1
-streams:
-  - stream: chat_messages
-    subscribe: [role:member]
-    max_payload_byte: 4096
-"#,
-    )
-    .unwrap();
+    fs::write(&path, MANIFEST_WITH_UNKNOWN_STREAM_KEY).unwrap();
 
     let out = binary()
         .arg("validate-manifest")
