@@ -120,6 +120,15 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
         || (bound.is_unspecified() && (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip))
 }
 
+pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: SocketAddr) -> bool {
+    peer.port == listener.port()
+        && peer
+            .host
+            .trim_matches(['[', ']'])
+            .parse()
+            .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StaticInterestAddress {
     Listener,
@@ -130,7 +139,7 @@ pub(crate) enum StaticInterestAddress {
 pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress>;
 
 /// Check same-port HTTPS peers for listener detection and resolve hostnames once for pinning.
-/// Broadcast and HTTP delivery use the configured membership and normal DNS.
+/// Broadcast delivery uses the published peer set and normal DNS.
 pub(crate) async fn static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
     listener: SocketAddr,
