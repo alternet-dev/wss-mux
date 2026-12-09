@@ -23,7 +23,7 @@ use crate::common::{
 
 const WAIT: Duration = Duration::from_secs(2);
 const STREAM: &str = "chat_messages";
-const FRAME_LIMIT: usize = 2 * 1024 * 1024;
+const FRAME_LIMIT: usize = 4 * 1024;
 const SUBSCRIPTION_LIMIT: usize = 256;
 
 async fn start(cfg: Config) -> (AppState, std::net::SocketAddr) {
@@ -76,8 +76,8 @@ fn padded_auth(len: usize, cbor: bool) -> Vec<u8> {
             serde_json::to_vec(frame).unwrap()
         }
     };
-    // CBOR's text header grows by four bytes at this size.
-    let extra = if cbor { 4 } else { 0 };
+    // CBOR's text header grows by two bytes at this size.
+    let extra = if cbor { 2 } else { 0 };
     frame["padding"] = json!("x".repeat(len - encode(&frame).len() - extra));
     let bytes = encode(&frame);
     assert_eq!(bytes.len(), len);
@@ -85,7 +85,9 @@ fn padded_auth(len: usize, cbor: bool) -> Vec<u8> {
 }
 
 async fn check_message_size(cbor: bool, fragmented: bool) {
-    let (state, addr) = start(test_config()).await;
+    let mut cfg = test_config();
+    cfg.max_frame_bytes = FRAME_LIMIT;
+    let (state, addr) = start(cfg).await;
     for len in [FRAME_LIMIT, FRAME_LIMIT + 1] {
         let mut ws = if cbor {
             connect_ws_cbor(addr).await
@@ -140,12 +142,14 @@ async fn check_message_size(cbor: bool, fragmented: bool) {
 }
 
 #[tokio::test]
-async fn json_frame_size_limit() {
+async fn json_frame_and_message_size_limit() {
     check_message_size(false, false).await;
+    check_message_size(false, true).await;
 }
 
 #[tokio::test]
-async fn cbor_message_size_limit_across_fragments() {
+async fn cbor_frame_and_message_size_limit() {
+    check_message_size(true, false).await;
     check_message_size(true, true).await;
 }
 
@@ -176,30 +180,17 @@ async fn every_non_auth_frame_closes_before_rate_limiting() {
     }
 }
 
-// Prevent the paused clock from auto-advancing while a loopback socket is
-// waiting on I/O. Each test advances the clock only at a known boundary.
-fn pause_clock() {
-    tokio::time::pause();
-    tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-}
-
 #[tokio::test]
 async fn sign_in_deadline_applies_until_auth_succeeds() {
-    let (state, addr) = start(test_config()).await;
+    let mut cfg = test_config();
+    cfg.auth_timeout = Duration::from_millis(500);
+    let (state, addr) = start(cfg).await;
     let mut unsigned = connect_ws(addr).await;
     let mut signed = connect_ws(addr).await;
     auth(&mut signed).await;
     subscribe(&mut signed, "ok", STREAM, None).await;
     assert_subscriptions(&state, 1).await;
 
-    pause_clock();
-    tokio::time::advance(Duration::from_secs(11)).await;
-    // Resume so a missing close fails with the receive timeout.
-    tokio::time::resume();
     assert_eq!(
         recv_error_frame(&mut unsigned).await,
         ("unauthenticated".into(), None)
@@ -212,7 +203,9 @@ async fn sign_in_deadline_applies_until_auth_succeeds() {
 
 #[tokio::test]
 async fn pong_keeps_an_idle_connection_open() {
-    let (state, addr) = start(test_config()).await;
+    let mut cfg = test_config();
+    cfg.ping_interval = Duration::from_millis(500);
+    let (state, addr) = start(cfg).await;
     let mut alive = connect_ws(addr).await;
     let mut silent = connect_ws(addr).await;
     auth(&mut alive).await;
@@ -222,13 +215,10 @@ async fn pong_keeps_an_idle_connection_open() {
     assert_subscriptions(&state, 2).await;
 
     for _ in 0..3 {
-        pause_clock();
-        tokio::time::advance(Duration::from_secs(30)).await;
-        tokio::time::resume();
         let message = tokio::time::timeout(WAIT, alive.next())
             .await
             .expect("expected a Ping");
-        assert!(matches!(message, Some(Ok(Message::Ping(_)))));
+        assert!(matches!(message, Some(Ok(Message::Ping(_)))), "{message:?}");
         alive.flush().await.expect("flush automatic Pong");
     }
     assert_subscriptions(&state, 1).await;
@@ -280,6 +270,42 @@ async fn subscription_limit_preserves_existing_subscriptions_and_unsubscribe_fre
 }
 
 #[tokio::test]
+async fn overflowed_subscription_frees_a_slot() {
+    let mut cfg = test_config();
+    cfg.max_subscriptions = 1;
+    cfg.queue_depth = 1;
+    let (state, addr) = start(cfg).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    subscribe(&mut ws, "old", STREAM, None).await;
+    assert_subscriptions(&state, 1).await;
+    for _ in 0..2 {
+        dispatch(
+            &state,
+            EventEnvelope {
+                stream: STREAM.into(),
+                key: None,
+                payload: json!(null),
+            },
+            EventOrigin::Producer,
+        );
+    }
+    assert_eq!(
+        recv_error_frame(&mut ws).await,
+        ("overflow".into(), Some("old".into()))
+    );
+    subscribe(&mut ws, "new", STREAM, Some("replacement".into())).await;
+    assert!(
+        poll_until(WAIT, || !state
+            .registry()
+            .matches(STREAM, Some("replacement"))
+            .is_empty())
+        .await
+    );
+    assert_subscriptions(&state, 1).await;
+}
+
+#[tokio::test]
 async fn manifest_reload_delivers_every_revocation_at_the_subscription_limit() {
     let (state, addr) = start(test_config()).await;
     let mut ws = connect_ws(addr).await;
@@ -310,8 +336,8 @@ async fn manifest_reload_delivers_every_revocation_at_the_subscription_limit() {
     assert_subscriptions(&state, 1).await;
 }
 
-async fn subscribed_nonreader() -> (AppState, Ws) {
-    let (state, addr) = start(test_config()).await;
+async fn subscribed_nonreader(cfg: Config) -> (AppState, Ws) {
+    let (state, addr) = start(cfg).await;
     let mut ws = connect_ws(addr).await;
     auth(&mut ws).await;
     subscribe(&mut ws, "s", STREAM, None).await;
@@ -319,11 +345,34 @@ async fn subscribed_nonreader() -> (AppState, Ws) {
     (state, ws)
 }
 
-async fn assert_nonreader_torn_down(state: &AppState, ws: &mut Ws, limit: &str) {
+async fn assert_nonreader_torn_down(state: &AppState, limit: &str) {
     assert!(poll_until(WAIT, || state.metrics().connections_active.get() == 0).await);
     assert_subscriptions(state, 0).await;
     assert_eq!(state.registry().binding_count(STREAM), 0);
     assert_limited(state, limit);
+}
+
+#[tokio::test]
+async fn stalled_write_releases_both_socket_halves_and_gauges() {
+    let mut cfg = test_config();
+    cfg.write_timeout = Duration::from_millis(500);
+    cfg.ping_interval = Duration::ZERO;
+    let (state, mut ws) = subscribed_nonreader(cfg).await;
+    let payload = json!("x".repeat(1024 * 1024));
+    for _ in 0..32 {
+        let stats = dispatch(
+            &state,
+            EventEnvelope {
+                stream: STREAM.into(),
+                key: None,
+                payload: payload.clone(),
+            },
+            EventOrigin::Producer,
+        );
+        assert_eq!(stats.delivered, 1);
+    }
+    assert_nonreader_torn_down(&state, "write_timeout").await;
+
     // The client still owns the connection. EOF or close proves that
     // the writer has also released its half of the socket.
     tokio::time::timeout(WAIT, async {
@@ -338,34 +387,10 @@ async fn assert_nonreader_torn_down(state: &AppState, ws: &mut Ws, limit: &str) 
 }
 
 #[tokio::test]
-async fn stalled_write_releases_both_socket_halves_and_gauges() {
-    let (state, mut ws) = subscribed_nonreader().await;
-    let payload = json!("x".repeat(1024 * 1024));
-    for _ in 0..32 {
-        let stats = dispatch(
-            &state,
-            EventEnvelope {
-                stream: STREAM.into(),
-                key: None,
-                payload: payload.clone(),
-            },
-            EventOrigin::Producer,
-        );
-        assert_eq!(stats.delivered, 1);
-    }
-    pause_clock();
-    // Let a write start before advancing its deadline.
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(Duration::from_secs(31)).await;
-    tokio::time::resume();
-    assert_nonreader_torn_down(&state, &mut ws, "write_timeout").await;
-}
-
-#[tokio::test]
 async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
-    let (state, mut ws) = subscribed_nonreader().await;
+    let mut cfg = test_config();
+    cfg.write_timeout = Duration::ZERO;
+    let (state, mut ws) = subscribed_nonreader(cfg).await;
     let control = state.control_sender(1).unwrap();
     for _ in 0..SUBSCRIPTION_LIMIT + 64 {
         control
@@ -384,5 +409,6 @@ async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
         })),
         Err(SendError::Full)
     ));
-    assert_nonreader_torn_down(&state, &mut ws, "reply_queue").await;
+    assert_nonreader_torn_down(&state, "reply_queue").await;
+    assert_eq!(recv_close_code(&mut ws).await, 1008);
 }

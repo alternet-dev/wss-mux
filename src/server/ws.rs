@@ -1,26 +1,34 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::future::poll_fn;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
-use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use serde::Serialize;
+use tokio::sync::Notify;
+use tokio::time::{self, Instant};
 use tokio_stream::StreamMap;
+use tokio_tungstenite::tungstenite::{error::CapacityError, Error as WsError};
 
 use crate::auth::{audience_admits, AuthError};
-use crate::connection::{outbound_channel, ConnId, Outbound, OutboundRx, OutboundTx};
+use crate::connection::{
+    control_channel, outbound_channel, ConnId, Outbound, OutboundRx, OutboundTx,
+};
 use crate::dispatcher::{dispatch, EventOrigin};
-use crate::envelope::{ClientFrame, EventEnvelope, ServerFrame};
+use crate::envelope::{ClientFrame, ClientMessage, EventEnvelope};
 use crate::error::ProtocolError;
 use crate::manifest::Manifest;
 use crate::ratelimit::TokenBucket;
-use crate::server::metrics::{RevokeReason, RevokeReasonLabel};
+use crate::server::metrics::{
+    ConnectionLimit, ConnectionLimitLabel, RevokeReason, RevokeReasonLabel,
+};
 use crate::server::relay::{spawn_relay, RelayBatch};
 use crate::server::AppState;
 
@@ -51,6 +59,8 @@ pub async fn ws_handler(
     // Server preference order: CBOR first, so a client offering both
     // gets CBOR — matching negotiate_codec.
     ws.protocols([SUBPROTOCOL_CBOR, SUBPROTOCOL])
+        .max_frame_size(state.config().max_frame_bytes)
+        .max_message_size(state.config().max_frame_bytes)
         .on_upgrade(move |socket| handle_socket(socket, state, codec))
 }
 
@@ -74,7 +84,7 @@ fn negotiate_codec(headers: &HeaderMap) -> Option<Codec> {
 }
 
 /// Encode a server frame for the connection's codec.
-fn encode_frame(codec: Codec, frame: &ServerFrame) -> Option<Message> {
+fn encode_frame(codec: Codec, frame: &impl Serialize) -> Option<Message> {
     match codec {
         Codec::Json => serde_json::to_string(frame).ok().map(Message::Text),
         Codec::Cbor => {
@@ -95,142 +105,209 @@ fn effective_cap(manifest: Option<&Manifest>, stream: &str, global: usize) -> us
         .unwrap_or(global)
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, codec: Codec) {
-    let conn_id = state.next_conn_id();
-    // The control channel carries connection-level frames + typed
-    // closes + keep-open overflow errors. Unbounded: low-volume and
-    // must never be shed.
-    let (control_tx, control_rx) = outbound_channel(0);
-    state.register_control(conn_id, control_tx.clone());
-    // Reader → writer: hands each new (or resized) per-sub receiver to
-    // the writer's StreamMap.
-    let (reg_tx, reg_rx) = mpsc::unbounded_channel::<(String, OutboundRx)>();
-
-    state.metrics().connections_total.inc();
-    state.metrics().connections_active.inc();
-
-    let manifest_rx = state.subscribe_manifest();
-
-    let (writer, reader) = socket.split();
-    let writer_task = tokio::spawn(writer_loop(writer, control_rx, reg_rx, codec));
-
-    reader_loop(
-        reader,
-        conn_id,
-        &state,
-        control_tx,
-        reg_tx,
-        manifest_rx,
-        codec,
-    )
-    .await;
-
-    // Drops the control sender and every per-sub sender for this
-    // connection; the writer's control channel + StreamMap then all
-    // close and it exits.
-    state.remove_connection(conn_id);
-    state.metrics().connections_active.dec();
-    let _ = writer_task.await;
+// Update the writer's live receivers in place so subscription churn
+// cannot build up a second queue of receiver registrations.
+#[derive(Default)]
+struct SubscriptionReceivers {
+    streams: Mutex<StreamMap<String, OutboundRx>>,
+    changed: Notify,
 }
 
-async fn writer_loop(
-    mut writer: SplitSink<WebSocket, Message>,
-    mut control_rx: OutboundRx,
-    mut reg_rx: mpsc::UnboundedReceiver<(String, OutboundRx)>,
-    codec: Codec,
-) {
-    // The dynamic set of per-subscription receivers, merged fairly.
-    // A receiver ends when its sender is dropped (unsubscribe /
-    // overflow / teardown / cap-recreate), and `StreamMap` evicts it.
-    let mut subs: StreamMap<String, OutboundRx> = StreamMap::new();
-    let mut reg_active = true;
-    loop {
-        tokio::select! {
-            biased;
-            // 1) Connection-level frames and typed closes — highest
-            //    priority so a close/error always wins.
-            ctl = control_rx.recv() => match ctl {
-                Some(Outbound::Frame(frame)) => {
-                    if let Some(m) = encode_frame(codec, &frame) {
-                        if writer.send(m).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Some(Outbound::Close { code, reason, frame }) => {
-                    if let Some(frame) = frame {
-                        if let Some(m) = encode_frame(codec, &frame) {
-                            let _ = writer.send(m).await;
-                        }
-                    }
-                    let close = CloseFrame { code, reason: Cow::Owned(reason) };
-                    let _ = writer.send(Message::Close(Some(close))).await;
-                    return;
-                }
-                None => break, // control gone ⇒ connection torn down
-            },
-            // 2) (Re)register a per-subscription receiver. `insert`
-            //    replacing an existing key drops the old receiver —
-            //    exactly the SIGHUP cap-recreate path.
-            reg = reg_rx.recv(), if reg_active => match reg {
-                Some((sub_id, rx)) => { subs.insert(sub_id, rx); }
-                None => { reg_active = false; }
-            },
-            // 3) Per-subscription event frames, fairly merged. Guarded
-            //    so an empty StreamMap (which yields None immediately)
-            //    doesn't busy-spin.
-            merged = subs.next(), if !subs.is_empty() => {
-                if let Some((_sub, Outbound::Frame(frame))) = merged {
-                    if let Some(m) = encode_frame(codec, &frame) {
-                        if writer.send(m).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                // Per-sub channels only ever carry Frame(Event); a
-                // None here just means the map drained to empty.
+impl SubscriptionReceivers {
+    fn insert(&self, id: String, rx: OutboundRx) {
+        self.streams.lock().unwrap().insert(id, rx);
+        self.changed.notify_one();
+    }
+
+    fn remove(&self, id: &str) {
+        self.streams.lock().unwrap().remove(id);
+    }
+
+    async fn next(&self) -> Outbound {
+        loop {
+            tokio::select! {
+                _ = self.changed.notified() => {}
+                item = poll_fn(|cx| match self.streams.lock().unwrap().poll_next_unpin(cx) {
+                    Poll::Ready(Some((_, item))) => Poll::Ready(item),
+                    _ => Poll::Pending,
+                }) => return item,
             }
         }
     }
-    let _ = writer.send(Message::Close(None)).await;
 }
 
-/// Two-stage JSON parse: any read failure is `bad_frame`; a parsed body
-/// with an unrecognized `type` is `unknown_frame_type`.
-fn parse_client_frame_json(text: &str) -> Result<ClientFrame, ProtocolError> {
-    let value: Value = serde_json::from_str(text).map_err(|_| ProtocolError::BadFrame)?;
-    let type_str = value
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or(ProtocolError::BadFrame)?;
-    match type_str {
-        "auth" | "subscribe" | "unsubscribe" | "publish" => {
-            serde_json::from_value(value).map_err(|_| ProtocolError::BadFrame)
-        }
-        _ => Err(ProtocolError::UnknownFrameType),
+enum ReadEnd {
+    Close(Outbound, Option<ConnectionLimit>),
+    PeerClose,
+    Disconnected,
+    Idle,
+}
+
+impl ReadEnd {
+    fn protocol_error(error: ProtocolError) -> Self {
+        Self::Close(error.to_outbound(), None)
     }
 }
 
-/// CBOR analogue of `parse_client_frame_json` — same two-stage logic so
-/// `bad_frame` and `unknown_frame_type` stay distinguishable on binary
-/// connections.
-fn parse_client_frame_cbor(bytes: &[u8]) -> Result<ClientFrame, ProtocolError> {
-    let value: ciborium::value::Value =
-        ciborium::from_reader(bytes).map_err(|_| ProtocolError::BadFrame)?;
-    let type_str = value
-        .as_map()
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find_map(|(k, v)| (k.as_text() == Some("type")).then(|| v.as_text()).flatten())
-        })
-        .ok_or(ProtocolError::BadFrame)?;
-    match type_str {
-        "auth" | "subscribe" | "unsubscribe" | "publish" => {
-            value.deserialized().map_err(|_| ProtocolError::BadFrame)
+async fn handle_socket(socket: WebSocket, state: AppState, codec: Codec) {
+    let conn_id = state.next_conn_id();
+    let cfg = state.config();
+    let reply_full = Arc::new(Notify::new());
+    let (control_tx, control_rx) =
+        control_channel(cfg.websocket_reply_capacity(), reply_full.clone());
+    state.register_control(conn_id, control_tx.clone());
+    state.metrics().connections_total.inc();
+    state.metrics().connections_active.inc();
+
+    let receivers = SubscriptionReceivers::default();
+    let mut subs = HashMap::new();
+    let (mut sink, stream) = socket.split();
+    let mut peer_closed = false;
+    let limit = {
+        let reader = reader_loop(
+            stream,
+            conn_id,
+            &state,
+            &control_tx,
+            &receivers,
+            &mut subs,
+            codec,
+        );
+        let writer = writer_loop(
+            &mut sink,
+            control_rx,
+            &receivers,
+            cfg.write_timeout,
+            cfg.ping_interval,
+            codec,
+        );
+        tokio::pin!(reader, writer);
+        let run = async {
+            tokio::select! {
+                biased;
+                result = &mut writer => result.err(),
+                end = &mut reader => match end {
+                    ReadEnd::Close(close, limit) => {
+                        let _ = control_tx.try_send(close);
+                        writer.await.err().or(limit)
+                    }
+                    ReadEnd::PeerClose => {
+                        peer_closed = true;
+                        None
+                    }
+                    ReadEnd::Idle => Some(ConnectionLimit::PingTimeout),
+                    ReadEnd::Disconnected => None,
+                },
+            }
+        };
+        // Keep the overload signal armed even while a typed close drains.
+        tokio::select! {
+            biased;
+            _ = reply_full.notified() => Some(ConnectionLimit::ReplyQueue),
+            limit = run => limit,
         }
-        _ => Err(ProtocolError::UnknownFrameType),
+    };
+
+    if limit == Some(ConnectionLimit::ReplyQueue) {
+        // The queue may have filled during a stalled write. Flush the
+        // policy close if immediately writable, then drop the socket.
+        let send = sink.send(close_message(1008, "reply_queue".into()));
+        let _ = tokio::task::unconstrained(send).now_or_never();
+    } else if peer_closed {
+        // Tungstenite has already queued the response to the peer's close.
+        let _ = sink.flush().now_or_never();
     }
+    drop(sink);
+    state.remove_connection(conn_id);
+    for (id, (stream, _)) in subs {
+        state.registry().unsubscribe(&stream, conn_id, &id);
+        state.metrics().subscriptions_active.dec();
+    }
+    if let Some(limit) = limit {
+        state
+            .metrics()
+            .connections_limited
+            .get_or_create(&ConnectionLimitLabel { limit })
+            .inc();
+    }
+    state.metrics().connections_active.dec();
+}
+
+fn close_message(code: u16, reason: String) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: Cow::Owned(reason),
+    }))
+}
+
+async fn writer_loop(
+    writer: &mut SplitSink<WebSocket, Message>,
+    mut control_rx: OutboundRx,
+    subs: &SubscriptionReceivers,
+    write_timeout: Duration,
+    ping_interval: Duration,
+    codec: Codec,
+) -> Result<(), ConnectionLimit> {
+    let mut pings = (!ping_interval.is_zero()).then(|| {
+        let mut pings = time::interval_at(Instant::now() + ping_interval, ping_interval);
+        pings.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        pings
+    });
+    loop {
+        let outbound = tokio::select! {
+            biased;
+            _ = async { pings.as_mut().unwrap().tick().await }, if pings.is_some() => {
+                if !write_message(writer, Message::Ping(Vec::new()), write_timeout).await? {
+                    return Ok(());
+                }
+                continue;
+            }
+            control = control_rx.recv() => match control {
+                Some(item) => item,
+                None => return Ok(()),
+            },
+            event = subs.next() => event,
+        };
+        let message = match outbound {
+            Outbound::Event { id, envelope } => encode_frame(codec, &envelope.frame(&id)),
+            Outbound::Frame(frame) => encode_frame(codec, &frame),
+            Outbound::Close {
+                code,
+                reason,
+                frame,
+            } => {
+                if let Some(message) = frame.and_then(|frame| encode_frame(codec, &frame)) {
+                    if !write_message(writer, message, write_timeout).await? {
+                        return Ok(());
+                    }
+                }
+                write_message(writer, close_message(code, reason), write_timeout).await?;
+                return Ok(());
+            }
+        };
+        if let Some(message) = message {
+            if !write_message(writer, message, write_timeout).await? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+// The boolean distinguishes an open socket from a transport error.
+async fn write_message(
+    writer: &mut SplitSink<WebSocket, Message>,
+    message: Message,
+    deadline: Duration,
+) -> Result<bool, ConnectionLimit> {
+    let send = writer.send(message);
+    let result = if deadline.is_zero() {
+        send.await
+    } else {
+        time::timeout(deadline, send)
+            .await
+            .map_err(|_| ConnectionLimit::WriteTimeout)?
+    };
+    Ok(result.is_ok())
 }
 
 /// The correlation id to echo in an `error` frame for a given client
@@ -261,15 +338,31 @@ fn revoke_reason(
     }
 }
 
+fn prune_retired_subscriptions(
+    state: &AppState,
+    conn_id: ConnId,
+    receivers: &SubscriptionReceivers,
+    subs: &mut HashMap<String, (String, usize)>,
+) {
+    subs.retain(|id, _| {
+        if state.sub_sender(conn_id, id).is_some() {
+            return true;
+        }
+        receivers.remove(id);
+        state.metrics().subscriptions_active.dec();
+        false
+    });
+}
+
 async fn reader_loop(
     mut reader: SplitStream<WebSocket>,
     conn_id: ConnId,
     state: &AppState,
-    control_tx: OutboundTx,
-    reg_tx: mpsc::UnboundedSender<(String, OutboundRx)>,
-    mut manifest_rx: watch::Receiver<Option<Arc<Manifest>>>,
+    control_tx: &OutboundTx,
+    receivers: &SubscriptionReceivers,
+    subs: &mut HashMap<String, (String, usize)>,
     codec: Codec,
-) {
+) -> ReadEnd {
     let mut principals: Option<Vec<String>> = None;
     // JWT `sub` captured at auth time. Used by the WS publish handler
     // to key the per-source rate limiter — two WS sessions with the
@@ -277,23 +370,33 @@ async fn reader_loop(
     // an empty string here means "authed, but the token carried no
     // `sub`" (some IdPs leave it blank).
     let mut auth_sub: Option<String> = None;
-    // sub_id -> (stream, key, the effective cap its channel was built
-    // with — tracked so a SIGHUP queue_depth change can recreate it).
-    let mut subs: HashMap<String, (String, Option<String>, usize)> = HashMap::new();
-    let mut explicit_close = false;
-
     // Per-connection inbound limiter. `rate == 0` disables it entirely.
     let cfg = state.config();
-    let mut rate_limiter = (cfg.inbound_rate_per_sec > 0)
-        .then(|| TokenBucket::new(cfg.inbound_burst, cfg.inbound_rate_per_sec, Instant::now()));
+    let auth_deadline = Instant::now() + cfg.auth_timeout;
+    let mut last_received = Instant::now();
+    let mut rate_limiter = (cfg.inbound_rate_per_sec > 0).then(|| {
+        TokenBucket::new(
+            cfg.inbound_burst,
+            cfg.inbound_rate_per_sec,
+            std::time::Instant::now(),
+        )
+    });
 
     // Mark the current manifest as seen so changed() only fires on a real
     // SIGHUP swap, not the value already in place when this task starts.
-    manifest_rx.borrow_and_update();
+    let mut manifest_rx = state.subscribe_manifest();
     let mut manifest_active = true;
     loop {
         let msg = tokio::select! {
             biased;
+            _ = time::sleep_until(auth_deadline), if principals.is_none() && !cfg.auth_timeout.is_zero() => {
+                let close = ProtocolError::Unauthenticated { id: None }
+                    .to_outbound_with_message("sign-in deadline exceeded");
+                break ReadEnd::Close(close, Some(ConnectionLimit::AuthTimeout));
+            }
+            _ = time::sleep_until(last_received + cfg.ping_interval * 2), if !cfg.ping_interval.is_zero() => {
+                break ReadEnd::Idle;
+            }
             res = manifest_rx.changed(), if manifest_active => {
                 if res.is_err() {
                     manifest_active = false;
@@ -301,11 +404,12 @@ async fn reader_loop(
                 }
                 let snapshot = manifest_rx.borrow_and_update().clone();
                 if let Some(p) = principals.as_ref() {
+                    prune_retired_subscriptions(state, conn_id, receivers, subs);
                     // (a) Revoke subscriptions the new manifest no
                     //     longer admits (unknown stream / lost audience).
                     let revoked: Vec<(String, String, RevokeReason)> = subs
                         .iter()
-                        .filter_map(|(sub_id, (stream, _, _))| {
+                        .filter_map(|(sub_id, (stream, _))| {
                             revoke_reason(snapshot.as_deref(), p, stream)
                                 .map(|reason| (sub_id.clone(), stream.clone(), reason))
                         })
@@ -321,6 +425,7 @@ async fn reader_loop(
                         };
                         let _ = control_tx.try_send(err.to_outbound());
                         state.remove_sub_sender(conn_id, &sub_id);
+                        receivers.remove(&sub_id);
                         state.registry().unsubscribe(&stream, conn_id, &sub_id);
                         state.metrics().subscriptions_active.dec();
                         state
@@ -339,7 +444,7 @@ async fn reader_loop(
                     let global = state.config().queue_depth;
                     let resized: Vec<(String, usize)> = subs
                         .iter()
-                        .filter_map(|(sub_id, (stream, _, cur_cap))| {
+                        .filter_map(|(sub_id, (stream, cur_cap))| {
                             let new_cap = effective_cap(snapshot.as_deref(), stream, global);
                             (new_cap != *cur_cap).then(|| (sub_id.clone(), new_cap))
                         })
@@ -347,9 +452,9 @@ async fn reader_loop(
                     for (sub_id, new_cap) in resized {
                         let (sub_tx, sub_rx) = outbound_channel(new_cap);
                         state.register_sub_sender(conn_id, &sub_id, sub_tx, new_cap);
-                        let _ = reg_tx.send((sub_id.clone(), sub_rx));
+                        receivers.insert(sub_id.clone(), sub_rx);
                         if let Some(entry) = subs.get_mut(&sub_id) {
-                            entry.2 = new_cap;
+                            entry.1 = new_cap;
                         }
                     }
                 }
@@ -357,35 +462,53 @@ async fn reader_loop(
             }
             msg = reader.next() => match msg {
                 Some(m) => m,
-                None => break,
+                None => break ReadEnd::Disconnected,
             }
         };
 
         // Decode per the negotiated codec. A wire-type mismatch (text on
         // a CBOR connection or binary on a JSON one) is `bad_frame`, the
         // same close-4400 path as a malformed body.
-        let parsed = match msg {
-            Ok(Message::Text(t)) if codec == Codec::Json => parse_client_frame_json(t.as_str()),
-            Ok(Message::Binary(b)) if codec == Codec::Cbor => parse_client_frame_cbor(&b),
-            Ok(Message::Text(_)) | Ok(Message::Binary(_)) => Err(ProtocolError::BadFrame),
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(_) => continue,
+        let msg = match msg {
+            Ok(msg) => msg,
+            Err(err) => {
+                if matches!(
+                    err.into_inner().downcast_ref::<WsError>(),
+                    Some(WsError::Capacity(CapacityError::MessageTooLong { .. }))
+                ) {
+                    break ReadEnd::Close(
+                        Outbound::Close {
+                            code: 1009,
+                            reason: "max_frame_bytes".into(),
+                            frame: None,
+                        },
+                        Some(ConnectionLimit::MaxFrameBytes),
+                    );
+                }
+                break ReadEnd::Disconnected;
+            }
+        };
+        last_received = Instant::now();
+        let message = match &msg {
+            Message::Text(text) if codec == Codec::Json => ClientMessage::Json(text),
+            Message::Binary(bytes) if codec == Codec::Cbor => ClientMessage::Cbor(bytes),
+            Message::Text(_) | Message::Binary(_) => {
+                break ReadEnd::protocol_error(ProtocolError::BadFrame)
+            }
+            Message::Close(_) => break ReadEnd::PeerClose,
+            Message::Ping(_) | Message::Pong(_) => continue,
         };
 
-        let frame = match parsed {
+        let frame = match message.parse(principals.is_some()) {
             Ok(f) => f,
-            Err(err) => {
-                let _ = control_tx.try_send(err.to_outbound());
-                explicit_close = true;
-                break;
-            }
+            Err(err) => break ReadEnd::protocol_error(err),
         };
 
         // Rate-limit gate: a throttled frame is dropped (not processed),
         // the client gets a keep-open `rate_limited` error, and the
         // connection survives.
         if let Some(bucket) = rate_limiter.as_mut() {
-            if !bucket.try_take(Instant::now()) {
+            if !bucket.try_take(std::time::Instant::now()) {
                 let _ = control_tx.try_send(
                     ProtocolError::RateLimited {
                         id: client_frame_id(&frame),
@@ -415,29 +538,17 @@ async fn reader_loop(
                         principals = Some(claims.principals);
                     }
                     Err(AuthError::Expired) => {
-                        let _ = control_tx.try_send(ProtocolError::ExpiredToken.to_outbound());
-                        explicit_close = true;
-                        break;
+                        break ReadEnd::protocol_error(ProtocolError::ExpiredToken);
                     }
                     Err(AuthError::Invalid(_)) => {
-                        let _ = control_tx
-                            .try_send(ProtocolError::Unauthenticated { id: None }.to_outbound());
-                        explicit_close = true;
-                        break;
+                        break ReadEnd::protocol_error(ProtocolError::Unauthenticated { id: None });
                     }
                 }
             }
             ClientFrame::Subscribe { id, stream, key } => {
-                let Some(p) = principals.as_ref() else {
-                    let _ = control_tx.try_send(
-                        ProtocolError::Unauthenticated {
-                            id: Some(id.clone()),
-                        }
-                        .to_outbound(),
-                    );
-                    explicit_close = true;
-                    break;
-                };
+                let p = principals
+                    .as_ref()
+                    .expect("subscribe requires authentication");
                 let Some(audience) = state
                     .manifest()
                     .and_then(|m| m.stream(&stream).map(|s| s.subscribe.clone()))
@@ -450,9 +561,20 @@ async fn reader_loop(
                         .try_send(ProtocolError::UnauthorizedSubscribe { id }.to_outbound());
                     continue;
                 }
+                if subs.len() >= cfg.max_subscriptions || subs.contains_key(&id) {
+                    prune_retired_subscriptions(state, conn_id, receivers, subs);
+                }
                 if subs.contains_key(&id) {
                     let _ = control_tx
                         .try_send(ProtocolError::DuplicateSubscriptionId { id }.to_outbound());
+                    continue;
+                }
+                if subs.len() >= cfg.max_subscriptions {
+                    let reply =
+                        ProtocolError::RateLimited { id: Some(id) }.to_outbound_with_message(
+                            format!("subscription limit of {} exceeded", cfg.max_subscriptions),
+                        );
+                    let _ = control_tx.try_send(reply);
                     continue;
                 }
                 // (c): one channel per subscription, sized from the
@@ -465,16 +587,17 @@ async fn reader_loop(
                 );
                 let (sub_tx, sub_rx) = outbound_channel(cap);
                 state.register_sub_sender(conn_id, &id, sub_tx, cap);
-                let _ = reg_tx.send((id.clone(), sub_rx));
+                receivers.insert(id.clone(), sub_rx);
                 state
                     .registry()
                     .subscribe(&stream, conn_id, id.clone(), key.clone());
                 state.metrics().subscriptions_active.inc();
-                subs.insert(id, (stream, key, cap));
+                subs.insert(id, (stream, cap));
             }
             ClientFrame::Unsubscribe { id } => {
-                if let Some((stream, _, _)) = subs.remove(&id) {
+                if let Some((stream, _)) = subs.remove(&id) {
                     state.remove_sub_sender(conn_id, &id);
+                    receivers.remove(&id);
                     state.registry().unsubscribe(&stream, conn_id, &id);
                     state.metrics().subscriptions_active.dec();
                 }
@@ -490,16 +613,9 @@ async fn reader_loop(
                 key,
                 payload,
             } => {
-                let Some(p) = principals.as_ref() else {
-                    let _ = control_tx.try_send(
-                        ProtocolError::Unauthenticated {
-                            id: Some(id.clone()),
-                        }
-                        .to_outbound(),
-                    );
-                    explicit_close = true;
-                    break;
-                };
+                let p = principals
+                    .as_ref()
+                    .expect("publish requires authentication");
                 let Some(stream_cfg) = state.manifest().and_then(|m| m.stream(&stream).cloned())
                 else {
                     let _ = control_tx.try_send(ProtocolError::UnknownStream { id }.to_outbound());
@@ -542,7 +658,7 @@ async fn reader_loop(
                         }
                         _ => format!("conn:{conn_id}"),
                     };
-                    if !limiter.try_take(&source, Instant::now()) {
+                    if !limiter.try_take(&source, std::time::Instant::now()) {
                         state.metrics().ws_publish_rate_limited.inc();
                         let _ = control_tx
                             .try_send(ProtocolError::RateLimited { id: Some(id) }.to_outbound());
@@ -563,19 +679,5 @@ async fn reader_loop(
                 );
             }
         }
-    }
-
-    // Per-sub senders are dropped by `remove_connection` in
-    // `handle_socket`; here we just clear registry bindings + the gauge.
-    for (sub_id, (stream, _, _)) in &subs {
-        state.registry().unsubscribe(stream, conn_id, sub_id);
-        state.metrics().subscriptions_active.dec();
-    }
-
-    // A typed close (e.g. a 4400/4401 error) was already queued via
-    // `explicit_close`; otherwise signal a normal close so the writer
-    // exits on an explicit signal rather than channel-drop alone.
-    if !explicit_close {
-        let _ = control_tx.try_send(Outbound::normal_close());
     }
 }

@@ -13,6 +13,32 @@ pub struct StreamLabel {
     pub stream: String,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub enum ConnectionLimit {
+    MaxFrameBytes,
+    AuthTimeout,
+    ReplyQueue,
+    WriteTimeout,
+    PingTimeout,
+}
+
+impl EncodeLabelValue for ConnectionLimit {
+    fn encode(&self, encoder: &mut LabelValueEncoder<'_>) -> Result<(), std::fmt::Error> {
+        encoder.write_str(match self {
+            Self::MaxFrameBytes => "max_frame_bytes",
+            Self::AuthTimeout => "auth_timeout",
+            Self::ReplyQueue => "reply_queue",
+            Self::WriteTimeout => "write_timeout",
+            Self::PingTimeout => "ping_timeout",
+        })
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq, Debug, EncodeLabelSet)]
+pub struct ConnectionLimitLabel {
+    pub limit: ConnectionLimit,
+}
+
 #[derive(Clone, Hash, PartialEq, Eq, Debug, EncodeLabelSet)]
 pub struct DropReasonLabel {
     pub reason: DropReason,
@@ -127,6 +153,7 @@ pub struct Metrics {
     registry: Mutex<Registry>,
     pub connections_total: Counter,
     pub connections_active: Gauge,
+    pub connections_limited: Family<ConnectionLimitLabel, Counter>,
     pub subscriptions_active: Gauge,
     pub events_dispatched: Family<StreamLabel, Counter>,
     pub events_dropped: Family<DropReasonLabel, Counter>,
@@ -169,6 +196,7 @@ impl Default for Metrics {
 
         let connections_total = Counter::default();
         let connections_active = Gauge::default();
+        let connections_limited = Family::<ConnectionLimitLabel, Counter>::default();
         let subscriptions_active = Gauge::default();
         let events_dispatched = Family::<StreamLabel, Counter>::default();
         let events_dropped = Family::<DropReasonLabel, Counter>::default();
@@ -199,6 +227,11 @@ impl Default for Metrics {
             "wss_mux_connections_active",
             "Currently open WebSocket connections",
             connections_active.clone(),
+        );
+        registry.register(
+            "wss_mux_connections_limited",
+            "WebSocket connections ended by a resource limit, labeled by limit",
+            connections_limited.clone(),
         );
         registry.register(
             "wss_mux_subscriptions_active",
@@ -305,6 +338,7 @@ impl Default for Metrics {
             registry: Mutex::new(registry),
             connections_total,
             connections_active,
+            connections_limited,
             subscriptions_active,
             events_dispatched,
             events_dropped,

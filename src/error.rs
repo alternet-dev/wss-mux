@@ -91,9 +91,13 @@ impl ProtocolError {
     }
 
     pub fn to_frame(&self) -> ServerFrame {
+        self.frame_with_message(self.message())
+    }
+
+    fn frame_with_message(&self, message: impl Into<String>) -> ServerFrame {
         ServerFrame::Error {
             code: self.code().to_string(),
-            message: self.message().to_string(),
+            message: message.into(),
             id: self.id().map(str::to_string),
         }
     }
@@ -102,7 +106,11 @@ impl ProtocolError {
     /// errors carry the error frame as the trailing message before close;
     /// keep-open errors are sent as a normal frame.
     pub fn to_outbound(&self) -> Outbound {
-        let frame = self.to_frame();
+        self.to_outbound_with_message(self.message())
+    }
+
+    pub(crate) fn to_outbound_with_message(&self, message: impl Into<String>) -> Outbound {
+        let frame = self.frame_with_message(message);
         match self.close_code() {
             Some(code) => Outbound::Close {
                 code,

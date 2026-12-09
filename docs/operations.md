@@ -30,6 +30,14 @@ If you run a single instance, none of the rest of this document
 applies: there are no peers, discovery resolves nothing, and behaviour
 is byte-identical to having no peer-relay code at all.
 
+## WebSocket idle timeouts
+
+Set load balancer and reverse proxy idle timeouts above
+`WSS_MUX_PING_INTERVAL_SECS` (30 seconds by default) so server Pings
+can keep idle WebSockets open. Clients must respond with Pong or send
+other traffic within two intervals. A value of `0` disables server
+Pings and the server's idle timeout.
+
 ## How peer-relay works
 
 ```

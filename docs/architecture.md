@@ -112,14 +112,11 @@ Accepts WebSocket connections at `/stream`. For each connection:
     `publish` field, applies the per-stream payload cap and the
     optional per-source rate limit, then forwards the event to the
     dispatcher — the same code path HTTP `POST /events` uses.
-- Each subscription has its own channel; a per-connection control
-  channel carries closes + connection-level / keep-open `overflow`
-  errors.
-- One writer task fairly merges the control channel and a
-  `tokio_stream::StreamMap` of the per-subscription receivers onto the
-  socket. A subscription's receiver ends when its sender is dropped
-  (unsubscribe / overflow / teardown / SIGHUP cap-recreate), and the
-  `StreamMap` evicts it.
+- Each subscription has its own channel. A bounded control channel
+  carries closes, connection-level replies, and keep-open errors.
+- The writer prioritizes control replies and uses a
+  `tokio_stream::StreamMap` to merge event queues fairly. The reader
+  updates the receiver set directly when subscriptions change.
 
 When a subscription exceeds its send-queue depth, the server sends an
 `error` frame with `code: overflow` (carrying that subscription's
@@ -173,7 +170,9 @@ on it keep working, and the client may re-subscribe.
 
 ## Concurrency model
 
-- One tokio task per connection per direction (read, write).
+- One Tokio task per WebSocket connection polls the reader and writer
+  concurrently. A terminal socket error or connection limit cancels
+  pending I/O and releases the connection's subscriptions.
 - One shared `Arc<Registry>` (using a concurrent map like `DashMap`).
 - One `watch`-held `Arc<Manifest>` — immutable between `SIGHUP` reloads;
   a reload swaps the `Arc` atomically.
@@ -185,23 +184,29 @@ per-connection ones and any optional metric pushers.
 
 ## Memory bounds
 
-Per subscription: `effective_queue_depth × avg_frame_size` bytes
-(default 1024 × ~1KB ≈ 1MB per subscription). A connection's ceiling
-is therefore the sum over its subscriptions — bounding load-shedding
-per stream rather than pooling it. Closed connections (and dropped
-subscriptions) release memory immediately. A `queue_depth` of `0`
-(per-stream or global "unlimited") makes that subscription's channel
-unbounded, so a stalled or non-reading subscription can grow memory
-without limit — an opt-in tradeoff for streams that must never drop
-and whose consumers are trusted to keep up.
+With bounded subscription queues, each WebSocket connection can hold at
+most `WSS_MUX_MAX_SUBSCRIPTIONS` subscription records (default 256),
+the sum of their effective queue depths in queued event references, and
+`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320).
+At the default queue depth of 1,024, the event queues can hold up to
+262,144 references per connection. Fanout shares each event envelope
+across matching subscriptions. Each queue entry still carries its
+subscription ID, and queued references keep distinct event payloads
+alive until delivery or teardown.
 
-Per stream: O(active subscriptions). Each subscription is a small
-struct (≈64 bytes).
+Inbound WebSocket frames and reassembled messages are capped by
+`WSS_MUX_MAX_FRAME_BYTES` (default 2 MiB). That cap also bounds the
+encoded input from which subscription IDs and reply IDs are parsed.
+For a byte budget, include queue entry and ID storage, the distinct
+queued payloads and their source-specific size limits, and the
+connection's read and write buffers. A global or per-stream
+`queue_depth` of `0` allows an unbounded event queue for that
+subscription.
 
-Worst-case sanity check: 10k connected clients × 5 subscriptions each
-gives 50k entries in the registry plus 10k × 1MB queue ceilings ≈ 10
-GB if every client is maximally backlogged. In practice queue
-occupancy is near zero outside fanout bursts.
+`wss_mux_connections_limited_total` counts WebSocket connection
+terminations by `limit`. Values are `max_frame_bytes`, `auth_timeout`,
+`reply_queue`, `write_timeout`, and `ping_timeout`. A subscription
+refusal keeps the connection open.
 
 ## What's NOT in the binary
 

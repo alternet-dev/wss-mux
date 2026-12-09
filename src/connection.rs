@@ -1,21 +1,26 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_stream::Stream;
 
-use crate::envelope::ServerFrame;
+use crate::envelope::{EventEnvelope, ServerFrame};
 
 pub type ConnId = u64;
 
 /// Outbound is what the writer task drains from the per-connection queue.
 ///
-/// `Frame` is a normal server-to-client frame (an event, or a keep-open
-/// error frame). `Close` is the final message on the connection: the
+/// `Event` shares its envelope across subscriptions. `Frame` carries
+/// keep-open control replies. `Close` is the final message: the
 /// writer emits the optional accompanying frame, then sends a WebSocket
 /// close with the given code, then exits.
 #[derive(Debug, Clone)]
 pub enum Outbound {
+    Event {
+        id: String,
+        envelope: Arc<EventEnvelope>,
+    },
     Frame(ServerFrame),
     Close {
         code: u16,
@@ -42,6 +47,10 @@ impl Outbound {
 pub enum OutboundTx {
     Bounded(mpsc::Sender<Outbound>),
     Unbounded(mpsc::UnboundedSender<Outbound>),
+    Control {
+        tx: mpsc::Sender<Outbound>,
+        full: Arc<Notify>,
+    },
 }
 
 /// Receiver half of [`OutboundTx`], drained by the writer task.
@@ -72,24 +81,43 @@ pub fn outbound_channel(depth: usize) -> (OutboundTx, OutboundRx) {
     }
 }
 
+pub(crate) fn control_channel(depth: usize, full: Arc<Notify>) -> (OutboundTx, OutboundRx) {
+    let (tx, rx) = mpsc::channel(depth);
+    (OutboundTx::Control { tx, full }, OutboundRx::Bounded(rx))
+}
+
 impl OutboundTx {
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bounded(a), Self::Bounded(b)) => a.same_channel(b),
+            (Self::Unbounded(a), Self::Unbounded(b)) => a.same_channel(b),
+            _ => false,
+        }
+    }
+
     /// Non-blocking send. Never blocks the dispatcher; a bounded
     /// channel at capacity returns `SendError::Full`.
     pub fn try_send(&self, item: Outbound) -> Result<(), SendError> {
-        match self {
-            Self::Bounded(tx) => tx.try_send(item).map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => SendError::Full,
-                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-            }),
-            Self::Unbounded(tx) => tx.send(item).map_err(|_| SendError::Closed),
-        }
+        let tx = match self {
+            Self::Bounded(tx) | Self::Control { tx, .. } => tx,
+            Self::Unbounded(tx) => return tx.send(item).map_err(|_| SendError::Closed),
+        };
+        tx.try_send(item).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                if let Self::Control { full, .. } = self {
+                    full.notify_one();
+                }
+                SendError::Full
+            }
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+        })
     }
 
     /// Remaining slots on a bounded channel; `None` when unbounded
     /// (no meaningful depth — the connection is configured unlimited).
     pub fn capacity(&self) -> Option<usize> {
         match self {
-            Self::Bounded(tx) => Some(tx.capacity()),
+            Self::Bounded(tx) | Self::Control { tx, .. } => Some(tx.capacity()),
             Self::Unbounded(_) => None,
         }
     }

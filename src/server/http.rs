@@ -458,14 +458,9 @@ impl Stream for SseSubscription {
         }
 
         match Pin::new(&mut me.sub_rx).poll_next(cx) {
-            Poll::Ready(Some(Outbound::Frame(mut frame))) => {
-                // The dispatcher echoes the sub id in every event
-                // frame; SSE consumers don't supply or need it (one
-                // stream-key tuple per response), so blank it.
-                if let ServerFrame::Event { id, .. } = &mut frame {
-                    id.clear();
-                }
-                let json = serde_json::to_string(&frame).unwrap_or_default();
+            Poll::Ready(Some(Outbound::Event { envelope, .. })) => {
+                // SSE has one subscription per response and uses an empty id.
+                let json = serde_json::to_string(&envelope.frame("")).unwrap_or_default();
                 Poll::Ready(Some(Ok(Event::default().data(json))))
             }
             Poll::Ready(Some(_)) => Poll::Pending,

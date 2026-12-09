@@ -159,6 +159,11 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_ENVELOPE_PAYLOAD_PATH` | `payload` | dotted path to the payload |
 | `WSS_MUX_INBOUND_RATE` | `50` | inbound client-frame rate (frames/sec/conn); `0` disables |
 | `WSS_MUX_INBOUND_BURST` | `100` | inbound token-bucket capacity (burst) |
+| `WSS_MUX_MAX_FRAME_BYTES` | `2097152` (2 MiB) | maximum inbound WebSocket frame and whole message size in bytes, including the publish envelope; must be positive |
+| `WSS_MUX_AUTH_TIMEOUT_SECS` | `10` | seconds to authenticate after WebSocket upgrade; `0` disables |
+| `WSS_MUX_WRITE_TIMEOUT_SECS` | `30` | deadline in seconds for each WebSocket write; `0` disables |
+| `WSS_MUX_PING_INTERVAL_SECS` | `30` | seconds between server Pings; closes after two intervals without inbound activity; `0` disables |
+| `WSS_MUX_MAX_SUBSCRIPTIONS` | `256` | maximum subscriptions per WebSocket connection; must be positive |
 | `WSS_MUX_PUSH_RATE` | `0` | reserved per-producer push-rate setting; parsed at startup but not enforced yet |
 | `WSS_MUX_PUSH_BURST` | `min(2 × RATE, 4,294,967,295)` | reserved burst setting; parsed when `WSS_MUX_PUSH_RATE` is nonzero but not enforced yet |
 | `WSS_MUX_PUSH_OVERLOAD_RATE` | `0` | opt-in, process-wide HTTP producer request rate; exhausted requests receive `503` + `Retry-After` and are not dispatched |

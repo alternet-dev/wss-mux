@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use crate::connection::{Outbound, SendError};
-use crate::envelope::{EventEnvelope, ServerFrame};
+use crate::envelope::EventEnvelope;
 use crate::error::ProtocolError;
 use crate::server::metrics::{DropReason, DropReasonLabel, StreamLabel};
 use crate::server::AppState;
@@ -51,6 +53,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
     let stream_label = StreamLabel {
         stream: envelope.stream.clone(),
     };
+    let envelope = Arc::new(envelope);
 
     for (conn_id, sub_id) in matches {
         let Some((sender, cap)) = state.sub_sender(conn_id, &sub_id) else {
@@ -78,13 +81,11 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
             }
         }
 
-        let frame = ServerFrame::Event {
+        let frame = Outbound::Event {
             id: sub_id.clone(),
-            stream: envelope.stream.clone(),
-            key: envelope.key.clone(),
-            payload: envelope.payload.clone(),
+            envelope: Arc::clone(&envelope),
         };
-        match sender.try_send(Outbound::Frame(frame)) {
+        match sender.try_send(frame) {
             Ok(()) => {
                 stats.delivered += 1;
                 state
@@ -99,14 +100,14 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
                 // *control* channel (the sub's channel is the thing
                 // that's full); the subscription alone is dropped, the
                 // connection and its other subscriptions keep running.
-                if let Some(ctl) = state.control_sender(conn_id) {
-                    let _ =
-                        ctl.try_send(ProtocolError::Overflow { id: sub_id.clone() }.to_outbound());
-                }
-                state.remove_sub_sender(conn_id, &sub_id);
-                state
-                    .registry()
-                    .unsubscribe(&envelope.stream, conn_id, &sub_id);
+                let reply = ProtocolError::Overflow { id: sub_id.clone() }.to_outbound();
+                state.discard_subscription(
+                    conn_id,
+                    &sub_id,
+                    &envelope.stream,
+                    &sender,
+                    Some(reply),
+                );
                 stats.dropped_full += 1;
                 state
                     .metrics()
@@ -119,10 +120,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
             Err(SendError::Closed) => {
                 // Receiver gone (writer evicted it / connection tearing
                 // down). Drop the stale entry; count as closed.
-                state.remove_sub_sender(conn_id, &sub_id);
-                state
-                    .registry()
-                    .unsubscribe(&envelope.stream, conn_id, &sub_id);
+                state.discard_subscription(conn_id, &sub_id, &envelope.stream, &sender, None);
                 stats.dropped_closed += 1;
                 state
                     .metrics()
@@ -142,6 +140,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::connection::outbound_channel;
+    use crate::envelope::ServerFrame;
     use serde_json::json;
 
     fn test_config(queue_depth: usize) -> Config {
@@ -250,7 +249,7 @@ mod tests {
         assert_eq!(stats.delivered, 1);
         let drained = rx.try_drain();
         assert_eq!(drained.len(), 1);
-        let Outbound::Frame(ServerFrame::Event { id, .. }) = &drained[0] else {
+        let Outbound::Event { id, .. } = &drained[0] else {
             panic!("expected event frame");
         };
         assert_eq!(id, "s1");
@@ -274,10 +273,10 @@ mod tests {
         let a = a.try_drain().pop().unwrap();
         let b = b.try_drain().pop().unwrap();
         let payload = |item: &Outbound| {
-            let Outbound::Frame(ServerFrame::Event { payload, .. }) = item else {
+            let Outbound::Event { envelope, .. } = item else {
                 panic!("expected event");
             };
-            payload["text"].as_str().unwrap().as_ptr()
+            envelope.payload["text"].as_str().unwrap().as_ptr()
         };
         assert_eq!(payload(&a), payload(&b), "fanout copied the payload");
     }

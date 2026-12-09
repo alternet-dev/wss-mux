@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
-use crate::connection::{ConnId, OutboundTx};
+use crate::connection::{ConnId, Outbound, OutboundTx};
 use crate::manifest::{Manifest, ManifestError};
 use crate::peers::PeerUrl;
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
@@ -91,6 +91,7 @@ impl AppState {
     /// TLS config, so a bad CA/cert path fails startup loudly rather
     /// than silently degrading.
     pub fn try_new(config: Config) -> anyhow::Result<Self> {
+        config.validate_websocket_limits()?;
         let relay_client = crate::peers::build_relay_client(&config.peers)?;
         // OIDC is mutually exclusive with the handshake key: build the
         // handshake verifier only when OIDC is not configured.
@@ -330,6 +331,32 @@ impl AppState {
         self.inner
             .sub_senders
             .remove(&(conn_id, sub_id.to_string()));
+    }
+
+    /// Retire the channel observed by a dispatch. A subscription may
+    /// have already been replaced before the dispatch reaches this step.
+    pub(crate) fn discard_subscription(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        stream: &str,
+        sender: &OutboundTx,
+        reply: Option<Outbound>,
+    ) {
+        self.inner
+            .sub_senders
+            .remove_if(&(conn_id, sub_id.to_string()), |_, (current, _)| {
+                if !current.same_channel(sender) {
+                    return false;
+                }
+                self.registry().unsubscribe(stream, conn_id, sub_id);
+                if let Some(reply) = reply {
+                    if let Some(control) = self.control_sender(conn_id) {
+                        let _ = control.try_send(reply);
+                    }
+                }
+                true
+            });
     }
 
     /// Tear the connection down: drop its control sender and every

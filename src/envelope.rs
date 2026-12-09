@@ -1,5 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::error::ProtocolError;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -35,6 +37,104 @@ pub enum ClientFrame {
     },
 }
 
+pub(crate) enum ClientMessage<'a> {
+    Json(&'a str),
+    Cbor(&'a [u8]),
+}
+
+impl ClientMessage<'_> {
+    fn decode<T: DeserializeOwned>(&self) -> Result<T, ProtocolError> {
+        match self {
+            Self::Json(text) => serde_json::from_str(text).map_err(|_| ProtocolError::BadFrame),
+            Self::Cbor(mut bytes) => {
+                let frame =
+                    ciborium::from_reader(&mut bytes).map_err(|_| ProtocolError::BadFrame)?;
+                if bytes.is_empty() {
+                    Ok(frame)
+                } else {
+                    Err(ProtocolError::BadFrame)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn parse(&self, authenticated: bool) -> Result<ClientFrame, ProtocolError> {
+        // The type probe skips other fields. Dispatch to a concrete field
+        // struct to deserialize a publish payload only once.
+        #[derive(Deserialize)]
+        struct TypeField {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct IdField {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct AuthFields {
+            token: String,
+        }
+        #[derive(Deserialize)]
+        struct SubscribeFields {
+            id: String,
+            stream: String,
+            key: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct PublishFields {
+            id: String,
+            stream: String,
+            key: Option<String>,
+            payload: Value,
+        }
+
+        // Serde's JSON struct decoder also takes arrays. The wire type
+        // probe requires an object (CBOR's struct decoder requires a map).
+        if matches!(self, Self::Json(text) if !text.trim_start().starts_with('{')) {
+            return Err(ProtocolError::BadFrame);
+        }
+        let TypeField { kind } = self.decode()?;
+        if !authenticated && kind != "auth" {
+            let id = match kind.as_str() {
+                "subscribe" | "unsubscribe" | "publish" => {
+                    self.decode::<IdField>().ok().map(|fields| fields.id)
+                }
+                _ => None,
+            };
+            return Err(ProtocolError::Unauthenticated { id });
+        }
+        Ok(match kind.as_str() {
+            "auth" => {
+                let AuthFields { token } = self.decode()?;
+                ClientFrame::Auth { token }
+            }
+            "subscribe" => {
+                let SubscribeFields { id, stream, key } = self.decode()?;
+                ClientFrame::Subscribe { id, stream, key }
+            }
+            "unsubscribe" => {
+                let IdField { id } = self.decode()?;
+                ClientFrame::Unsubscribe { id }
+            }
+            "publish" => {
+                let PublishFields {
+                    id,
+                    stream,
+                    key,
+                    payload,
+                } = self.decode()?;
+                ClientFrame::Publish {
+                    id,
+                    stream,
+                    key,
+                    payload,
+                }
+            }
+            _ => return Err(ProtocolError::UnknownFrameType),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
@@ -59,6 +159,18 @@ pub struct EventEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub payload: Value,
+}
+
+/// Serialization-only view of a queued event. Inbound API types continue
+/// to own their payloads, while writers serialize the shared envelope.
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "event")]
+pub(crate) struct EventFrame<'a> {
+    id: &'a str,
+    stream: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    payload: &'a Value,
 }
 
 /// Where to find each field inside a producer's push body. Dotted paths
@@ -95,6 +207,15 @@ pub fn pluck<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 impl EventEnvelope {
+    pub(crate) fn frame<'a>(&'a self, id: &'a str) -> EventFrame<'a> {
+        EventFrame {
+            id,
+            stream: &self.stream,
+            key: self.key.as_deref(),
+            payload: &self.payload,
+        }
+    }
+
     /// Build an envelope from an arbitrary push body using the configured
     /// paths. With the default paths (`stream`/`key`/`payload`) this is
     /// equivalent to deserializing the body directly into `EventEnvelope`:
