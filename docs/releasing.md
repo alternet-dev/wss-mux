@@ -49,7 +49,9 @@ next qualifying stable release instead.
 
 The version check logs a skip for non-stable tags and tags at or below the
 current version. A stable tag can publish the first formula when
-`Formula/wss-mux.rb` is missing. For an existing formula, the job checks the
-generated release URLs and fails before writing if the format is unrecognized
-or the URLs disagree on the tag. When the tag qualifies, the job uses the
-release's Linux checksums to render the formula.
+`Formula/wss-mux.rb` is missing. For an existing formula, the job reads the
+tag from the URL lines emitted by the formula renderer. It fails before
+writing if there are no release URLs, a URL declaration uses a different
+format, a `version` declaration is present, or the URLs disagree on the tag.
+When the tag qualifies, the job uses the release's Linux checksums to render
+the formula.

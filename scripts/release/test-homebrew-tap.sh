@@ -244,16 +244,29 @@ sed '/^  def install$/i\
 ' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a version method override'
 
-sed 's/^  on_macos do$/  on_macoss do/' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'a misspelled platform block'
+sed '/^  def install$/i\
+  version "unknown"
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'an unparseable version declaration'
 
 sed '/^  def install$/i\
+  version "1.0.0"\
   version "2.0.0"
 ' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'an explicit version declaration'
+expect_invalid_formula 'conflicting version declarations'
+
+sed '/^  def install$/i\
+  resource "example" do\
+    version "1.0.0"\
+  end
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a version declaration inside a resource'
 
 sed '/aarch64-unknown-linux-gnu\.tar\.gz/s/v1\.10\.0/v2.0.0/g' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'conflicting platform release tags'
+
+sed 's/v1\.10\.0/unknown/g' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'an unparseable release tag in all URLs'
 
 sed '/aarch64-unknown-linux-gnu\.tar\.gz/s/wss-mux-v1\.10\.0/wss-mux-v2.0.0/' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'an archive name with a different tag than the release URL'
@@ -263,6 +276,11 @@ expect_invalid_formula 'a macOS source without a pinned revision'
 
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
+
+sed 's/^  desc .*/  desc "WebSocket event fanout"/' published-formula > tap/Formula/wss-mux.rb
+: > "$GITHUB_OUTPUT"
+(cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"

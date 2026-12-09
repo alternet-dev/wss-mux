@@ -367,46 +367,23 @@ jobs:
           path = "Formula/wss-mux.rb"
           if File.exist?(path) || File.symlink?(path)
             repository = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
-            release_tag = /v(?:#{number})\.(?:#{number})\.(?:#{number})(?:-[0-9A-Za-z.-]+)?/
-            archive = lambda do |platform, target|
-              [
-                "    on_#{platform} do",
-                # The archive filename repeats the tag from the release path.
-                %r{      url "#{repository}/releases/download/(#{release_tag})/wss-mux-\k<-1>-#{target}\.tar\.gz"},
-                /      sha256 "[0-9a-fA-F]{64}"/,
-                "    end",
-              ]
-            end
-            source = [%r{    url "#{repository}\.git", tag: "(#{release_tag})", revision: "[0-9a-f]{40}"},
-                      '    depends_on arch: :arm64', '    depends_on "rust" => :build']
-            # The tap can still contain the previous renderer's macOS archives.
-            binaries = ['    depends_on arch: :arm64', archive.call('arm', 'aarch64-apple-darwin'),
-                        archive.call('intel', 'aarch64-apple-darwin')]
-            header = ['class WssMux < Formula', '  desc "WebSocket multiplexer for server-driven event fanout"',
-                      %r{  homepage "#{repository}"}, '  license any_of: ["MIT", "Apache-2.0"]', '  on_macos do']
-            linux = ['  end', '  on_linux do', archive.call('intel', 'x86_64-unknown-linux-gnu'),
-                     archive.call('arm', 'aarch64-unknown-linux-gnu'), '  end', '  def install']
-            prebuilt_install = ['    bin.install "wss-mux"']
-            source_install = ['    if OS.mac?', '      system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"',
-                              '    else', '      bin.install "wss-mux"', '    end']
-            footer = ['    doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"', '  end', '  test do',
-                      '    assert_match version.to_s, shell_output("#{bin}/wss-mux --version")', '  end', 'end']
+            source = %r{\A    url "#{repository}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
+            # The previous renderer used a prebuilt macOS archive.
+            target = /(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)/
+            archive = %r{\A      url "#{repository}/releases/download/([^/"]+)/wss-mux-\1-#{target}\.tar\.gz"\z}
+            error = "Cannot determine the current version in #{path}."
+            tags = File.foreach(path, chomp: true).map do |line|
+              next if line.lstrip.start_with?("#")
+              next if line == '    assert_match version.to_s, shell_output("#{bin}/wss-mux --version")'
+              next unless line.match?(/\b(?:url|version)\b/)
 
-            # Match the generated formula as text before using any URL to authorize a write.
-            contents = File.readlines(path, chomp: true).reject do |line|
-              line.strip.empty? || line.lstrip.start_with?("#")
-            end.join("\n")
-            patterns = [[source, source_install], [binaries, prebuilt_install]].map do |macos, install|
-              lines = [header, macos, linux, install, footer].flatten.map do |line|
-                line.is_a?(Regexp) ? line.source : Regexp.escape(line)
-              end
-              /\A#{lines.join("\n")}\z/
-            end
-            match = patterns.lazy.map { |pattern| pattern.match(contents) }.find(&:itself)
-            tags = match&.captures&.uniq
-            abort "Cannot determine the current version in #{path}." unless tags&.size == 1
+              match = source.match(line) || archive.match(line)
+              abort error unless match
+              match[1]
+            end.compact.uniq
+            installed = /\A#{version}(-[0-9A-Za-z.-]+)?\z/.match(tags.first) if tags.one?
+            abort error unless installed
 
-            installed = /\A#{version}(-[0-9A-Za-z.-]+)?\z/.match(tags.first)
             candidate_key = candidate.captures.map(&:to_i) + [1]
             installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
             if (candidate_key <=> installed_key) <= 0
