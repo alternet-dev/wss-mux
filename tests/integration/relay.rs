@@ -6,8 +6,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
-use wss_mux::server::relay::refresh_peer_interests;
-use wss_mux::server::AppState;
+use wss_mux::server::relay::{refresh_peer_interests, spawn_peer_refresher};
+use wss_mux::server::{serve, AppState};
 
 use crate::common::{
     connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
@@ -554,6 +554,59 @@ async fn manual_interest_refresh_respects_disabled_relay() {
             .encode()
             .contains("wss_mux_relay_interest_refresh_total{result="),
         "disabled relay attempted an interest refresh"
+    );
+}
+
+#[tokio::test]
+async fn manual_interest_refresh_skips_its_own_listener() {
+    let state = selective_state();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let local_peer = PeerUrl {
+        scheme: Scheme::Https,
+        ..peer(local_addr)
+    };
+    state.set_peers(vec![local_peer.clone()]);
+
+    tokio::select! {
+        biased;
+        result = listener.accept() => panic!("interest refresh connected to its own listener: {result:?}"),
+        () = refresh_peer_interests(&state) => {}
+    }
+    assert_eq!(state.peers().as_slice(), [local_peer]);
+}
+
+#[tokio::test]
+async fn canceling_embedded_server_stops_peer_refresher() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config();
+    config.peers.static_peers = vec![PeerUrl {
+        scheme: Scheme::Https,
+        ..peer(remote.local_addr().unwrap())
+    }];
+    let state = AppState::new(config);
+    state.set_manifest(sample_manifest());
+
+    let (started, running) = tokio::sync::oneshot::channel();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _refresher = spawn_peer_refresher(server_state.clone(), local_addr).unwrap();
+        started.send(()).unwrap();
+        serve(listener, server_state).await.unwrap();
+    });
+    running.await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    // A detached worker wakes when the manifest enables selective relay.
+    state.set_manifest(selective_manifest());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), remote.accept())
+            .await
+            .is_err(),
+        "peer refresher attempted a connection after the serving task was canceled"
     );
 }
 
