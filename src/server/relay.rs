@@ -13,7 +13,7 @@ use crate::envelope::EventEnvelope;
 use crate::manifest::Manifest;
 use crate::peers::{
     build_interest_client, resolve_fqdn, unique_peer_address, PeerUrl, Scheme,
-    StaticInterestAddresses,
+    StaticInterestAddress, StaticInterestAddresses,
 };
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
@@ -215,10 +215,6 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
 pub async fn refresh_peer_interests(state: &AppState) {
-    refresh_peer_interests_with(state, &StaticInterestAddresses::new()).await;
-}
-
-async fn refresh_peer_interests_with(state: &AppState, addresses: &StaticInterestAddresses) {
     if !state.config().peers.relay_enabled {
         return;
     }
@@ -243,6 +239,7 @@ async fn refresh_peer_interests_with(state: &AppState, addresses: &StaticInteres
         return;
     }
     let body = Bytes::from(body);
+    let addresses = &routing.static_interest_addresses;
     let fetches = routing.peers.iter().map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
@@ -309,7 +306,8 @@ async fn peer_interest_endpoint(
 
     let cfg = &state.config().peers;
     let address = match discovered.get(peer) {
-        Some(address) => (*address)?,
+        Some(StaticInterestAddress::Remote(address)) => *address,
+        Some(StaticInterestAddress::Listener | StaticInterestAddress::Unpinnable) => return None,
         None => unique_peer_address(&resolve_peer_addresses(peer, cfg.relay_timeout).await)?,
     };
     if let Some(cached) = state.peer_interest(peer) {
@@ -426,6 +424,16 @@ struct RelayChunk<'a> {
     broadcast: OnceLock<Option<Bytes>>,
 }
 
+struct RelayRun<'a> {
+    events: Vec<&'a EventEnvelope>,
+    pinned: bool,
+}
+
+struct FilteredDelivery<'a> {
+    runs: Vec<RelayRun<'a>>,
+    interest: Option<Arc<CachedPeerInterest>>,
+}
+
 impl<'a> RelayChunk<'a> {
     fn new(state: &'a AppState, events: &'a [EventEnvelope], routing: &'a RelayRouting) -> Self {
         let has_selective_events = !routing.selective_streams.is_empty()
@@ -441,67 +449,90 @@ impl<'a> RelayChunk<'a> {
         }
     }
 
-    fn delivery_for(&self, peer: &PeerUrl) -> Option<(Bytes, Option<Arc<CachedPeerInterest>>)> {
-        if self.events.is_empty() {
-            return None;
-        }
-        if self.has_selective_events {
-            if let Some(interest) = self.state.peer_interest(peer) {
-                return self.filtered_delivery(interest);
-            }
-        }
-        Some((self.broadcast_body()?, None))
-    }
-
     fn broadcast_body(&self) -> Option<Bytes> {
         self.broadcast
             .get_or_init(|| encode_batch(self.state, self.events))
             .clone()
     }
 
-    fn filtered_delivery(
-        &self,
-        interest: Arc<CachedPeerInterest>,
-    ) -> Option<(Bytes, Option<Arc<CachedPeerInterest>>)> {
-        let mut has_selective = false;
-        let wanted: Vec<_> = self
-            .events
-            .iter()
-            .filter(|event| {
-                if !self.routing.selective_streams.contains(&event.stream) {
-                    return true;
-                }
-                let wanted = interest.wants(event) != Some(false);
-                has_selective |= wanted;
-                wanted
-            })
-            .collect();
-        let skipped = self.events.len() - wanted.len();
-        if skipped != 0 {
-            self.state
-                .metrics()
-                .relay_events_skipped
-                .inc_by(skipped as u64);
+    fn filtered_delivery(&self, peer: &PeerUrl) -> Option<FilteredDelivery<'a>> {
+        if !self.has_selective_events || peer.scheme != Scheme::Https {
+            return None;
         }
-        let body = if skipped == 0 {
-            self.broadcast_body()
-        } else if wanted.is_empty() {
-            None
-        } else {
-            encode_batch(self.state, &wanted)
-        }?;
-        // Only selective events need the direct client tied to the snapshot.
-        Some((body, has_selective.then_some(interest)))
+        let listener = self.routing.static_interest_addresses.get(peer)
+            == Some(&StaticInterestAddress::Listener);
+        let interest = self
+            .state
+            .peer_interest(peer)
+            .filter(|interest| self.routing.accepts_interest(peer, interest.address));
+        if !listener && interest.is_none() {
+            return None;
+        }
+
+        let mut runs: Vec<RelayRun<'_>> = Vec::new();
+        let mut skipped = 0;
+        for event in self.events {
+            let mut pinned = false;
+            if self.routing.selective_streams.contains(&event.stream) {
+                if listener {
+                    continue;
+                }
+                match interest.as_ref().and_then(|interest| interest.wants(event)) {
+                    Some(false) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Some(true) => pinned = true,
+                    None => {}
+                }
+            }
+            // Preserve the order of retained events while giving each run
+            // the transport appropriate for its routing decision.
+            if let Some(run) = runs.last_mut().filter(|run| run.pinned == pinned) {
+                run.events.push(event);
+            } else {
+                runs.push(RelayRun {
+                    events: vec![event],
+                    pinned,
+                });
+            }
+        }
+        if skipped != 0 {
+            self.state.metrics().relay_events_skipped.inc_by(skipped);
+        }
+        Some(FilteredDelivery { runs, interest })
     }
 
     async fn send_to(&self, peer: &PeerUrl) {
-        let Some((body, interest)) = self.delivery_for(peer) else {
+        if self.events.is_empty() {
+            return;
+        }
+        let ordinary = self.state.relay_client();
+        let Some(delivery) = self.filtered_delivery(peer) else {
+            if let Some(body) = self.broadcast_body() {
+                self.post(peer, ordinary, body).await;
+            }
             return;
         };
+        for run in delivery.runs {
+            let client = delivery
+                .interest
+                .as_ref()
+                .filter(|_| run.pinned)
+                .map_or(ordinary, |interest| &interest.client);
+            let body = if run.events.len() == self.events.len() {
+                self.broadcast_body()
+            } else {
+                encode_batch(self.state, &run.events)
+            };
+            if let Some(body) = body {
+                self.post(peer, client, body).await;
+            }
+        }
+    }
+
+    async fn post(&self, peer: &PeerUrl, client: &reqwest::Client, body: Bytes) {
         let state = self.state;
-        let client = interest
-            .as_ref()
-            .map_or_else(|| state.relay_client(), |interest| &interest.client);
         let token = &state.config().push_auth_token;
         let result = client
             .post(format!("{}/internal/relay", peer.base()))
@@ -832,35 +863,46 @@ streams:
         cache_interest(&state, &http, InterestSnapshot::default(), &scope);
         assert!(state.peer_interest(&http).is_none());
 
-        let events: Vec<_> = [("s", "z"), ("s", "x"), ("broadcast", "x"), ("new", "x")]
-            .into_iter()
-            .map(|(stream, key)| EventEnvelope {
-                stream: stream.into(),
-                key: Some(key.into()),
-                payload: serde_json::Value::Null,
-            })
-            .collect();
+        let events: Vec<_> = [
+            ("s", "z"),
+            ("s", "x"),
+            ("broadcast", "x"),
+            ("new", "x"),
+            ("s", "a"),
+        ]
+        .into_iter()
+        .map(|(stream, key)| EventEnvelope {
+            stream: stream.into(),
+            key: Some(key.into()),
+            payload: serde_json::Value::Null,
+        })
+        .collect();
         state.set_manifest(manifest);
         let routing = state.relay_routing();
         let chunk = RelayChunk::new(&state, &events, &routing);
-        let decode = |peer| {
-            let (body, _) = chunk.delivery_for(peer).unwrap();
+        let keyed = chunk.filtered_delivery(&keyed).unwrap().runs;
+        assert_eq!(keyed.len(), 3);
+        assert!(keyed[0].pinned);
+        assert_eq!(keyed[0].events, [&events[0]]);
+        assert!(!keyed[1].pinned);
+        assert_eq!(keyed[1].events, [&events[2], &events[3]]);
+        assert!(keyed[2].pinned);
+        assert_eq!(keyed[2].events, [&events[4]]);
+        let empty = chunk.filtered_delivery(&empty).unwrap().runs;
+        assert_eq!(empty.len(), 1);
+        assert!(!empty[0].pinned);
+        assert_eq!(empty[0].events, [&events[2], &events[3]]);
+        assert!(chunk.filtered_delivery(&http).is_none());
+        assert!(chunk.filtered_delivery(&unknown).is_none());
+        let body = chunk.broadcast_body().unwrap();
+        assert_eq!(
             ciborium::from_reader::<RelayBatch, _>(body.as_ref())
                 .unwrap()
-                .events
-        };
-        assert_eq!(
-            decode(&keyed),
-            [events[0].clone(), events[2].clone(), events[3].clone()]
+                .events,
+            events
         );
-        assert_eq!(decode(&empty), events[2..]);
-        assert_eq!(decode(&http), events);
-        assert_eq!(decode(&unknown), events);
-        assert_eq!(state.metrics().relay_events_skipped.get(), 3);
-        assert_eq!(
-            chunk.delivery_for(&http).unwrap().0.as_ptr(),
-            chunk.delivery_for(&unknown).unwrap().0.as_ptr()
-        );
+        assert_eq!(state.metrics().relay_events_skipped.get(), 4);
+        assert_eq!(body.as_ptr(), chunk.broadcast_body().unwrap().as_ptr());
     }
 
     #[tokio::test]

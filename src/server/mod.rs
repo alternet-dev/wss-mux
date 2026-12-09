@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::connection::{ConnId, OutboundTx};
 use crate::envelope::EventEnvelope;
 use crate::manifest::{Manifest, ManifestError};
-use crate::peers::{PeerUrl, Scheme};
+use crate::peers::{PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses};
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::Registry;
 use crate::server::relay::{InterestSnapshot, RelayBatch};
@@ -65,6 +65,17 @@ impl CachedPeerInterest {
 struct RelayRouting {
     peers: Arc<Vec<PeerUrl>>,
     selective_streams: BTreeSet<String>,
+    static_interest_addresses: StaticInterestAddresses,
+}
+
+impl RelayRouting {
+    fn accepts_interest(&self, peer: &PeerUrl, address: SocketAddr) -> bool {
+        self.static_interest_addresses
+            .get(peer)
+            .map_or(true, |known| {
+                *known == StaticInterestAddress::Remote(address)
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -290,14 +301,34 @@ impl AppState {
             if current.peers.as_slice() == peers {
                 return false;
             }
-            if !self.inner.peer_interests.is_empty() {
+            let current = Arc::make_mut(current);
+            if !self.inner.peer_interests.is_empty()
+                || !current.static_interest_addresses.is_empty()
+            {
                 let live: HashSet<_> = peers.iter().collect();
                 self.inner
                     .peer_interests
                     .retain(|peer, _| live.contains(peer));
+                current
+                    .static_interest_addresses
+                    .retain(|peer, _| live.contains(peer));
             }
             self.inner.metrics.peers_known.set(peers.len() as i64);
-            Arc::make_mut(current).peers = Arc::new(peers);
+            current.peers = Arc::new(peers);
+            true
+        });
+    }
+
+    fn set_static_interest_addresses(&self, addresses: StaticInterestAddresses) {
+        self.inner.routing.send_if_modified(|current| {
+            if current.static_interest_addresses == addresses {
+                return false;
+            }
+            let current = Arc::make_mut(current);
+            current.static_interest_addresses = addresses;
+            self.inner
+                .peer_interests
+                .retain(|peer, interest| current.accepts_interest(peer, interest.address));
             true
         });
     }
@@ -310,10 +341,10 @@ impl AppState {
     /// remove it when refresh failed so selective routing fails open.
     fn set_peer_interest(&self, peer: &PeerUrl, interest: Option<CachedPeerInterest>) {
         if let Some(entry) = interest.filter(|_| peer.scheme == Scheme::Https) {
-            // Discovery may have removed the peer during the request. Hold
-            // the membership read lock through insertion, paired with set_peers.
+            // Hold the routing read lock through insertion so a completed
+            // request cannot restore interest for a removed peer or stale pin.
             let routing = self.inner.routing.borrow();
-            if routing.peers.contains(peer) {
+            if routing.peers.contains(peer) && routing.accepts_interest(peer, entry.address) {
                 self.inner
                     .peer_interests
                     .insert(peer.clone(), Arc::new(entry));

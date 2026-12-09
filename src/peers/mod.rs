@@ -139,55 +139,59 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
     }
 }
 
-/// An entry of `None` means the lookup yielded no single address. A
-/// peer absent from the map had no hostname lookup during discovery.
-pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, Option<SocketAddr>>;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StaticInterestAddress {
+    Listener,
+    Unpinnable,
+    Remote(SocketAddr),
+}
 
-/// Check same-port static peers against the listener and keep the
-/// address results needed for HTTPS interest requests.
-pub(crate) async fn static_peers_for_listener<'a, F>(
+pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress>;
+
+/// Resolve same-port HTTPS hostnames once for listener detection and pinning.
+/// Broadcast and HTTP delivery use the configured membership and normal DNS.
+pub(crate) async fn static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
     listener: SocketAddr,
     resolve: impl Fn(&'a PeerUrl) -> F,
-) -> (Vec<PeerUrl>, StaticInterestAddresses)
+) -> StaticInterestAddresses
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
-    inspect_static_peers(configured, listener, os_source_ip, resolve).await
+    resolve_static_interest_addresses(configured, listener, os_source_ip, resolve).await
 }
 
-async fn inspect_static_peers<'a, F>(
+async fn resolve_static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
     listener: SocketAddr,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
     resolve: impl Fn(&'a PeerUrl) -> F,
-) -> (Vec<PeerUrl>, StaticInterestAddresses)
+) -> StaticInterestAddresses
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
-    let is_self = |ip| is_listener_ip(listener.ip(), ip, &probe);
-    let mut peers = Vec::new();
     let mut interest_addresses = HashMap::new();
-    for peer in configured {
-        if peer.port == listener.port() {
-            match peer.host.parse::<IpAddr>() {
-                Ok(ip) if is_self(ip) => continue,
-                Err(_) => {
-                    let addresses = resolve(peer).await;
-                    if !addresses.is_empty() && addresses.iter().all(|addr| is_self(addr.ip())) {
-                        continue;
-                    }
-                    if peer.scheme == Scheme::Https {
-                        interest_addresses.insert(peer.clone(), unique_peer_address(&addresses));
-                    }
-                }
-                Ok(_) => {}
-            }
-        }
-        // Preserve the configured hostname for TLS.
-        peers.push(peer.clone());
+    for peer in configured.iter().filter(|peer| {
+        peer.scheme == Scheme::Https
+            && peer.port == listener.port()
+            && peer.host.parse::<IpAddr>().is_err()
+    }) {
+        let addresses = resolve(peer).await;
+        let result = if !addresses.is_empty()
+            && addresses
+                .iter()
+                .all(|addr| is_listener_ip(listener.ip(), addr.ip(), &probe))
+        {
+            StaticInterestAddress::Listener
+        } else {
+            unique_peer_address(&addresses).map_or(
+                StaticInterestAddress::Unpinnable,
+                StaticInterestAddress::Remote,
+            )
+        };
+        interest_addresses.insert(peer.clone(), result);
     }
-    (peers, interest_addresses)
+    interest_addresses
 }
 
 pub(crate) fn unique_peer_address(addresses: &[SocketAddr]) -> Option<SocketAddr> {

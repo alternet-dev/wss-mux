@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{Config, HandshakeKeyConfig};
 use crate::manifest::Manifest;
-use crate::peers::parse_peer_url;
+use crate::peers::{parse_peer_url, StaticInterestAddress};
 use std::future::ready;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -93,7 +93,7 @@ async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
 
 #[tokio::test(start_paused = true)]
 async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
-    let peer = parse_peer_url("http://rotating.test:8080").unwrap();
+    let peer = parse_peer_url("https://rotating.test:8080").unwrap();
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
     let state = AppState::new(config);
@@ -101,15 +101,16 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
     opt_in_stream(&state);
     let listener = "127.0.0.1:8080".parse().unwrap();
     let interval = Duration::from_secs(1);
-    let remote = Arc::new(AtomicBool::new(false));
-    let remote_for_lookup = remote.clone();
+    let remote = "127.0.0.2:8080".parse().unwrap();
+    let readdressed = Arc::new(AtomicBool::new(false));
+    let readdressed_for_lookup = readdressed.clone();
     let worker = tokio::spawn(refresh_static_peers(
         state.clone(),
         listener,
         interval,
         move |_| {
-            let address = if remote_for_lookup.load(Ordering::Relaxed) {
-                "192.0.2.7:8080".parse().unwrap()
+            let address = if readdressed_for_lookup.load(Ordering::Relaxed) {
+                remote
             } else {
                 listener
             };
@@ -117,18 +118,26 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
         },
     ));
     tokio::task::yield_now().await;
-    assert!(state.peers().is_empty());
+    assert_eq!(state.peers().as_slice(), std::slice::from_ref(&peer));
+    assert_eq!(
+        state.relay_routing().static_interest_addresses[&peer],
+        StaticInterestAddress::Listener
+    );
 
-    remote.store(true, Ordering::Relaxed);
+    readdressed.store(true, Ordering::Relaxed);
     tokio::time::advance(interval).await;
     tokio::task::yield_now().await;
+    assert_eq!(
+        state.relay_routing().static_interest_addresses[&peer],
+        StaticInterestAddress::Remote(remote)
+    );
     assert_eq!(state.peers().as_slice(), [peer]);
     worker.abort();
 }
 
 #[tokio::test(start_paused = true)]
 async fn broadcast_membership_keeps_configured_hostname_across_selective_reload() {
-    let peer = parse_peer_url("http://local.test:8080").unwrap();
+    let peer = parse_peer_url("https://local.test:8080").unwrap();
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
     let state = AppState::new(config);
@@ -158,12 +167,17 @@ async fn broadcast_membership_keeps_configured_hostname_across_selective_reload(
 
     opt_in_stream(&state);
     tokio::task::yield_now().await;
-    assert!(state.peers().is_empty());
+    assert_eq!(state.peers().as_slice(), std::slice::from_ref(&peer));
+    assert_eq!(
+        state.relay_routing().static_interest_addresses[&peer],
+        StaticInterestAddress::Listener
+    );
     assert_eq!(lookups.load(Ordering::Relaxed), 1);
 
     state.set_manifest(broadcast);
     tokio::task::yield_now().await;
     assert_eq!(state.peers().as_slice(), [peer]);
+    assert!(state.relay_routing().static_interest_addresses.is_empty());
     assert_eq!(lookups.load(Ordering::Relaxed), 1);
     worker.abort();
 }
@@ -177,6 +191,7 @@ async fn https_interest_uses_the_same_address_checked_for_self() {
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
     let state = AppState::new(config);
+    state.set_peers(vec![peer.clone()]);
     opt_in_stream(&state);
     let lookups = Arc::new(AtomicUsize::new(0));
     let lookups_for_resolver = lookups.clone();

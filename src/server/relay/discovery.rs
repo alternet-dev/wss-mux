@@ -64,18 +64,18 @@ async fn refresh_static_peers<F>(
     F: Future<Output = Vec<SocketAddr>>,
 {
     let mut manifests = state.subscribe_manifest();
-    let configured = &state.config().peers.static_peers;
     loop {
         manifests.borrow_and_update();
         let selective = !state.relay_routing().selective_streams.is_empty();
         if selective {
-            let (peers, addresses) =
-                crate::peers::static_peers_for_listener(configured, listener, &resolve).await;
-            state.set_peers(peers);
-            super::refresh_peer_interests_with(&state, &addresses).await;
+            let peers = state.peers();
+            let addresses =
+                crate::peers::static_interest_addresses(&peers, listener, &resolve).await;
+            state.set_static_interest_addresses(addresses);
+            super::refresh_peer_interests(&state).await;
         } else {
             state.clear_peer_interests();
-            state.set_peers(crate::peers::initial_static_peers(configured, listener));
+            state.set_static_interest_addresses(Default::default());
         }
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval), if selective => {}
