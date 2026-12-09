@@ -226,6 +226,28 @@ async fn relay_receive_without_manifest_returns_503() {
 }
 
 #[tokio::test]
+async fn default_startup_leaves_peer_interest_disabled() {
+    let state = test_state();
+    state.set_manifest(selective_manifest());
+    let addr = spawn_server(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(
+            &serde_json::json!({"streams": ["chat_messages"]}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.text().await.unwrap(),
+        "peer interest authentication is not configured"
+    );
+}
+
+#[tokio::test]
 async fn interest_requires_a_loopback_backend_and_https_proxy() {
     let state = selective_state();
     state

@@ -255,9 +255,24 @@ async fn broadcast_membership_keeps_configured_hostname_across_selective_reload(
 
 #[tokio::test]
 async fn https_interest_uses_the_same_address_checked_for_self() {
+    assert_https_interest_pins_resolver_answer(true).await;
+}
+
+#[tokio::test]
+async fn https_interest_on_a_different_port_uses_the_refresh_resolver() {
+    assert_https_interest_pins_resolver_answer(false).await;
+}
+
+async fn assert_https_interest_pins_resolver_answer(same_port: bool) {
     let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = remote.local_addr().unwrap();
-    let listener = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_port = if same_port {
+        address.port()
+    } else {
+        backend.local_addr().unwrap().port()
+    };
+    let listener = SocketAddr::from(([127, 0, 0, 2], listener_port));
     let peer = parse_peer_url(&format!("https://peer.invalid:{}", address.port())).unwrap();
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
@@ -279,7 +294,7 @@ async fn https_interest_uses_the_same_address_checked_for_self() {
     // The reserved hostname cannot resolve to this listener through system DNS.
     let (_connection, _) = tokio::time::timeout(Duration::from_secs(3), remote.accept())
         .await
-        .expect("the interest request should connect to the discovered address")
+        .expect("the interest request should connect to the refresh resolver's address")
         .unwrap();
     assert_eq!(lookups.load(Ordering::Relaxed), 1);
     assert_eq!(state.peers().as_slice(), [peer]);

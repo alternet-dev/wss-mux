@@ -49,6 +49,24 @@ async fn static_interest_discovery_distinguishes_listener_and_remote_literals() 
 }
 
 #[tokio::test]
+async fn interest_discovery_recognizes_bracketed_listener_literals() {
+    let listener: SocketAddr = "[::1]:8080".parse().unwrap();
+    let peer = PeerUrl {
+        scheme: Scheme::Https,
+        host: "[::1]".into(),
+        port: listener.port(),
+    };
+    let addresses = resolve_static_interest_addresses(
+        std::slice::from_ref(&peer),
+        listener,
+        |_| None,
+        |_| async { panic!("IP literals do not require DNS") },
+    )
+    .await;
+    assert_eq!(addresses[&peer], StaticInterestAddress::Listener);
+}
+
+#[tokio::test]
 async fn only_single_remote_addresses_can_supply_static_interest() {
     let configured = parse_static_peers(
         "https://local.example:8080,https://mixed.example:8080,https://unresolved.example:8080,https://remote.example:8080",
