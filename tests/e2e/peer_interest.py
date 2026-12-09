@@ -41,6 +41,15 @@ class Peer(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/internal/relay":
+            if self.server.relay_redirect.is_set():
+                self.send_response(307)
+                self.send_header("Location", "/relayed")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.end_headers()
+            self.server.relayed.put(received)
+        elif self.path == "/relayed":
             self.send_response(204)
             self.end_headers()
             self.server.relayed.put(received)
@@ -176,14 +185,14 @@ def run(binary, directory, peer, coalesce_ms, tls):
     with subprocess.Popen([binary], env=env) as server:
         try:
             wait_metric(port, "wss_mux_peers_known")
-            assert "wss_mux_peers_known 2" in request(port, "/metrics").splitlines(), (
-                "broadcast startup must preserve both configured static peers"
+            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
+                "broadcast startup must exclude the sender's listener"
             )
             manifest.write_text(stream + "    selective_relay: true\n")
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
-            assert "wss_mux_peers_known 2" in request(port, "/metrics").splitlines(), (
-                "opting in messages must preserve both peers for broadcast"
+            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
+                "opting in messages must keep the sender's listener excluded"
             )
             check_receiver(directory, port, tls)
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
@@ -199,10 +208,20 @@ def run(binary, directory, peer, coalesce_ms, tls):
                 received += peer.relayed.get(timeout=3)
             assert b"unwanted" not in received
             assert 0 <= received.find(b"wanted-key") < received.find(b"wanted-broadcast")
-            # The configured loopback peer receives only the broadcast event.
-            wait_metric(port, "wss_mux_relay_events_unwanted_total")
-            assert "wss_mux_relay_events_unwanted_total 1" in request(port, "/metrics").splitlines()
+            assert "wss_mux_relay_events_unwanted_total 0" in request(port, "/metrics").splitlines()
             assert "wss_mux_relay_events_skipped_total 2" in request(port, "/metrics").splitlines()
+
+            peer.relay_redirect.set()
+            try:
+                broadcast = {"stream": "broadcast", "payload": "redirected-broadcast"}
+                request(port, "/events", broadcast)
+                assert b"redirected-broadcast" in peer.relayed.get(timeout=3)
+                request(port, "/events/batch", {"events": [event, broadcast]})
+                received = peer.relayed.get(timeout=3)
+                assert b"redirected-broadcast" in received and b"unwanted" not in received
+            finally:
+                peer.relay_redirect.clear()
+
             peer.redirect.set()
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
             request(port, "/events", event)
@@ -213,7 +232,8 @@ def run(binary, directory, peer, coalesce_ms, tls):
             wait_metric(port, 'wss_mux_manifest_reloads_total{result="ok"}', 2)
             request(port, "/events", event)
             assert b"unwanted" in peer.relayed.get(timeout=3)
-            wait_metric(port, "wss_mux_relay_events_unwanted_total", 2)
+            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines()
+            assert "wss_mux_relay_events_unwanted_total 0" in request(port, "/metrics").splitlines()
         finally:
             server.terminate()
 
@@ -262,6 +282,7 @@ if __name__ == "__main__":
         tls = certificate(directory)
         peer.socket = tls.wrap_socket(peer.socket, server_side=True)
         peer.redirect = threading.Event()
+        peer.relay_redirect = threading.Event()
         peer.followed_redirect = threading.Event()
         peer.interest_hosts = queue.Queue()
         peer.relayed = queue.Queue()

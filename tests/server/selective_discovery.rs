@@ -3,12 +3,11 @@ use crate::config::{Config, HandshakeKeyConfig};
 use crate::manifest::Manifest;
 use crate::peers::parse_peer_url;
 use std::future::ready;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::test(start_paused = true)]
-async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
+fn config_with_peer(peer: &PeerUrl) -> Config {
     let mut config = Config::new(
         "push".into(),
         HandshakeKeyConfig {
@@ -17,11 +16,11 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
         },
         "test.yaml".into(),
     );
-    let peer = parse_peer_url("http://rotating.test:8080").unwrap();
     config.peers.static_peers = vec![peer.clone()];
-    config.peer_interest_auth_token = Some("interest".into());
-    let state = AppState::new(config);
-    state.set_peers(vec![peer.clone()]);
+    config
+}
+
+fn opt_in_stream(state: &AppState) {
     state.set_manifest(
         Manifest::from_str(
             "version: 1\nstreams:\n  - {stream: s, subscribe: [member], selective_relay: true}\n",
@@ -29,6 +28,16 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
         )
         .unwrap(),
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
+    let peer = parse_peer_url("http://rotating.test:8080").unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    state.set_peers(vec![peer.clone()]);
+    opt_in_stream(&state);
     let listener = "127.0.0.1:8080".parse().unwrap();
     let interval = Duration::from_secs(1);
     let remote = Arc::new(AtomicBool::new(false));
@@ -47,12 +56,64 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
         },
     ));
     tokio::task::yield_now().await;
-    assert!(!state.relay_routing().accepts_selective(&peer));
+    assert!(state.peers().is_empty());
 
     remote.store(true, Ordering::Relaxed);
     tokio::time::advance(interval).await;
     tokio::task::yield_now().await;
-    assert!(state.relay_routing().accepts_selective(&peer));
+    assert_eq!(state.peers().as_slice(), [peer]);
+    worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_discovery_checks_same_port_hostname_once_without_a_token() {
+    let peer = parse_peer_url("http://local.test:8080").unwrap();
+    let state = AppState::new(config_with_peer(&peer));
+    state.set_peers(vec![peer]);
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    let worker = tokio::spawn(refresh_static_peers(
+        state.clone(),
+        listener,
+        Duration::from_secs(1),
+        move |_| ready(vec![listener]),
+    ));
+
+    tokio::task::yield_now().await;
+    assert!(state.peers().is_empty());
+    assert!(
+        worker.is_finished(),
+        "broadcast discovery runs once without a token"
+    );
+}
+
+#[tokio::test]
+async fn https_interest_uses_the_same_address_checked_for_self() {
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = remote.local_addr().unwrap();
+    let listener = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let peer = parse_peer_url(&format!("https://peer.invalid:{}", address.port())).unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    opt_in_stream(&state);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let lookups_for_resolver = lookups.clone();
+    let worker = tokio::spawn(refresh_static_peers(
+        state.clone(),
+        listener,
+        Duration::from_secs(60),
+        move |_| {
+            lookups_for_resolver.fetch_add(1, Ordering::Relaxed);
+            ready(vec![address])
+        },
+    ));
+
+    // The reserved hostname cannot resolve to this listener through system DNS.
+    let (_connection, _) = tokio::time::timeout(Duration::from_secs(3), remote.accept())
+        .await
+        .expect("the interest request should connect to the discovered address")
+        .unwrap();
+    assert_eq!(lookups.load(Ordering::Relaxed), 1);
     assert_eq!(state.peers().as_slice(), [peer]);
     worker.abort();
 }

@@ -27,7 +27,6 @@ async fn broadcast_static_membership_preserves_same_port_hostnames() {
     let state = AppState::new(static_config());
     state.set_manifest(manifest(false));
     let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
-    tokio::task::yield_now().await;
     assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
 }
 
@@ -38,8 +37,24 @@ async fn selective_stream_without_interest_token_keeps_static_broadcast_membersh
     let state = AppState::new(config);
     state.set_manifest(manifest(true));
     let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
-    tokio::task::yield_now().await;
     assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+}
+
+#[tokio::test]
+async fn static_startup_excludes_listener_ip_from_broadcast() {
+    for token in [None, Some("interest".into())] {
+        let mut config = static_config();
+        config.peer_interest_auth_token = token;
+        config.peers.static_peers =
+            parse_static_peers("127.0.0.1:8080,127.0.0.2:8080,127.0.0.1:8443").unwrap();
+        let state = AppState::new(config);
+        state.set_manifest(manifest(false));
+        let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(
+            state.peers().as_slice(),
+            &state.config().peers.static_peers[1..]
+        );
+    }
 }
 
 #[tokio::test]
