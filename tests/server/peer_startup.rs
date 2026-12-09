@@ -45,12 +45,14 @@ async fn static_startup_without_interest_token_keeps_hostname_without_refreshing
 }
 
 #[tokio::test]
-async fn static_startup_preserves_broadcast_membership_and_delivery_without_selective_relay() {
+async fn static_startup_excludes_the_listener_and_relays_to_other_peers() {
     use wss_mux::envelope::EventEnvelope;
     use wss_mux::server::relay::{spawn_relay, RelayBatch};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let local_addr = listener.local_addr().unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = origin.local_addr().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let app = axum::Router::new().route(
         "/internal/relay",
@@ -72,11 +74,16 @@ async fn static_startup_preserves_broadcast_membership_and_delivery_without_sele
     ] {
         let mut config = static_config();
         config.peer_interest_auth_token = token;
-        config.peers.static_peers = parse_static_peers(&local_addr.to_string()).unwrap();
+        config.peers.static_peers =
+            parse_static_peers(&format!("{local_addr},https://{local_addr},{peer_addr}")).unwrap();
         let state = AppState::new(config);
         state.set_manifest(manifest(selective));
         let _refresher = spawn_peer_refresher(state.clone(), local_addr);
-        assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+        assert_eq!(
+            state.peers().as_slice(),
+            &state.config().peers.static_peers[2..],
+            "relay destinations must exclude the origin listener"
+        );
         assert_eq!(state.metrics().peers_known.get(), 1);
 
         let batch = RelayBatch {
@@ -89,7 +96,7 @@ async fn static_startup_preserves_broadcast_membership_and_delivery_without_sele
         spawn_relay(&state, batch.clone());
         let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
-            .expect("broadcast must reach the configured static listener");
+            .expect("broadcast must reach the other static peer");
         assert_eq!(received, Some(batch));
     }
 }

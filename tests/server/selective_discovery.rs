@@ -30,6 +30,58 @@ fn opt_in_stream(state: &AppState) {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn stopped_peer_refresher_cannot_leave_an_indefinitely_negative_snapshot() {
+    use crate::envelope::EventEnvelope;
+    use crate::server::relay::{InterestSnapshot, RelayChunk};
+    use crate::server::CachedPeerInterest;
+
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    let peer = parse_peer_url("https://127.0.0.1:8443").unwrap();
+    let events = [EventEnvelope {
+        stream: "s".into(),
+        key: Some("new-subscriber".into()),
+        payload: serde_json::Value::Null,
+    }];
+
+    for abort in [false, true] {
+        let mut config = config_with_peer(&peer);
+        config.peer_interest_auth_token = Some("interest".into());
+        let max_age = config.peers.dns_refresh + config.peers.relay_timeout;
+        let state = AppState::new(config);
+        opt_in_stream(&state);
+        let refresher = spawn_peer_refresher(state.clone(), listener).unwrap();
+        state.set_peer_interest(
+            &peer,
+            Some(CachedPeerInterest::new(
+                InterestSnapshot::default(),
+                &["s".into()],
+                "127.0.0.1:8443".parse().unwrap(),
+                state.interest_client().unwrap().clone(),
+            )),
+        );
+        let routing = state.relay_routing();
+        let delivery = RelayChunk::new(&state, &events, &routing)
+            .filtered_delivery(&peer)
+            .expect("the fresh negative advertisement should be used");
+        assert!(delivery.runs.is_empty());
+
+        if abort {
+            refresher.abort();
+        } else {
+            drop(refresher);
+        }
+        tokio::time::advance(max_age).await;
+        assert_eq!(state.peers().as_slice(), std::slice::from_ref(&peer));
+        assert!(
+            RelayChunk::new(&state, &events, &routing)
+                .filtered_delivery(&peer)
+                .is_none(),
+            "an expired negative must fall back to broadcast (aborted={abort})"
+        );
+    }
+}
+
 #[tokio::test]
 async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
     use crate::envelope::EventEnvelope;
