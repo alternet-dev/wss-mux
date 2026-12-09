@@ -143,7 +143,9 @@ jobs:
           cp "target/${TARGET}/release/wss-mux" "dist/${STAGE}/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          shasum -a 256 "dist/${STAGE}.tar.gz" | tee "dist/${STAGE}.tar.gz.sha256"
+          cd dist
+          shasum -a 256 "${STAGE}.tar.gz" | tee "${STAGE}.tar.gz.sha256"
+          shasum -a 256 -c "${STAGE}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
