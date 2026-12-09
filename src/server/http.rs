@@ -15,7 +15,9 @@ use serde_json::Value;
 
 use crate::auth::{audience_admits, AuthError};
 use crate::config::Config;
-use crate::connection::{outbound_channel, ConnId, Outbound, OutboundRx};
+use crate::connection::{
+    event_channel, outbound_channel, ConnId, Outbound, OutboundRx, QueuedEvent,
+};
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{EnvelopePaths, EventEnvelope, ServerFrame};
 use crate::server::metrics::{RejectReason, RejectReasonLabel};
@@ -340,14 +342,14 @@ pub async fn sse_read(
     let conn_id = state.next_conn_id();
     let sub_id = "sse".to_string();
     let cap = stream_cfg.queue_depth.unwrap_or(state.config().queue_depth);
-    let (sub_tx, sub_rx) = outbound_channel(cap);
+    let (sub_tx, sub_rx) = event_channel(cap);
     // Control is unbounded; it carries the keep-open `overflow` error
     // from the dispatcher, which is what triggers the final SSE error
     // event before this stream ends.
     let (ctl_tx, ctl_rx) = outbound_channel(0);
 
     state.register_control(conn_id, ctl_tx);
-    state.register_sub_sender(conn_id, &sub_id, sub_tx, cap);
+    state.register_event_sender(conn_id, &sub_id, sub_tx, cap);
     state
         .registry()
         .subscribe(&stream_name, conn_id, sub_id.clone(), query.key.clone());
@@ -424,7 +426,7 @@ pub struct SseSubscription {
     conn_id: ConnId,
     stream_name: String,
     sub_id: String,
-    sub_rx: OutboundRx,
+    sub_rx: OutboundRx<QueuedEvent>,
     ctl_rx: OutboundRx,
     /// Set after emitting the final overflow event so the next poll
     /// returns `None` and the response stream ends.
@@ -458,12 +460,11 @@ impl Stream for SseSubscription {
         }
 
         match Pin::new(&mut me.sub_rx).poll_next(cx) {
-            Poll::Ready(Some(Outbound::Event { envelope, .. })) => {
+            Poll::Ready(Some(QueuedEvent { envelope, .. })) => {
                 // SSE has one subscription per response and uses an empty id.
                 let json = serde_json::to_string(&envelope.frame("")).unwrap_or_default();
                 Poll::Ready(Some(Ok(Event::default().data(json))))
             }
-            Poll::Ready(Some(_)) => Poll::Pending,
             Poll::Ready(None) => {
                 me.closing = true;
                 Poll::Ready(None)

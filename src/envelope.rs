@@ -1,8 +1,6 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::ProtocolError;
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -42,34 +40,64 @@ pub(crate) enum ClientMessage<'a> {
     Cbor(&'a [u8]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientFrameKind {
+    Auth,
+    Subscribe,
+    Unsubscribe,
+    Publish,
+    Unknown,
+}
+
+pub(crate) struct BadClientMessage;
+
+#[derive(Deserialize)]
+struct IdField {
+    id: String,
+}
+
 impl ClientMessage<'_> {
-    fn decode<T: DeserializeOwned>(&self) -> Result<T, ProtocolError> {
+    fn decode<T: DeserializeOwned>(&self) -> Result<T, BadClientMessage> {
         match self {
-            Self::Json(text) => serde_json::from_str(text).map_err(|_| ProtocolError::BadFrame),
+            Self::Json(text) => serde_json::from_str(text).map_err(|_| BadClientMessage),
             Self::Cbor(mut bytes) => {
-                let frame =
-                    ciborium::from_reader(&mut bytes).map_err(|_| ProtocolError::BadFrame)?;
+                let frame = ciborium::from_reader(&mut bytes).map_err(|_| BadClientMessage)?;
                 if bytes.is_empty() {
                     Ok(frame)
                 } else {
-                    Err(ProtocolError::BadFrame)
+                    Err(BadClientMessage)
                 }
             }
         }
     }
 
-    pub(crate) fn parse(&self, authenticated: bool) -> Result<ClientFrame, ProtocolError> {
-        // The type probe skips other fields. Dispatch to a concrete field
-        // struct to deserialize a publish payload only once.
+    pub(crate) fn kind(&self) -> Result<ClientFrameKind, BadClientMessage> {
         #[derive(Deserialize)]
         struct TypeField {
             #[serde(rename = "type")]
             kind: String,
         }
-        #[derive(Deserialize)]
-        struct IdField {
-            id: String,
+
+        // Serde also accepts JSON arrays for structs. The wire type probe
+        // requires a JSON object or a CBOR map.
+        if matches!(self, Self::Json(text) if !text.trim_start().starts_with('{')) {
+            return Err(BadClientMessage);
         }
+        let TypeField { kind } = self.decode()?;
+        Ok(match kind.as_str() {
+            "auth" => ClientFrameKind::Auth,
+            "subscribe" => ClientFrameKind::Subscribe,
+            "unsubscribe" => ClientFrameKind::Unsubscribe,
+            "publish" => ClientFrameKind::Publish,
+            _ => ClientFrameKind::Unknown,
+        })
+    }
+
+    pub(crate) fn id(&self) -> Option<String> {
+        self.decode::<IdField>().ok().map(|field| field.id)
+    }
+
+    pub(crate) fn parse(&self, kind: ClientFrameKind) -> Result<ClientFrame, BadClientMessage> {
         #[derive(Deserialize)]
         struct AuthFields {
             token: String,
@@ -88,35 +116,20 @@ impl ClientMessage<'_> {
             payload: Value,
         }
 
-        // Serde's JSON struct decoder also takes arrays. The wire type
-        // probe requires an object (CBOR's struct decoder requires a map).
-        if matches!(self, Self::Json(text) if !text.trim_start().starts_with('{')) {
-            return Err(ProtocolError::BadFrame);
-        }
-        let TypeField { kind } = self.decode()?;
-        if !authenticated && kind != "auth" {
-            let id = match kind.as_str() {
-                "subscribe" | "unsubscribe" | "publish" => {
-                    self.decode::<IdField>().ok().map(|fields| fields.id)
-                }
-                _ => None,
-            };
-            return Err(ProtocolError::Unauthenticated { id });
-        }
-        Ok(match kind.as_str() {
-            "auth" => {
+        Ok(match kind {
+            ClientFrameKind::Auth => {
                 let AuthFields { token } = self.decode()?;
                 ClientFrame::Auth { token }
             }
-            "subscribe" => {
+            ClientFrameKind::Subscribe => {
                 let SubscribeFields { id, stream, key } = self.decode()?;
                 ClientFrame::Subscribe { id, stream, key }
             }
-            "unsubscribe" => {
+            ClientFrameKind::Unsubscribe => {
                 let IdField { id } = self.decode()?;
                 ClientFrame::Unsubscribe { id }
             }
-            "publish" => {
+            ClientFrameKind::Publish => {
                 let PublishFields {
                     id,
                     stream,
@@ -130,7 +143,7 @@ impl ClientMessage<'_> {
                     payload,
                 }
             }
-            _ => return Err(ProtocolError::UnknownFrameType),
+            ClientFrameKind::Unknown => return Err(BadClientMessage),
         })
     }
 }

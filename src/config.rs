@@ -22,7 +22,7 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_PING_INTERVAL_SECS: u64 = 30;
-const WS_REPLY_HEADROOM: usize = 64;
+pub(crate) const WS_REPLY_HEADROOM: usize = 64;
 /// Per-source WS publish rate (frames/sec/source). `0` disables the
 /// per-source limit entirely (no `PerSourceRateLimiter` is constructed,
 /// no eviction task is spawned, byte-identical to behaviour pre-feature).
@@ -353,10 +353,6 @@ impl Config {
 
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_getter(|k| std::env::var(k).ok())
-    }
-
-    pub(crate) fn websocket_reply_capacity(&self) -> usize {
-        self.max_subscriptions + WS_REPLY_HEADROOM
     }
 
     pub(crate) fn validate_websocket_limits(&self) -> Result<(), ConfigError> {

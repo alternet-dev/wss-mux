@@ -305,37 +305,6 @@ async fn overflowed_subscription_frees_a_slot() {
     assert_subscriptions(&state, 1).await;
 }
 
-#[tokio::test]
-async fn manifest_reload_delivers_every_revocation_at_the_subscription_limit() {
-    let (state, addr) = start(test_config()).await;
-    let mut ws = connect_ws(addr).await;
-    auth(&mut ws).await;
-    for i in 0..SUBSCRIPTION_LIMIT {
-        subscribe(&mut ws, &i.to_string(), STREAM, None).await;
-    }
-    assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
-    assert_eq!(
-        state.control_sender(1).unwrap().capacity(),
-        Some(SUBSCRIPTION_LIMIT + 64)
-    );
-    state.set_manifest(
-        Manifest::from_str(
-            "version: 1\nstreams:\n  - stream: other\n    subscribe: [role:member]\n",
-            Path::new("test.yaml"),
-        )
-        .unwrap(),
-    );
-    let mut seen = HashSet::new();
-    for _ in 0..SUBSCRIPTION_LIMIT {
-        let (code, id) = recv_error_frame(&mut ws).await;
-        assert_eq!(code, "unknown_stream");
-        assert!(seen.insert(id.unwrap()));
-    }
-    assert_subscriptions(&state, 0).await;
-    subscribe(&mut ws, "still-open", "other", None).await;
-    assert_subscriptions(&state, 1).await;
-}
-
 async fn subscribed_nonreader(cfg: Config) -> (AppState, Ws) {
     let (state, addr) = start(cfg).await;
     let mut ws = connect_ws(addr).await;
@@ -392,7 +361,7 @@ async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
     cfg.write_timeout = Duration::ZERO;
     let (state, mut ws) = subscribed_nonreader(cfg).await;
     let control = state.control_sender(1).unwrap();
-    for _ in 0..SUBSCRIPTION_LIMIT + 64 {
+    for _ in 0..control.capacity().unwrap() {
         control
             .try_send(Outbound::Frame(ServerFrame::Error {
                 code: "unknown_stream".into(),
@@ -411,4 +380,81 @@ async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
     ));
     assert_nonreader_torn_down(&state, "reply_queue").await;
     assert_eq!(recv_close_code(&mut ws).await, 1008);
+}
+
+#[tokio::test]
+async fn fragmented_message_counts_as_inbound_activity() {
+    let mut cfg = test_config();
+    cfg.ping_interval = Duration::from_millis(200);
+    let (state, addr) = start(cfg).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    let subscribe = serde_json::to_vec(&ClientFrame::Subscribe {
+        id: "fragmented".into(),
+        stream: STREAM.into(),
+        key: None,
+    })
+    .unwrap();
+    for (i, chunk) in subscribe.chunks(10).enumerate() {
+        let kind = if i == 0 { Data::Text } else { Data::Continue };
+        let final_fragment = (i + 1) * 10 >= subscribe.len();
+        ws.send(Message::Frame(Frame::message(
+            chunk.to_vec(),
+            OpCode::Data(kind),
+            final_fragment,
+        )))
+        .await
+        .unwrap();
+        if !final_fragment {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert_subscriptions(&state, 1).await;
+}
+
+#[tokio::test]
+async fn manifest_revocations_fit_with_ordinary_replies_pending() {
+    let (state, addr) = start(test_config()).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    for i in 0..SUBSCRIPTION_LIMIT {
+        subscribe(&mut ws, &i.to_string(), STREAM, None).await;
+    }
+    assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
+
+    // Ordinary replies cannot take the slots for a full set of revocations.
+    let control = state.control_sender(1).unwrap();
+    assert_eq!(control.capacity(), Some(64));
+    for _ in 0..64 {
+        control
+            .try_send(Outbound::Frame(ServerFrame::Error {
+                code: "rate_limited".into(),
+                message: "test reply".into(),
+                id: None,
+            }))
+            .unwrap();
+    }
+    state.set_manifest(
+        Manifest::from_str(
+            "version: 1\nstreams:\n  - stream: other\n    subscribe: [role:member]\n",
+            Path::new("test.yaml"),
+        )
+        .unwrap(),
+    );
+
+    let mut revoked = HashSet::new();
+    let mut ordinary = 0;
+    for _ in 0..SUBSCRIPTION_LIMIT + 64 {
+        let (code, id) = recv_error_frame(&mut ws).await;
+        match code.as_str() {
+            "unknown_stream" => assert!(revoked.insert(id.unwrap())),
+            "rate_limited" => ordinary += 1,
+            _ => panic!("unexpected reply {code}"),
+        }
+    }
+    assert_eq!(revoked.len(), SUBSCRIPTION_LIMIT);
+    assert_eq!(ordinary, 64);
+    assert_subscriptions(&state, 0).await;
+    subscribe(&mut ws, "still-open", "other", None).await;
+    assert_subscriptions(&state, 1).await;
 }

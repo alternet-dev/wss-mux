@@ -5,8 +5,8 @@ use wss_mux::manifest::Manifest;
 use wss_mux::server::AppState;
 
 use crate::common::{
-    connect_ws, poll_until, recv_event, sample_manifest, send_frame, sign_token, spawn_server,
-    test_config, PUSH_TOKEN,
+    connect_ws, poll_until, recv_error_frame, recv_event, sample_manifest, send_frame, sign_token,
+    spawn_server, test_config, PUSH_TOKEN,
 };
 
 /// v0.4 per-subscription model: a subscriber that keeps up receives far
@@ -198,34 +198,35 @@ async fn sighup_queue_depth_change_resizes_an_existing_subscription() {
         })
         .await
     );
-    // The subscription's channel was built at the cap-2 manifest.
-    assert!(
-        matches!(state.sub_sender(1, "s1"), Some((_, 2))),
-        "sub channel should start at cap 2"
-    );
-
-    // SIGHUP: same stream, now unlimited (queue_depth: 0).
+    // A reply to a subsequent request confirms the reader processed
+    // the manifest change before processing another client frame.
     state.set_manifest(manifest_with_depth("0"));
-    assert!(
-        poll_until(Duration::from_secs(2), || {
-            matches!(state.sub_sender(1, "s1"), Some((_, 0)))
-        })
-        .await,
-        "existing subscription's channel was not resized on SIGHUP"
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            id: "barrier".into(),
+            stream: "missing".into(),
+            key: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_error_frame(&mut ws).await,
+        ("unknown_stream".into(), Some("barrier".into()))
     );
 
-    // A 50-event burst with no reads: fully buffered & delivered now
-    // (would have overflowed at the old cap of 2).
-    let http = reqwest::Client::new();
+    // Dispatch in one burst before the writer can drain the queue.
     for i in 0..50 {
-        let r = http
-            .post(format!("http://{addr}/events"))
-            .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
-            .json(&serde_json::json!({"stream":"chat_messages","payload":{"i":i}}))
-            .send()
-            .await
-            .expect("push");
-        assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
+        let stats = wss_mux::dispatcher::dispatch(
+            &state,
+            wss_mux::envelope::EventEnvelope {
+                stream: "chat_messages".into(),
+                key: None,
+                payload: serde_json::json!({"i": i}),
+            },
+            wss_mux::dispatcher::EventOrigin::Producer,
+        );
+        assert_eq!(stats.delivered, 1);
     }
     for i in 0..50 {
         let frame = recv_event(&mut ws).await;

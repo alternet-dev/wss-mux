@@ -301,17 +301,19 @@ unsubscribing makes room for another subscription.
   reassembled messages (default 2 MiB). The server closes with `1009`
   if either exceeds the limit. The entire WebSocket publish message
   must fit, even if the stream's `max_payload_bytes` is higher.
-- The server queues up to the subscription limit plus 64 control
-  replies per connection. If the queue fills and a further reply is
-  needed, the server ends the connection and sends `1008` if it can
-  still write to the socket.
+- The server reserves room for one manifest revocation per allowed
+  subscription and queues up to 64 other control replies per connection.
+  If either queue fills and another reply of that kind is needed, the
+  server ends the connection and sends `1008` if it can still write to
+  the socket.
 - Each socket write has a `WSS_MUX_WRITE_TIMEOUT_SECS` deadline (default
   30 seconds, `0` disables). The server ends the connection when a
   write misses its deadline.
 - The server sends a WebSocket Ping every `WSS_MUX_PING_INTERVAL_SECS`
   (default 30 seconds, `0` disables). It ends the connection after two
-  intervals without receiving a message or control frame. Clients can
-  stay idle by responding with WebSocket Pong frames.
+  intervals without receiving WebSocket traffic. Data fragments and
+  control frames count as activity. Clients can stay idle by responding
+  with WebSocket Pong frames.
 
 ## Token expiry behavior
 

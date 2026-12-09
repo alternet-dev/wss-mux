@@ -2354,6 +2354,8 @@ dependencies = [
  "criterion",
  "dashmap",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "prometheus-client",
  "reqwest",

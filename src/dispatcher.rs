@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::connection::{Outbound, SendError};
+use crate::connection::SendError;
 use crate::envelope::EventEnvelope;
 use crate::error::ProtocolError;
 use crate::server::metrics::{DropReason, DropReasonLabel, StreamLabel};
@@ -56,7 +56,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
     let envelope = Arc::new(envelope);
 
     for (conn_id, sub_id) in matches {
-        let Some((sender, cap)) = state.sub_sender(conn_id, &sub_id) else {
+        let Some((sender, cap)) = state.subscription_sender(conn_id, &sub_id) else {
             // No live channel for this subscription (torn down, or not
             // yet registered with the writer) — treat as closed.
             stats.dropped_closed += 1;
@@ -81,11 +81,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
             }
         }
 
-        let frame = Outbound::Event {
-            id: sub_id.clone(),
-            envelope: Arc::clone(&envelope),
-        };
-        match sender.try_send(frame) {
+        match sender.try_send_event(sub_id.clone(), &envelope) {
             Ok(()) => {
                 stats.delivered += 1;
                 state
@@ -139,7 +135,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::connection::outbound_channel;
+    use crate::connection::{event_channel, outbound_channel, Outbound};
     use crate::envelope::ServerFrame;
     use serde_json::json;
 
@@ -249,17 +245,28 @@ mod tests {
         assert_eq!(stats.delivered, 1);
         let drained = rx.try_drain();
         assert_eq!(drained.len(), 1);
-        let Outbound::Event { id, .. } = &drained[0] else {
-            panic!("expected event frame");
+        let id = match &drained[0] {
+            Outbound::Frame(ServerFrame::Event { id, .. }) => id,
+            Outbound::Frame(ServerFrame::Error { .. }) | Outbound::Close { .. } => {
+                panic!("expected event frame")
+            }
         };
         assert_eq!(id, "s1");
     }
 
-    #[test]
-    fn websocket_fanout_shares_the_event_payload() {
+    #[tokio::test]
+    async fn websocket_fanout_shares_the_event_payload() {
         let state = AppState::new(test_config(8));
-        let mut a = subscribe(&state, 1, "a", "chat_messages", 8);
-        let mut b = subscribe(&state, 2, "b", "chat_messages", 8);
+        let subscribe = |conn, id: &str| {
+            let (tx, rx) = event_channel(8);
+            state.register_event_sender(conn, id, tx, 8);
+            state
+                .registry()
+                .subscribe("chat_messages", conn, id.into(), None);
+            rx
+        };
+        let mut a = subscribe(1, "a");
+        let mut b = subscribe(2, "b");
         let stats = dispatch(
             &state,
             EventEnvelope {
@@ -270,15 +277,12 @@ mod tests {
             EventOrigin::Producer,
         );
         assert_eq!(stats.delivered, 2);
-        let a = a.try_drain().pop().unwrap();
-        let b = b.try_drain().pop().unwrap();
-        let payload = |item: &Outbound| {
-            let Outbound::Event { envelope, .. } = item else {
-                panic!("expected event");
-            };
-            envelope.payload["text"].as_str().unwrap().as_ptr()
-        };
-        assert_eq!(payload(&a), payload(&b), "fanout copied the payload");
+        let a = a.recv().await.unwrap();
+        let b = b.recv().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&a.envelope, &b.envelope),
+            "fanout copied the envelope"
+        );
     }
 
     #[test]

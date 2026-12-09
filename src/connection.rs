@@ -11,16 +11,12 @@ pub type ConnId = u64;
 
 /// Outbound is what the writer task drains from the per-connection queue.
 ///
-/// `Event` shares its envelope across subscriptions. `Frame` carries
-/// keep-open control replies. `Close` is the final message: the
+/// `Frame` carries events and keep-open control replies.
+/// `Close` is the final message. The
 /// writer emits the optional accompanying frame, then sends a WebSocket
 /// close with the given code, then exits.
 #[derive(Debug, Clone)]
 pub enum Outbound {
-    Event {
-        id: String,
-        envelope: Arc<EventEnvelope>,
-    },
     Frame(ServerFrame),
     Close {
         code: u16,
@@ -44,19 +40,19 @@ impl Outbound {
 /// signal) builds the unbounded variant so a connection configured
 /// unlimited never sheds frames for depth.
 #[derive(Clone)]
-pub enum OutboundTx {
-    Bounded(mpsc::Sender<Outbound>),
-    Unbounded(mpsc::UnboundedSender<Outbound>),
+pub enum OutboundTx<T = Outbound> {
+    Bounded(mpsc::Sender<T>),
+    Unbounded(mpsc::UnboundedSender<T>),
     Control {
-        tx: mpsc::Sender<Outbound>,
+        tx: mpsc::Sender<T>,
         full: Arc<Notify>,
     },
 }
 
 /// Receiver half of [`OutboundTx`], drained by the writer task.
-pub enum OutboundRx {
-    Bounded(mpsc::Receiver<Outbound>),
-    Unbounded(mpsc::UnboundedReceiver<Outbound>),
+pub enum OutboundRx<T = Outbound> {
+    Bounded(mpsc::Receiver<T>),
+    Unbounded(mpsc::UnboundedReceiver<T>),
 }
 
 /// Why a non-blocking send failed. `Full` can only arise on a bounded
@@ -72,6 +68,10 @@ pub enum SendError {
 /// capacity. (`mpsc::channel(0)` would panic, so the branch is
 /// load-bearing, not just an optimization.)
 pub fn outbound_channel(depth: usize) -> (OutboundTx, OutboundRx) {
+    channel(depth)
+}
+
+fn channel<T>(depth: usize) -> (OutboundTx<T>, OutboundRx<T>) {
     if depth == 0 {
         let (tx, rx) = mpsc::unbounded_channel();
         (OutboundTx::Unbounded(tx), OutboundRx::Unbounded(rx))
@@ -86,7 +86,7 @@ pub(crate) fn control_channel(depth: usize, full: Arc<Notify>) -> (OutboundTx, O
     (OutboundTx::Control { tx, full }, OutboundRx::Bounded(rx))
 }
 
-impl OutboundTx {
+impl<T> OutboundTx<T> {
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Bounded(a), Self::Bounded(b)) => a.same_channel(b),
@@ -97,7 +97,7 @@ impl OutboundTx {
 
     /// Non-blocking send. Never blocks the dispatcher; a bounded
     /// channel at capacity returns `SendError::Full`.
-    pub fn try_send(&self, item: Outbound) -> Result<(), SendError> {
+    pub fn try_send(&self, item: T) -> Result<(), SendError> {
         let tx = match self {
             Self::Bounded(tx) | Self::Control { tx, .. } => tx,
             Self::Unbounded(tx) => return tx.send(item).map_err(|_| SendError::Closed),
@@ -123,8 +123,8 @@ impl OutboundTx {
     }
 }
 
-impl OutboundRx {
-    pub async fn recv(&mut self) -> Option<Outbound> {
+impl<T> OutboundRx<T> {
+    pub async fn recv(&mut self) -> Option<T> {
         match self {
             Self::Bounded(rx) => rx.recv().await,
             Self::Unbounded(rx) => rx.recv().await,
@@ -137,14 +137,66 @@ impl OutboundRx {
 /// the stream, so `StreamMap` evicts it) once all its senders are
 /// dropped — which is exactly how unsubscribe / overflow / connection
 /// teardown remove a subscription from the writer.
-impl Stream for OutboundRx {
-    type Item = Outbound;
+impl<T> Stream for OutboundRx<T> {
+    type Item = T;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outbound>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         // Both receivers are `Unpin`, so `get_mut` is sound.
         match self.get_mut() {
             Self::Bounded(rx) => rx.poll_recv(cx),
             Self::Unbounded(rx) => rx.poll_recv(cx),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedEvent {
+    pub id: String,
+    pub envelope: Arc<EventEnvelope>,
+}
+
+pub(crate) fn event_channel(depth: usize) -> (OutboundTx<QueuedEvent>, OutboundRx<QueuedEvent>) {
+    channel(depth)
+}
+
+#[derive(Clone)]
+pub(crate) enum SubscriptionSender {
+    Shared(OutboundTx<QueuedEvent>),
+    Frame(OutboundTx),
+}
+
+impl SubscriptionSender {
+    pub(crate) fn capacity(&self) -> Option<usize> {
+        match self {
+            Self::Shared(tx) => tx.capacity(),
+            Self::Frame(tx) => tx.capacity(),
+        }
+    }
+
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) => a.same_channel(b),
+            (Self::Frame(a), Self::Frame(b)) => a.same_channel(b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn try_send_event(
+        &self,
+        id: String,
+        envelope: &Arc<EventEnvelope>,
+    ) -> Result<(), SendError> {
+        match self {
+            Self::Shared(tx) => tx.try_send(QueuedEvent {
+                id,
+                envelope: Arc::clone(envelope),
+            }),
+            Self::Frame(tx) => tx.try_send(Outbound::Frame(ServerFrame::Event {
+                id,
+                stream: envelope.stream.clone(),
+                key: envelope.key.clone(),
+                payload: envelope.payload.clone(),
+            })),
         }
     }
 }

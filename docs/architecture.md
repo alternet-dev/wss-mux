@@ -79,10 +79,9 @@ Receives validated events from the HTTP server. For each event, looks
 up the set of subscriptions matching the event's `stream` (and `key`,
 if narrowed) in the registry. Each subscription has its own bounded
 channel (sized at subscribe time from the stream's effective
-`queue_depth`); the dispatcher sends a copy of the event straight onto
-that channel. A full channel means that one subscription is
-overflowing — handled per-subscription, with no shared per-connection
-queue.
+`queue_depth`). The dispatcher sends a reference to the shared event
+envelope over each server subscription's channel. A full channel
+overflows that subscription alone.
 
 The dispatcher does not block on slow consumers. A subscription that
 cannot reserve a slot has overflowed and is dropped on its own — the
@@ -112,8 +111,9 @@ Accepts WebSocket connections at `/stream`. For each connection:
     `publish` field, applies the per-stream payload cap and the
     optional per-source rate limit, then forwards the event to the
     dispatcher — the same code path HTTP `POST /events` uses.
-- Each subscription has its own channel. A bounded control channel
-  carries closes, connection-level replies, and keep-open errors.
+- Each subscription has its own channel. One bounded control channel
+  carries manifest revocations. A second carries closes, ordinary
+  replies, and other keep-open errors.
 - The writer prioritizes control replies and uses a
   `tokio_stream::StreamMap` to merge event queues fairly. The reader
   updates the receiver set directly when subscriptions change.
@@ -187,7 +187,9 @@ per-connection ones and any optional metric pushers.
 With bounded subscription queues, each WebSocket connection can hold at
 most `WSS_MUX_MAX_SUBSCRIPTIONS` subscription records (default 256),
 the sum of their effective queue depths in queued event references, and
-`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320).
+`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320),
+with the subscription limit reserved for manifest revocations and 64
+slots for ordinary replies.
 At the default queue depth of 1,024, the event queues can hold up to
 262,144 references per connection. Fanout shares each event envelope
 across matching subscriptions. Each queue entry still carries its
