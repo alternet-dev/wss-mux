@@ -365,14 +365,16 @@ At v1.0 and later, manifest changes follow these SemVer rules:
   meaning, default, or validation rules**: major version and a new
   manifest schema version.
 
-Manifest decoding is strict: unknown keys at the top level and in
-stream entries are errors. The server does not ignore or merely warn
-about unknown keys, so a misspelling cannot silently change an access
-rule. Consequently, an older binary rejects a manifest that uses a
-key introduced by a newer minor release. Upgrade every server to the
-release that recognizes the key before deploying that manifest; use
-`wss-mux validate-manifest` from the target release as the deployment
-check.
+When the server loads or reloads a version 1 manifest, it ignores
+unknown keys at the top level and in stream entries. It logs one
+warning per unknown key and includes the stream name for stream keys.
+Rejecting unknown keys at server load time requires a new manifest
+schema version.
+
+`wss-mux validate-manifest` rejects unknown keys. Run it with the
+target release before deployment to catch misspelled options and keys
+that the target release does not recognize. Upgrade every server to a
+release that recognizes a new key before relying on that key.
 
 ## Forward compatibility
 
