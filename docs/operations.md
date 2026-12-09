@@ -480,10 +480,10 @@ WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 
 List only the other instances on each node. The server publishes every
 configured static peer and counts it in `wss_mux_peers_known`, even if it
-points to the listener. Broadcast events and HTTP peers use the relay client's
-normal DNS resolution on delivery. With active selective relay, interest
-discovery skips same-port HTTPS peers that point only at the listener for
-selective delivery. This check never changes the published peer set.
+points to the listener. With active selective relay, the worker skips interest
+requests to same-port HTTPS peers that point only at the listener. Delivery to
+those peers uses ordinary relay and its normal DNS resolution. A hostname that
+moves to a remote peer can receive events before the next interest refresh.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

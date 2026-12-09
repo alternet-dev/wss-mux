@@ -405,9 +405,10 @@ events for which the receiver opted out use the ordinary relay client's
 redirect policy. A batch with both kinds of delivery is split into consecutive
 POSTs to preserve event order. During interest discovery, a static HTTPS peer
 on the listener's port whose IP literal or resolved addresses all point at the
-listener is excluded for selective events, not for broadcast. HTTP peers and
-other HTTPS hostnames with zero or multiple resolved addresses receive
-unconditional broadcast. The receiving TLS proxy forwards the request
+listener is ineligible for interest requests. Its events use ordinary relay,
+which resolves hostnames at delivery time. HTTP peers and HTTPS hostnames with
+zero or multiple resolved addresses also receive unconditional broadcast.
+The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
 blank interest token yields 503 and senders broadcast.

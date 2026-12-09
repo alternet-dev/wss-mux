@@ -225,7 +225,8 @@ occupancy is near zero outside fanout bursts.
   retain them until a later refresh changes them. The refresh loop sleeps
   after each round of interest requests. Fixed fleets check same-port HTTPS
   peers for listener addresses and reuse hostname lookups to pin interest
-  requests. These checks leave broadcast membership intact.
+  requests. Peers that resolve only to the listener stay on ordinary broadcast
+  and receive no interest requests.
   These snapshots contain aggregate keys and stay in memory. Missing data
   and receiver opt-outs use ordinary broadcast. The HTTPS client uses a
   dedicated peer-interest bearer distinct from the producer and SSE read tokens.

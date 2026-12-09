@@ -617,10 +617,10 @@ result?;
 For a fixed fleet the worker publishes all configured peers immediately.
 With an interest token and a selective stream, it checks same-port HTTPS
 peers each round. If an IP literal or all of a hostname's resolved addresses
-point at the listener, it skips the interest request and omits selective
-events for that peer. Other lookup results are reused for HTTPS interest
-requests. Broadcast events and HTTP peers use the configured membership
-and the relay client's normal DNS resolution.
+point at the listener, it skips the interest request and uses ordinary relay
+for that peer. Other lookup results are reused for HTTPS interest requests.
+Ordinary relay uses the configured membership and the relay client's normal
+DNS resolution.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run
