@@ -415,8 +415,12 @@ test("failed token refresh backs off and requests a fresh token before replaying
 });
 
 test("refused tokens increase the retry delay limit and exhaust maxAttempts", async (t) => {
+  const closedCounts = [];
   const { client, sockets, random } = controlledClient(t, {
     reconnect: { maxAttempts: 3, maxBackoffMs: 250 },
+    onStateChange: (state) => {
+      if (state === "closed") closedCounts.push(client.subscriptionCount);
+    },
   });
   random.mock.mockImplementation(() => 1);
   await subscribeAndOpen(client, sockets);
@@ -433,7 +437,8 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
   }
   sockets[3].close(CLOSE_UNAUTHENTICATED);
   assert.equal(client.connectionState, "closed");
-  assert.equal(client.subscriptionCount, 0);
+  assert.deepEqual(closedCounts, [1]);
+  assert.equal(client.subscriptionCount, 1);
   t.mock.timers.tick(1000);
   assert.equal(sockets.length, 4);
 });
@@ -495,16 +500,19 @@ test("five seconds open restores the retry budget before timers run", async (t) 
   assert.equal(sockets.length, 3);
 });
 
-test("a subscription added in the ready callback is sent once", async (t) => {
+test("the ready callback can remove a subscription before replay and add one once", async (t) => {
   let added;
+  let removed;
   const { client, sockets } = controlledClient(t, {
     onStateChange: (state) => {
       if (state === "ready" && sockets.length === 2) {
+        void client.unsubscribe(removed);
         added = client.subscribe("new", () => {});
       }
     },
   });
-  const id = await subscribeAndOpen(client, sockets);
+  removed = await subscribeAndOpen(client, sockets);
+  const retained = await client.subscribe("retained", () => {});
   sockets[0].close();
   t.mock.timers.tick(50);
   sockets[1].open();
@@ -513,7 +521,7 @@ test("a subscription added in the ready callback is sent once", async (t) => {
   const newId = await added;
   assert.deepEqual(
     subscriptionFrames(sockets[1]).map((frame) => frame.id).sort(),
-    [id, newId],
+    [retained, newId],
   );
 });
 
