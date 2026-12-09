@@ -130,7 +130,7 @@ export class WssMuxClient {
 
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private stabilityTimer: ReturnType<typeof setTimeout> | undefined;
+  private socketOpenedAt: number | undefined;
 
   /** Resolves on the next "ready" and rejects when the client stops trying. */
   private readyDeferred: Deferred<void> | null = null;
@@ -285,7 +285,8 @@ export class WssMuxClient {
     }
     const ws = this.ws;
     this.ws = null;
-    this.clearConnectionTimers();
+    this.socketOpenedAt = undefined;
+    this.clearSubscriptionRetries();
     if (ws) {
       try {
         ws.close(1000, "client close");
@@ -418,25 +419,24 @@ export class WssMuxClient {
       ws.close(1000, "client close");
       return;
     }
+    this.socketOpenedAt = performance.now();
     this.state = "authenticating";
     this.emitState();
     if (this.ws !== ws) return;
 
     this.send({ type: "auth", token: this.cachedToken ?? "" });
 
-    // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
-    this.state = "ready";
-    this.stabilityTimer = setTimeout(() => {
-      this.stabilityTimer = undefined;
-      this.reconnectAttempt = 0;
-    }, STABLE_CONNECTION_MS);
-    this.emitState();
-    if (this.ws !== ws) return;
-
-    // Replay subscriptions over the new connection.
+    // Replay before announcing readiness so subscriptions added by the
+    // ready callback are only sent by subscribe().
     for (const [id, sub] of this.subscriptions) {
       this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }
+    if (this.ws !== ws) return;
+
+    // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
+    this.state = "ready";
+    this.emitState();
+    if (this.ws !== ws) return;
 
     if (this.readyDeferred) {
       this.readyDeferred.resolve();
@@ -455,8 +455,6 @@ export class WssMuxClient {
 
     if (frame.type === "event") {
       this.reconnectAttempt = 0;
-      clearTimeout(this.stabilityTimer);
-      this.stabilityTimer = undefined;
       const sub = this.subscriptions.get(frame.id);
       if (sub) sub.callback(frame);
       return;
@@ -484,7 +482,15 @@ export class WssMuxClient {
 
   private onClose(event: CloseEvent): void {
     this.ws = null;
-    this.clearConnectionTimers();
+    // Check elapsed time here so a delayed timer cannot affect the budget.
+    if (
+      this.socketOpenedAt !== undefined &&
+      performance.now() - this.socketOpenedAt >= STABLE_CONNECTION_MS
+    ) {
+      this.reconnectAttempt = 0;
+    }
+    this.socketOpenedAt = undefined;
+    this.clearSubscriptionRetries();
 
     // Pending publishes lose their server-side fate when the WS drops;
     // the next connection won't see any error frame for them. Reject
@@ -509,6 +515,7 @@ export class WssMuxClient {
 
   private scheduleReconnect(refreshToken: boolean): void {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
+      this.subscriptions.clear();
       this.state = "closed";
       this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
       this.emitState();
@@ -557,9 +564,7 @@ export class WssMuxClient {
     return this.subscriptions.delete(id);
   }
 
-  private clearConnectionTimers(): void {
-    clearTimeout(this.stabilityTimer);
-    this.stabilityTimer = undefined;
+  private clearSubscriptionRetries(): void {
     for (const sub of this.subscriptions.values()) {
       clearTimeout(sub.retryTimer);
       sub.retryTimer = undefined;
