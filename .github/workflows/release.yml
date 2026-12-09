@@ -380,9 +380,10 @@ jobs:
             statements.each_with_object([]) do |statement, versions|
               if statement[0] == :method_add_block
                 name, = formula_call(statement[1])
-                block = statement[2]
-                if block[0] == :do_block && %w[on_macos on_linux on_intel on_arm].include?(name)
-                  versions.concat(formula_versions(block.dig(2, 1), repository_url))
+                if name&.start_with?("on_")
+                  block = statement[2]
+                  body = block[0] == :brace_block ? block[2] : block.dig(2, 1)
+                  versions.concat(formula_versions(body, repository_url))
                 end
                 next
               end
@@ -393,16 +394,18 @@ jobs:
               arguments = arguments&.first == :args_add_block ? arguments[1] : []
               value = literal_string(arguments[0])
               # An unreadable URL can hide a newer version on another platform.
-              if name == "version" || value.nil?
-                versions << value
-              elsif (release = release_url.match(value))
-                versions << release[1]
-              elsif value == "#{repository_url}.git"
-                options = arguments[1]
-                keywords = options&.first == :bare_assoc_hash ? options[1] : []
-                tag = keywords.find { |option| option.dig(1, 1) == "tag:" }
-                versions << literal_string(tag&.[](2))
-              end
+              version =
+                if name == "version"
+                  value
+                elsif (release = release_url.match(value))
+                  release[1]
+                elsif value == "#{repository_url}.git"
+                  options = arguments[1]
+                  keywords = options&.first == :bare_assoc_hash ? options[1] : []
+                  tag = keywords.find { |option| option.dig(1, 1) == "tag:" }
+                  literal_string(tag&.[](2))
+                end
+              versions << version
             end
           end
 

@@ -280,6 +280,36 @@ end
 FORMULA
 expect_invalid_formula 'an interpolated macOS release URL' v1.9.9
 
+cat > tap/Formula/wss-mux.rb <<'FORMULA'
+class WssMux < Formula
+  on_macos do
+    url "https://github.com/alternet-dev/wss-mux/archive/refs/tags/v1.10.0.tar.gz"
+  end
+  on_linux do
+    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
+  end
+end
+FORMULA
+expect_invalid_formula 'an unrecognized literal macOS release URL' v1.9.9
+
+for macos_tag in v1.9.0 v1.10.0; do
+  cat > tap/Formula/wss-mux.rb <<FORMULA
+class WssMux < Formula
+  on_macos { url "https://github.com/alternet-dev/wss-mux.git", tag: "$macos_tag" }
+  on_linux do
+    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
+  end
+end
+FORMULA
+  if [[ $macos_tag == v1.9.0 ]]; then
+    : > "$GITHUB_OUTPUT"
+    (cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh")
+    grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+  else
+    expect_invalid_formula 'a conflicting macOS version inside a brace block' v1.9.9
+  fi
+done
+
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
 cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
