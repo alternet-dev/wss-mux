@@ -31,13 +31,17 @@ async fn broadcast_static_membership_preserves_same_port_hostnames() {
 }
 
 #[tokio::test]
-async fn selective_stream_without_interest_token_keeps_static_broadcast_membership() {
+async fn static_startup_without_interest_token_keeps_hostname_without_refreshing() {
     let mut config = static_config();
     config.peer_interest_auth_token = None;
     let state = AppState::new(config);
     state.set_manifest(manifest(true));
-    let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
+    let refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
     assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+    assert!(
+        refresher.is_none(),
+        "broadcast uses the configured hostname"
+    );
 }
 
 #[tokio::test]

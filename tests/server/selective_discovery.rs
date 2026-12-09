@@ -66,24 +66,45 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn broadcast_discovery_checks_same_port_hostname_once_without_a_token() {
+async fn broadcast_membership_keeps_configured_hostname_across_selective_reload() {
     let peer = parse_peer_url("http://local.test:8080").unwrap();
-    let state = AppState::new(config_with_peer(&peer));
-    state.set_peers(vec![peer]);
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    let broadcast = Manifest::from_str(
+        "version: 1\nstreams:\n  - {stream: s, subscribe: [member]}\n",
+        std::path::Path::new("test.yaml"),
+    )
+    .unwrap();
+    state.set_manifest(broadcast.clone());
+    state.set_peers(vec![peer.clone()]);
     let listener = "127.0.0.1:8080".parse().unwrap();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let lookups_for_resolver = lookups.clone();
     let worker = tokio::spawn(refresh_static_peers(
         state.clone(),
         listener,
         Duration::from_secs(1),
-        move |_| ready(vec![listener]),
+        move |_| {
+            lookups_for_resolver.fetch_add(1, Ordering::Relaxed);
+            ready(vec![listener])
+        },
     ));
 
     tokio::task::yield_now().await;
+    assert_eq!(state.peers().as_slice(), [peer.clone()]);
+    assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+    opt_in_stream(&state);
+    tokio::task::yield_now().await;
     assert!(state.peers().is_empty());
-    assert!(
-        worker.is_finished(),
-        "broadcast discovery runs once without a token"
-    );
+    assert_eq!(lookups.load(Ordering::Relaxed), 1);
+
+    state.set_manifest(broadcast);
+    tokio::task::yield_now().await;
+    assert_eq!(state.peers().as_slice(), [peer]);
+    assert_eq!(lookups.load(Ordering::Relaxed), 1);
+    worker.abort();
 }
 
 #[tokio::test]
