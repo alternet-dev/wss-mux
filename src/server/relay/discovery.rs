@@ -42,9 +42,7 @@ pub fn spawn_peer_refresher(
         &peer_cfg.static_peers,
         listener,
     ));
-    if state.config().peer_interest_auth_token.is_none() {
-        return None;
-    }
+    state.config().peer_interest_auth_token.as_ref()?;
     let timeout = peer_cfg.relay_timeout;
     Some(tokio::spawn(refresh_static_peers(
         state,

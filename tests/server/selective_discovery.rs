@@ -92,7 +92,7 @@ async fn broadcast_membership_keeps_configured_hostname_across_selective_reload(
     ));
 
     tokio::task::yield_now().await;
-    assert_eq!(state.peers().as_slice(), [peer.clone()]);
+    assert_eq!(state.peers().as_slice(), std::slice::from_ref(&peer));
     assert_eq!(lookups.load(Ordering::Relaxed), 0);
 
     opt_in_stream(&state);
