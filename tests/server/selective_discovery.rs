@@ -93,6 +93,9 @@ async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
 
 #[tokio::test(start_paused = true)]
 async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
+    use crate::envelope::EventEnvelope;
+    use crate::server::relay::RelayChunk;
+
     let peer = parse_peer_url("https://rotating.test:8080").unwrap();
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
@@ -125,6 +128,22 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
     );
 
     readdressed.store(true, Ordering::Relaxed);
+    // Ordinary delivery can resolve the hostname to the remote peer before
+    // interest discovery runs again. The old listener result is not an ad.
+    let events = [EventEnvelope {
+        stream: "s".into(),
+        key: None,
+        payload: serde_json::Value::Null,
+    }];
+    let routing = state.relay_routing();
+    assert!(state.peer_interest(&peer).is_none());
+    assert!(
+        RelayChunk::new(&state, &events, &routing)
+            .filtered_delivery(&peer)
+            .is_none(),
+        "a cached listener address must leave the event on ordinary relay"
+    );
+
     tokio::time::advance(interval).await;
     tokio::task::yield_now().await;
     assert_eq!(

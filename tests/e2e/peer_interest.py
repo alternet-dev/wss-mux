@@ -155,7 +155,7 @@ def wait_metric(port, name, minimum=1):
         try:
             for line in request(port, "/metrics").splitlines():
                 if line.startswith(name + " ") and float(line.split()[-1]) >= minimum:
-                    return
+                    return float(line.split()[-1])
         except ConnectionRefusedError:
             pass
         time.sleep(0.02)
@@ -246,11 +246,24 @@ def run(binary, directory, peer, coalesce_ms, tls):
             request(port, "/events", event)
             assert b"unwanted" in peer.relayed.get(timeout=3), "failed refresh should restore broadcast"
             assert not peer.followed_redirect.is_set()
+
+            # Restore interest and prove it is filtering before testing the opt-out.
+            refreshed = 'wss_mux_relay_interest_refresh_total{result="ok"}'
+            previous_refreshes = wait_metric(port, refreshed)
+            peer.redirect.clear()
+            wait_metric(port, refreshed, previous_refreshes + 1)
+            skipped = "wss_mux_relay_events_skipped_total"
+            previous_skips = wait_metric(port, skipped)
+            payload = "active-interest-before-opt-out"
+            request(port, "/events", {**event, "payload": payload})
+            wait_metric(port, skipped, previous_skips + 1)
+
             manifest.write_text(streams + messages)
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_manifest_reloads_total{result="ok"}', 2)
-            request(port, "/events", event)
-            assert b"unwanted" in peer.relayed.get(timeout=3)
+            payload = "broadcast-after-opt-out"
+            request(port, "/events", {**event, "payload": payload})
+            assert payload.encode() in peer.relayed.get(timeout=3)
             assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines()
             assert "wss_mux_relay_events_unwanted_total 0" in request(port, "/metrics").splitlines()
         finally:
