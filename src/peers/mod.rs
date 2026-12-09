@@ -140,14 +140,15 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
 
 /// Look up same-port static hostnames before selecting peers for interest
 /// refresh and selective deliveries.
-pub(crate) async fn static_peers_for_listener(
-    configured: &[PeerUrl],
+pub(crate) async fn static_peers_for_listener<'a, F>(
+    configured: &'a [PeerUrl],
     listener: SocketAddr,
-) -> Vec<PeerUrl> {
-    exclude_static_self(configured, listener, os_source_ip, |peer| {
-        resolve_fqdn(&peer.host, peer.port)
-    })
-    .await
+    resolve: impl Fn(&'a PeerUrl) -> F,
+) -> Vec<PeerUrl>
+where
+    F: std::future::Future<Output = Vec<SocketAddr>>,
+{
+    exclude_static_self(configured, listener, os_source_ip, resolve).await
 }
 
 async fn exclude_static_self<'a, F>(

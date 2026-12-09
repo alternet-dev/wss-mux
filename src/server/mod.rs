@@ -6,6 +6,7 @@ pub mod ws;
 use self::metrics::Metrics;
 
 use std::collections::{BTreeSet, HashSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,10 +32,26 @@ use crate::server::relay::{InterestSnapshot, RelayBatch};
 
 struct CachedPeerInterest {
     snapshot: InterestSnapshot,
-    requested_streams: std::collections::BTreeSet<String>,
+    requested_streams: BTreeSet<String>,
+    address: SocketAddr,
+    client: reqwest::Client,
 }
 
 impl CachedPeerInterest {
+    fn new(
+        snapshot: InterestSnapshot,
+        requested_streams: &[String],
+        address: SocketAddr,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            snapshot: snapshot.sanitize(requested_streams),
+            requested_streams: requested_streams.iter().cloned().collect(),
+            address,
+            client,
+        }
+    }
+
     /// `None` means the last refresh did not ask about this stream, so
     /// selective relay must fail open rather than infer no interest.
     fn wants(&self, event: &EventEnvelope) -> Option<bool> {
@@ -74,11 +91,12 @@ struct Inner {
     manifest_tx: watch::Sender<Option<Arc<Manifest>>>,
     // Each send takes one snapshot of membership and manifest opt-ins.
     routing: watch::Sender<Arc<RelayRouting>>,
-    // Latest valid aggregate interest advertised by each peer, keyed
-    // by peer URL. A missing entry means unknown and therefore
-    // fail-open broadcast on selective streams.
+    // Latest aggregate interest for each peer URL, paired with the
+    // client bound to the address that advertised it. Missing means
+    // unknown and therefore fail-open broadcast on selective streams.
     peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
-    // Built once at startup from PeerConfig (timeout + optional TLS).
+    // Built at startup from PeerConfig. DNS-pinned clients are created
+    // during hostname refresh and live alongside their cached snapshots.
     relay_client: reqwest::Client,
     interest_client: Option<reqwest::Client>,
     // Built once at startup from the configured handshake key(s); a
@@ -133,7 +151,7 @@ impl AppState {
         let interest_client = config
             .peer_interest_auth_token
             .as_ref()
-            .map(|_| crate::peers::build_interest_client(&config.peers))
+            .map(|_| crate::peers::build_interest_client(&config.peers, None))
             .transpose()?;
         // OIDC is mutually exclusive with the handshake key: build the
         // handshake verifier only when OIDC is not configured.
@@ -302,27 +320,23 @@ impl AppState {
     }
 
     fn set_selective_peers(&self, peers: Vec<PeerUrl>) {
-        self.inner.routing.send_modify(|routing| {
-            Arc::make_mut(routing).selective_peers = Some(peers.into_iter().collect());
+        let peers: HashSet<_> = peers.into_iter().collect();
+        self.inner.routing.send_if_modified(|routing| {
+            if routing.selective_peers.as_ref() == Some(&peers) {
+                return false;
+            }
+            self.inner
+                .peer_interests
+                .retain(|peer, _| peers.contains(peer));
+            Arc::make_mut(routing).selective_peers = Some(peers);
+            true
         });
     }
 
     /// Install a peer's latest valid aggregate-interest snapshot, or
     /// remove it when refresh failed so selective routing fails open.
-    /// `requested_streams` records the query scope: omitted positive
-    /// entries mean no local interest only for streams that were asked.
-    /// All inputs are normalized here before key lookups can use them.
-    fn set_peer_interest(
-        &self,
-        peer: &PeerUrl,
-        interest: Option<InterestSnapshot>,
-        requested_streams: &[String],
-    ) {
-        if let Some(snapshot) = interest.filter(|_| peer.scheme == Scheme::Https) {
-            let entry = CachedPeerInterest {
-                snapshot: snapshot.sanitize(requested_streams),
-                requested_streams: requested_streams.iter().cloned().collect(),
-            };
+    fn set_peer_interest(&self, peer: &PeerUrl, interest: Option<CachedPeerInterest>) {
+        if let Some(entry) = interest.filter(|_| peer.scheme == Scheme::Https) {
             // Discovery may have removed the peer during the request. Hold
             // the membership read lock through insertion, paired with set_peers.
             let routing = self.inner.routing.borrow();

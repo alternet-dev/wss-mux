@@ -1,5 +1,9 @@
 use crate::config::PeerConfig;
+use crate::peers::{resolve_fqdn, PeerUrl};
 use crate::server::AppState;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 #[cfg(test)]
 #[path = "../../../tests/server/selective_discovery.rs"]
@@ -44,32 +48,50 @@ pub fn spawn_peer_refresher(
         peer_cfg.static_peers.clone(),
         Some(eligible.into_iter().collect()),
     );
+    Some(tokio::spawn(refresh_static_peers(
+        state,
+        listener,
+        refresh_interval,
+        |peer| {
+            let (host, port) = (peer.host.clone(), peer.port);
+            async move { resolve_fqdn(&host, port).await }
+        },
+    )))
+}
+
+async fn refresh_static_peers<F>(
+    state: AppState,
+    listener: SocketAddr,
+    refresh_interval: Duration,
+    resolve: impl Fn(&PeerUrl) -> F,
+) where
+    F: Future<Output = Vec<SocketAddr>>,
+{
     let mut manifests = state.subscribe_manifest();
-    Some(tokio::spawn(async move {
-        let mut was_selective = false;
-        loop {
-            manifests.borrow_and_update();
-            let selective = !state.relay_routing().selective_streams.is_empty();
-            if selective && !was_selective {
-                state.set_selective_peers(
-                    crate::peers::static_peers_for_listener(&peer_cfg.static_peers, listener).await,
-                );
-            }
-            was_selective = selective;
-            super::refresh_peer_interests(&state).await;
-            tokio::select! {
-                _ = tokio::time::sleep(refresh_interval), if selective => {}
-                changed = manifests.changed() => if changed.is_err() { break; }
-            }
+    loop {
+        manifests.borrow_and_update();
+        let selective = !state.relay_routing().selective_streams.is_empty();
+        if selective {
+            let eligible = crate::peers::static_peers_for_listener(
+                &state.config().peers.static_peers,
+                listener,
+                &resolve,
+            )
+            .await;
+            state.set_selective_peers(eligible);
         }
-    }))
+        super::refresh_peer_interests(&state).await;
+        tokio::select! {
+            _ = tokio::time::sleep(refresh_interval), if selective => {}
+            changed = manifests.changed() => if changed.is_err() { break; }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peers::{PeerUrl, Scheme};
-    use std::time::Duration;
+    use crate::peers::Scheme;
 
     #[test]
     fn static_peer_fleet_keeps_peer_refresher_active() {

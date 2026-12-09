@@ -308,7 +308,11 @@ pub(super) async fn relay_interest(
     let manifest = state
         .manifest()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "manifest unavailable"))?;
-    let snapshot = InterestSnapshot::from_registry(state.registry(), &manifest, &request.streams);
+    let snapshot = InterestSnapshot::from_registry(state.registry(), &manifest, &request.streams)
+        .ok_or((
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "requested stream names exceed the interest response budget",
+    ))?;
     let mut response = Vec::new();
     ciborium::into_writer(&snapshot, &mut response).map_err(|_| {
         (

@@ -64,9 +64,13 @@ impl Registry {
 
     /// Summarize local interest without exposing connection or
     /// subscription identities. Exact keys are sorted and deduplicated.
-    /// Crossing `max_keys` collapses to `all_keys`, which can create
-    /// extra relay traffic but cannot suppress a wanted event.
-    pub(crate) fn interest(&self, stream: &str, max_keys: usize) -> Option<RegistryInterest> {
+    /// Crossing the key count or byte budget collapses to `all_keys`.
+    pub(crate) fn interest(
+        &self,
+        stream: &str,
+        max_keys: usize,
+        mut key_bytes: usize,
+    ) -> Option<RegistryInterest> {
         let bindings = self.streams.get(stream)?;
         if bindings.is_empty() {
             return None;
@@ -80,7 +84,16 @@ impl Registry {
 
         let mut keys = BTreeSet::new();
         for key in bindings.iter().filter_map(|binding| binding.key.as_ref()) {
-            keys.insert(key.clone());
+            if !keys.insert(key.as_str()) {
+                continue;
+            }
+            let Some(remaining) = key_bytes.checked_sub(key.len()) else {
+                return Some(RegistryInterest {
+                    all_keys: true,
+                    keys: Vec::new(),
+                });
+            };
+            key_bytes = remaining;
             if keys.len() > max_keys {
                 return Some(RegistryInterest {
                     all_keys: true,
@@ -90,7 +103,7 @@ impl Registry {
         }
         Some(RegistryInterest {
             all_keys: false,
-            keys: keys.into_iter().collect(),
+            keys: keys.into_iter().map(str::to_owned).collect(),
         })
     }
 }
@@ -209,7 +222,7 @@ mod tests {
         r.subscribe("chat_messages", 2, "s2".into(), Some("room-a".into()));
         r.subscribe("chat_messages", 3, "s3".into(), Some("room-b".into()));
         assert_eq!(
-            r.interest("chat_messages", 10),
+            r.interest("chat_messages", 10, usize::MAX),
             Some(RegistryInterest {
                 all_keys: false,
                 keys: vec!["room-a".into(), "room-b".into()],
@@ -222,7 +235,7 @@ mod tests {
         let r = Registry::new();
         r.subscribe("keyless", 1, "s1".into(), None);
         assert_eq!(
-            r.interest("keyless", 1),
+            r.interest("keyless", 1, usize::MAX),
             Some(RegistryInterest {
                 all_keys: true,
                 keys: vec![],
@@ -231,7 +244,7 @@ mod tests {
 
         r.subscribe("many", 1, "s1".into(), Some("a".into()));
         r.subscribe("many", 2, "s2".into(), Some("b".into()));
-        assert!(r.interest("many", 1).unwrap().all_keys);
-        assert!(r.interest("missing", 1).is_none());
+        assert!(r.interest("many", 1, usize::MAX).unwrap().all_keys);
+        assert!(r.interest("missing", 1, usize::MAX).is_none());
     }
 }

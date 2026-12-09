@@ -1,6 +1,7 @@
 //! The relay HTTP client (per-relay timeout + optional peer TLS).
 
 use anyhow::Context;
+use std::net::SocketAddr;
 
 use crate::config::PeerConfig;
 
@@ -13,12 +14,20 @@ pub fn build_relay_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
         .context("building relay HTTP client")
 }
 
-/// Apply the interest credential's transport restrictions to every request
-/// from this client, including requests from programmatically supplied peers.
-pub(crate) fn build_interest_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
-    peer_client_builder(cfg)?
+/// Keep interest requests and deliveries based on them on the same address.
+/// DNS overrides preserve the configured hostname for TLS verification.
+pub(crate) fn build_interest_client(
+    cfg: &PeerConfig,
+    pin: Option<(&str, SocketAddr)>,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = peer_client_builder(cfg)?
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addr)) = pin {
+        builder = builder.resolve(host, addr);
+    }
+    builder
         .build()
         .context("building peer interest HTTPS client")
 }
