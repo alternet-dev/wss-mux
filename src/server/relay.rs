@@ -5,23 +5,26 @@ use axum::body::Bytes;
 use axum::http::header;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::envelope::EventEnvelope;
 use crate::manifest::Manifest;
 use crate::peers::{
-    build_interest_client, resolve_fqdn, static_interest_addresses, unique_peer_address, PeerUrl,
-    Scheme, StaticInterestAddress, StaticInterestAddresses,
+    build_interest_client, resolve_fqdn, static_interest_addresses, unique_peer_address,
+    ListenerScope, PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses,
 };
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
 use crate::server::{AppState, CachedPeerInterest, RelayRouting};
 
 mod discovery;
-pub use discovery::{spawn_peer_refresher, PeerRefresher};
+pub use discovery::{spawn_peer_refresher, spawn_peer_refresher_on, PeerRefresher};
 
 #[cfg(test)]
 #[path = "../../tests/server/relay_hot_path.rs"]
@@ -198,6 +201,9 @@ impl InterestSnapshot {
 /// backpressure or a degraded peer must never reach the producer. With
 /// no peers it is a no-op ⇒ byte-identical to a single instance.
 pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
+    if !state.config().peers.relay_enabled {
+        return;
+    }
     let routing = state.relay_routing();
     if routing.peers.is_empty() {
         return; // no peers ⇒ inert, byte-identical to single instance
@@ -223,7 +229,7 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
     tokio::spawn(async move {
         let chunk = RelayChunk::new(&state, &batch.events, &routing);
         for peer in routing.peers.iter() {
-            chunk.send_to(peer).await;
+            let _ = chunk.send_to(peer).await;
         }
     });
 }
@@ -233,7 +239,21 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
 /// Pass the bound listener address to skip interest requests to that listener.
+/// Use [`refresh_peer_interests_on`] when the listening socket is available.
 pub async fn refresh_peer_interests(state: &AppState, listener: SocketAddr) {
+    refresh_peer_interests_with_scope(state, listener.into()).await;
+}
+
+/// Refresh interest using the socket's actual IPv4 coverage for an IPv6 wildcard.
+pub async fn refresh_peer_interests_on(
+    state: &AppState,
+    listener: &TcpListener,
+) -> std::io::Result<()> {
+    refresh_peer_interests_with_scope(state, ListenerScope::from_listener(listener)?).await;
+    Ok(())
+}
+
+async fn refresh_peer_interests_with_scope(state: &AppState, listener: ListenerScope) {
     let timeout = state.config().peers.relay_timeout;
     refresh_peer_interests_with(state, listener, |peer| {
         let peer = peer.clone();
@@ -244,7 +264,7 @@ pub async fn refresh_peer_interests(state: &AppState, listener: SocketAddr) {
 
 async fn refresh_peer_interests_with<F>(
     state: &AppState,
-    listener: SocketAddr,
+    listener: impl Into<ListenerScope>,
     resolve: impl Fn(&PeerUrl) -> F,
 ) where
     F: Future<Output = Vec<SocketAddr>>,
@@ -252,17 +272,20 @@ async fn refresh_peer_interests_with<F>(
     if !state.config().peers.relay_enabled {
         return;
     }
+    let generation = state.begin_interest_refresh();
     let routing = state.relay_routing();
     if routing.selective_streams.is_empty() || routing.peers.is_empty() {
-        state.clear_peer_interests();
-        state.set_static_interest_addresses(Default::default());
+        state.with_current_interest_refresh(generation, || {
+            state.clear_peer_interests();
+            state.set_static_interest_addresses(Default::default());
+        });
         return;
     }
     let (Some(token), Some(client)) = (
         state.config().peer_interest_auth_token.as_deref(),
         state.interest_client(),
     ) else {
-        state.clear_peer_interests();
+        state.with_current_interest_refresh(generation, || state.clear_peer_interests());
         return;
     };
     let request = InterestRequest {
@@ -270,56 +293,76 @@ async fn refresh_peer_interests_with<F>(
     };
     let mut body = Vec::new();
     if ciborium::into_writer(&request, &mut body).is_err() {
-        state.clear_peer_interests();
+        state.with_current_interest_refresh(generation, || state.clear_peer_interests());
         return;
     }
     let body = Bytes::from(body);
-    let addresses = static_interest_addresses(&routing.peers, listener, &resolve).await;
-    state.set_static_interest_addresses(addresses.clone());
+    let addresses = static_interest_addresses(&routing.peers, listener.into(), &resolve).await;
+    if state
+        .with_current_interest_refresh(generation, || {
+            state.set_static_interest_addresses(addresses.clone());
+        })
+        .is_none()
+    {
+        return;
+    }
     let fetches = routing.peers.iter().map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
         let addresses = &addresses;
         let resolve = &resolve;
         async move {
-            let Some((address, client)) =
-                peer_interest_endpoint(state, peer, client, addresses, resolve).await
-            else {
-                state.set_peer_interest(peer, None);
-                return;
-            };
-            let response = client
-                .post(format!("{}/internal/interest", peer.base()))
-                .bearer_auth(token)
-                .header(header::CONTENT_TYPE, "application/cbor")
-                .body(body)
-                .send()
-                .await;
-            let snapshot = match response {
-                Ok(response)
-                    if response.status().is_success()
-                        && response.remote_addr() == Some(address) =>
-                {
-                    bounded_interest_body(response)
-                        .await
-                        .and_then(|bytes| ciborium::from_reader(bytes.as_slice()).ok())
+            let endpoint =
+                peer_interest_endpoint(state, peer, client, addresses, resolve, generation).await;
+            let interest = match endpoint {
+                Ok(Some((address, client))) => {
+                    let response = client
+                        .post(format!("{}/internal/interest", peer.base()))
+                        .bearer_auth(token)
+                        .header(header::CONTENT_TYPE, "application/cbor")
+                        .body(body)
+                        .send()
+                        .await;
+                    match response {
+                        Ok(response)
+                            if response.status().is_success()
+                                && response.remote_addr() == Some(address) =>
+                        {
+                            bounded_interest_body(response)
+                                .await
+                                .and_then(|bytes| decode_interest_snapshot(&bytes))
+                                .map(|snapshot| {
+                                    CachedPeerInterest::new(snapshot, streams, address, client)
+                                })
+                        }
+                        _ => None,
+                    }
                 }
-                _ => None,
+                Ok(None) => {
+                    state.with_current_interest_refresh(generation, || {
+                        state.set_peer_interest(peer, None);
+                    });
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(peer = %peer.base(), error = %error,
+                        "could not build pinned peer interest client");
+                    None
+                }
             };
+            let result = if interest.is_some() {
+                ReloadResult::Ok
+            } else {
+                ReloadResult::Error
+            };
+            state.with_current_interest_refresh(generation, || {
+                state.set_peer_interest(peer, interest);
+            });
             state
                 .metrics()
                 .relay_interest_refresh
-                .get_or_create(&ReloadResultLabel {
-                    result: if snapshot.is_some() {
-                        ReloadResult::Ok
-                    } else {
-                        ReloadResult::Error
-                    },
-                })
+                .get_or_create(&ReloadResultLabel { result })
                 .inc();
-            let interest = snapshot
-                .map(|snapshot| CachedPeerInterest::new(snapshot, streams, address, client));
-            state.set_peer_interest(peer, interest);
         }
     });
     join_all(fetches).await;
@@ -333,34 +376,60 @@ async fn peer_interest_endpoint<F>(
     ip_client: &reqwest::Client,
     discovered: &StaticInterestAddresses,
     resolve: impl FnOnce(&PeerUrl) -> F,
-) -> Option<(SocketAddr, reqwest::Client)>
+    generation: u64,
+) -> anyhow::Result<Option<(SocketAddr, reqwest::Client)>>
 where
     F: Future<Output = Vec<SocketAddr>>,
 {
     if peer.scheme != Scheme::Https {
-        return None;
+        return Ok(None);
     }
-    let url = reqwest::Url::parse(&peer.base()).ok()?;
-    let host = url.host_str()?;
+    let Ok(url) = reqwest::Url::parse(&peer.base()) else {
+        return Ok(None);
+    };
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return (discovered.get(peer) != Some(&StaticInterestAddress::Listener))
-            .then(|| (SocketAddr::new(ip, peer.port), ip_client.clone()));
+        return Ok(
+            (discovered.get(peer) != Some(&StaticInterestAddress::Listener))
+                .then(|| (SocketAddr::new(ip, peer.port), ip_client.clone())),
+        );
     }
 
     let cfg = &state.config().peers;
     let address = match discovered.get(peer) {
         Some(StaticInterestAddress::Remote(address)) => *address,
-        Some(StaticInterestAddress::Listener | StaticInterestAddress::Unpinnable) => return None,
-        None => unique_peer_address(&resolve(peer).await)?,
+        Some(StaticInterestAddress::Listener | StaticInterestAddress::Unpinnable) => {
+            return Ok(None)
+        }
+        None => {
+            let Some(address) = unique_peer_address(&resolve(peer).await) else {
+                return Ok(None);
+            };
+            address
+        }
     };
-    if let Some(cached) = state.peer_interest(peer) {
+    let Some(cached_client) = state.with_current_interest_refresh(generation, || {
+        let cached = state.peer_interest(peer)?;
         if cached.address == address {
-            return Some((address, cached.client.clone()));
+            return Some(cached.client.clone());
         }
         state.set_peer_interest(peer, None);
-    }
-    let client = build_interest_client(cfg, Some((host, address))).ok()?;
-    Some((address, client))
+        None
+    }) else {
+        return Ok(None);
+    };
+    let client = match cached_client {
+        Some(client) => client,
+        None => build_interest_client(cfg, Some((host, address)))?,
+    };
+    Ok(Some((address, client)))
+}
+
+fn decode_interest_snapshot(mut bytes: &[u8]) -> Option<InterestSnapshot> {
+    let snapshot = ciborium::from_reader(&mut bytes).ok()?;
+    bytes.is_empty().then_some(snapshot)
 }
 
 async fn resolve_peer_addresses(peer: &PeerUrl, timeout: std::time::Duration) -> Vec<SocketAddr> {
@@ -451,9 +520,33 @@ async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events
     if routing.peers.is_empty() {
         return;
     }
-    for events in events.chunks(max_events) {
-        let chunk = RelayChunk::new(state, events, &routing);
-        join_all(routing.peers.iter().map(|peer| chunk.send_to(peer))).await;
+    let mut interrupted_peers = HashSet::new();
+    let mut has_selective_events = None;
+    for chunk_events in events.chunks(max_events) {
+        let chunk = RelayChunk::new(state, chunk_events, &routing);
+        let deliveries = routing
+            .peers
+            .iter()
+            .filter(|peer| !interrupted_peers.contains(*peer))
+            .map(|peer| {
+                let chunk = &chunk;
+                async move { (peer, chunk.send_to(peer).await) }
+            });
+        for (peer, result) in join_all(deliveries).await {
+            if result.is_break()
+                && peer.scheme == Scheme::Https
+                && *has_selective_events.get_or_insert_with(|| {
+                    !routing.selective_streams.is_empty()
+                        && events
+                            .iter()
+                            .any(|event| routing.selective_streams.contains(&event.stream))
+                })
+            {
+                // A later chunk may switch between pinned and ordinary
+                // delivery. Keep the rest of this flush off this peer.
+                interrupted_peers.insert(peer);
+            }
+        }
     }
 }
 
@@ -540,16 +633,16 @@ impl<'a> RelayChunk<'a> {
         Some(FilteredDelivery { runs, interest })
     }
 
-    async fn send_to(&self, peer: &PeerUrl) {
+    async fn send_to(&self, peer: &PeerUrl) -> ControlFlow<()> {
         if self.events.is_empty() {
-            return;
+            return ControlFlow::Continue(());
         }
         let ordinary = self.state.relay_client();
         let Some(delivery) = self.filtered_delivery(peer) else {
             if let Some(body) = self.broadcast_body() {
-                self.post(peer, ordinary, body).await;
+                self.post(peer, ordinary, body).await?;
             }
-            return;
+            return ControlFlow::Continue(());
         };
         for run in delivery.runs {
             let client = if run.pinned {
@@ -563,12 +656,13 @@ impl<'a> RelayChunk<'a> {
                 encode_batch(self.state, &run.events)
             };
             if let Some(body) = body {
-                self.post(peer, client, body).await;
+                self.post(peer, client, body).await?;
             }
         }
+        ControlFlow::Continue(())
     }
 
-    async fn post(&self, peer: &PeerUrl, client: &reqwest::Client, body: Bytes) {
+    async fn post(&self, peer: &PeerUrl, client: &reqwest::Client, body: Bytes) -> ControlFlow<()> {
         let state = self.state;
         let token = &state.config().push_auth_token;
         let result = client
@@ -599,13 +693,20 @@ impl<'a> RelayChunk<'a> {
                 } else {
                     RelayFailure::Other
                 };
+                let delivery_uncertain = reason != RelayFailure::Connect;
                 state
                     .metrics()
                     .relay_failed
                     .get_or_create(&RelayFailureLabel { reason })
                     .inc();
+                if delivery_uncertain {
+                    // The peer may still dispatch this POST. Stop this batch
+                    // for that peer so later events cannot overtake it.
+                    return ControlFlow::Break(());
+                }
             }
         }
+        ControlFlow::Continue(())
     }
 }
 

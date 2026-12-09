@@ -6,7 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use wss_mux::config::Config;
 use wss_mux::manifest::Manifest;
 use wss_mux::server::metrics::{ReloadResult, ReloadResultLabel};
-use wss_mux::server::relay::spawn_peer_refresher;
+use wss_mux::server::relay::spawn_peer_refresher_on;
 use wss_mux::server::{serve, AppState};
 
 fn main() -> ExitCode {
@@ -97,7 +97,7 @@ async fn try_serve() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(state.config().listen_addr).await?;
     spawn_sighup_reloader(state.clone());
-    let _refresher = spawn_peer_refresher(state.clone(), listener.local_addr()?);
+    let _refresher = spawn_peer_refresher_on(state.clone(), &listener)?;
     spawn_oidc_jwks_refresher(state.clone());
     spawn_ws_publish_idle_sweeper(state.clone());
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
@@ -224,6 +224,7 @@ fn spawn_sighup_reloader(state: AppState) {
 mod tests {
     use super::*;
     use wss_mux::peers::{PeerUrl, Scheme};
+    use wss_mux::server::relay::spawn_peer_refresher;
 
     #[tokio::test(start_paused = true)]
     async fn static_membership_is_published_once_for_broadcast_streams() {

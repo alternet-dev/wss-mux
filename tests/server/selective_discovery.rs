@@ -36,7 +36,7 @@ async fn stopped_peer_refresher_cannot_leave_an_indefinitely_negative_snapshot()
     use crate::server::relay::{InterestSnapshot, RelayChunk};
     use crate::server::CachedPeerInterest;
 
-    let listener = "127.0.0.1:8080".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let peer = parse_peer_url("https://127.0.0.1:8443").unwrap();
     let events = [EventEnvelope {
         stream: "s".into(),
@@ -154,7 +154,7 @@ async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
     let state = AppState::new(config);
     state.set_peers(vec![peer.clone()]);
     opt_in_stream(&state);
-    let listener = "127.0.0.1:8080".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let interval = Duration::from_secs(1);
     let remote = "127.0.0.2:8080".parse().unwrap();
     let readdressed = Arc::new(AtomicBool::new(false));
@@ -219,7 +219,7 @@ async fn broadcast_membership_keeps_configured_hostname_across_selective_reload(
     .unwrap();
     state.set_manifest(broadcast.clone());
     state.set_peers(vec![peer.clone()]);
-    let listener = "127.0.0.1:8080".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
     let lookups_for_resolver = lookups.clone();
     let worker = tokio::spawn(refresh_static_peers(
@@ -306,7 +306,7 @@ async fn late_refresh_failure_cannot_clear_newer_different_port_interest() {
     use crate::server::relay::{refresh_peer_interests_with, InterestSnapshot};
     use crate::server::CachedPeerInterest;
 
-    let listener = "127.0.0.1:8080".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let address = "127.0.0.1:8443".parse().unwrap();
     let peer = parse_peer_url("https://rotating.test:8443").unwrap();
     let mut config = config_with_peer(&peer);
@@ -359,7 +359,7 @@ async fn pinned_client_construction_failure_is_metered() {
     let ca = std::env::current_dir()
         .unwrap()
         .join("tests/server/peer-test-ca.pem");
-    let listener = "127.0.0.1:8080".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let address = "127.0.0.1:8443".parse().unwrap();
     let peer = parse_peer_url("https://peer.invalid:8443").unwrap();
     let mut config = config_with_peer(&peer);

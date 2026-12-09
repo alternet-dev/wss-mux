@@ -442,11 +442,13 @@ lookups and interest requests add to the time between rounds. Each cached
 advertisement expires one refresh interval after receipt, plus
 `WSS_MUX_PEER_RELAY_TIMEOUT_MS` (default 500 ms). If the next refresh is late
 or stops, expired advertisements fall back to ordinary broadcast. Set
-`WSS_MUX_PEER_RELAY=off` to disable outbound interest requests. Filtering
+`WSS_MUX_PEER_RELAY=off` to disable outbound relay and interest requests. Filtering
 happens after coalescing. A mixed batch can produce multiple POSTs to a peer,
-in event order. Broadcast events always use the ordinary relay client's
-redirect policy. Events selected by a peer snapshot use the direct HTTPS
-client with redirects disabled.
+in event order. If a POST times out, the sender drops the remaining runs
+and chunks of that selective flush for the affected HTTPS peer, which may
+still be processing the timed-out POST. Broadcast events use the ordinary
+relay client's redirect policy. Events selected by a peer snapshot use
+the direct HTTPS client with redirects disabled.
 
 The freshness tradeoff is explicit:
 

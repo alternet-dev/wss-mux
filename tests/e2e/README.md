@@ -76,14 +76,18 @@ The peer-interest test configures one loopback HTTPS peer and checks that
 membership stays at one after SIGHUP enables and disables selective relay.
 With coalescing off and on, it checks delivery order for a mixed batch and
 confirms that broadcast events follow a relay redirect when the peer rejects
-every selective event in the batch or opts out for a stream. It checks that an
-interest redirect restores broadcast. After a successful refresh resumes
+every selective event in the batch or opts out for a stream. It checks that a
+timeout stops later POSTs to the same peer and that an interest redirect or
+trailing CBOR data restores broadcast. After a successful refresh resumes
 filtering, a second SIGHUP disables selective relay and the peer receives the
 previously filtered event. A TLS proxy queries the running receiver for an
 active SSE subscription's exact key and checks that the producer credential
-receives 401. The test uses Python 3 and OpenSSL.
+receives 401. The hostname test uses a certificate for a hostname resolved
+by the test fixture and verifies that both refresh and selected delivery
+reach that address. The tests use Python 3 and OpenSSL.
 
 ```bash
 cargo build --release --bin wss-mux
 python3 tests/e2e/peer_interest.py "${CARGO_TARGET_DIR:-target}/release/wss-mux"
+cargo test --locked --lib hostname_verified_interest_and_selected_relay_use_the_same_pin -- --ignored
 ```

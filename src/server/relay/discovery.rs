@@ -1,9 +1,10 @@
 use crate::config::PeerConfig;
-use crate::peers::{static_peer_is_listener, PeerUrl};
+use crate::peers::{static_peer_is_listener, ListenerScope, PeerUrl};
 use crate::server::AppState;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 #[cfg(test)]
@@ -35,8 +36,27 @@ impl Drop for PeerRefresher {
 
 /// Start discovery and outbound interest refresh for this listener.
 /// Keep the returned handle for the lifetime of the server.
+/// Use [`spawn_peer_refresher_on`] when the listening socket is available.
 #[must_use = "dropping the peer refresher stops discovery and interest refresh"]
 pub fn spawn_peer_refresher(state: AppState, listener: SocketAddr) -> Option<PeerRefresher> {
+    spawn_peer_refresher_with_scope(state, listener.into())
+}
+
+/// Start discovery using the socket's actual IPv4 coverage for an IPv6 wildcard.
+pub fn spawn_peer_refresher_on(
+    state: AppState,
+    listener: &TcpListener,
+) -> std::io::Result<Option<PeerRefresher>> {
+    Ok(spawn_peer_refresher_with_scope(
+        state,
+        ListenerScope::from_listener(listener)?,
+    ))
+}
+
+fn spawn_peer_refresher_with_scope(
+    state: AppState,
+    listener: ListenerScope,
+) -> Option<PeerRefresher> {
     let peer_cfg = &state.config().peers;
     let Some(refresh_interval) = peer_refresh_interval(peer_cfg) else {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
@@ -47,7 +67,7 @@ pub fn spawn_peer_refresher(state: AppState, listener: SocketAddr) -> Option<Pee
         tokio::spawn(async move {
             let peer_cfg = &state.config().peers;
             loop {
-                let peers = crate::peers::discover(peer_cfg, listener.port()).await;
+                let peers = crate::peers::discover(peer_cfg, listener.address.port()).await;
                 tracing::debug!(peers = peers.len(), "peer set refreshed");
                 state.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
@@ -79,12 +99,13 @@ pub fn spawn_peer_refresher(state: AppState, listener: SocketAddr) -> Option<Pee
 
 async fn refresh_static_peers<F>(
     state: AppState,
-    listener: SocketAddr,
+    listener: impl Into<ListenerScope>,
     refresh_interval: Duration,
     resolve: impl Fn(&PeerUrl) -> F,
 ) where
     F: Future<Output = Vec<SocketAddr>>,
 {
+    let listener = listener.into();
     let mut manifests = state.subscribe_manifest();
     loop {
         manifests.borrow_and_update();

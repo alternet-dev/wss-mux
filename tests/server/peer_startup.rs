@@ -2,6 +2,7 @@ use super::*;
 use std::time::Duration;
 use wss_mux::config::HandshakeKeyConfig;
 use wss_mux::peers::parse_static_peers;
+use wss_mux::server::relay::spawn_peer_refresher;
 
 fn static_config() -> Config {
     let mut config = Config::new(

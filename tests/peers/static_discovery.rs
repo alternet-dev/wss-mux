@@ -6,18 +6,24 @@ async fn ipv6_wildcard_does_not_exclude_a_same_port_ipv4_peer() {
     let listener: SocketAddr = "[::]:8080".parse().unwrap();
     let remote: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let configured = parse_static_peers("http://127.0.0.1:8080,https://ipv4.test:8080").unwrap();
-    let addresses = resolve_static_interest_addresses(
-        &configured,
-        listener,
-        |ip| Some(ip),
-        |_| ready(vec![remote]),
-    )
-    .await;
+    let addresses =
+        resolve_static_interest_addresses(&configured, listener, Some, |_| ready(vec![remote]))
+            .await;
     assert_eq!(
         addresses[&configured[1]],
         StaticInterestAddress::Remote(remote)
     );
-    assert!(!static_peer_is_listener(&configured[0], listener));
+    assert!(!static_peer_is_listener(&configured[0], listener.into()));
+}
+
+#[tokio::test]
+async fn ipv6_wildcard_scope_matches_the_bound_sockets_ipv4_coverage() {
+    let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+    let scope = ListenerScope::from_listener(&listener).unwrap();
+    let ipv4 = SocketAddr::from(([127, 0, 0, 1], scope.address.port()));
+    let connection = tokio::net::TcpStream::connect(ipv4).await;
+    let peer = parse_peer_url(&format!("http://{ipv4}")).unwrap();
+    assert_eq!(static_peer_is_listener(&peer, scope), connection.is_ok());
 }
 
 #[tokio::test]

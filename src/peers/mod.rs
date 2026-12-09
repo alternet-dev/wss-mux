@@ -113,20 +113,68 @@ pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
     .await
 }
 
-fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
-    let bound = bound.to_canonical();
-    let ip = ip.to_canonical();
-    ip == bound
-        || (bound.is_unspecified() && (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip))
+#[derive(Clone, Copy)]
+pub(crate) struct ListenerScope {
+    pub(crate) address: SocketAddr,
+    dual_stack: bool,
 }
 
-pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: SocketAddr) -> bool {
-    peer.port == listener.port()
+impl From<SocketAddr> for ListenerScope {
+    fn from(address: SocketAddr) -> Self {
+        // A bare IPv6 socket address gives no evidence of IPv4 coverage.
+        Self {
+            address,
+            dual_stack: false,
+        }
+    }
+}
+
+impl ListenerScope {
+    pub(crate) fn from_listener(listener: &tokio::net::TcpListener) -> std::io::Result<Self> {
+        let address = listener.local_addr()?;
+        let mut scope = Self::from(address);
+        if address.is_ipv6() && address.ip().is_unspecified() {
+            scope.dual_stack = accepts_ipv4(listener);
+        }
+        Ok(scope)
+    }
+
+    fn matches(self, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
+        let bound = self.address.ip().to_canonical();
+        let ip = ip.to_canonical();
+        ip == bound
+            || (bound.is_unspecified()
+                && (bound.is_ipv4() == ip.is_ipv4() || self.dual_stack)
+                && probe(ip) == Some(ip))
+    }
+}
+
+// Query the socket that is actually listening. The standard library getter
+// still reads IPV6_V6ONLY after bind, when setting it is no longer supported.
+#[allow(deprecated)]
+fn accepts_ipv4(listener: &tokio::net::TcpListener) -> bool {
+    #[cfg(unix)]
+    let socket = {
+        use std::os::fd::AsFd;
+        listener.as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let socket = {
+        use std::os::windows::io::AsSocket;
+        listener.as_socket().try_clone_to_owned()
+    };
+    socket
+        .and_then(|socket| std::net::TcpListener::from(socket).only_v6())
+        .is_ok_and(|only_v6| !only_v6)
+}
+
+pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: ListenerScope) -> bool {
+    peer.port == listener.address.port()
         && peer
             .host
             .trim_matches(['[', ']'])
             .parse()
-            .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
+            .is_ok_and(|ip| listener.matches(ip, &os_source_ip))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,7 +190,7 @@ pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress
 /// Broadcast delivery uses the published peer set and normal DNS.
 pub(crate) async fn static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
-    listener: SocketAddr,
+    listener: ListenerScope,
     resolve: impl Fn(&'a PeerUrl) -> F,
 ) -> StaticInterestAddresses
 where
@@ -153,20 +201,21 @@ where
 
 async fn resolve_static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
-    listener: SocketAddr,
+    listener: impl Into<ListenerScope>,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
     resolve: impl Fn(&'a PeerUrl) -> F,
 ) -> StaticInterestAddresses
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
+    let listener = listener.into();
     let mut interest_addresses = HashMap::new();
     for peer in configured
         .iter()
-        .filter(|peer| peer.scheme == Scheme::Https && peer.port == listener.port())
+        .filter(|peer| peer.scheme == Scheme::Https && peer.port == listener.address.port())
     {
         if let Ok(ip) = peer.host.trim_matches(['[', ']']).parse() {
-            if is_listener_ip(listener.ip(), ip, &probe) {
+            if listener.matches(ip, &probe) {
                 interest_addresses.insert(peer.clone(), StaticInterestAddress::Listener);
             }
             continue;
@@ -175,7 +224,7 @@ where
         let result = if !addresses.is_empty()
             && addresses
                 .iter()
-                .all(|addr| is_listener_ip(listener.ip(), addr.ip(), &probe))
+                .all(|addr| listener.matches(addr.ip(), &probe))
         {
             StaticInterestAddress::Listener
         } else {

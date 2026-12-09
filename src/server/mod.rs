@@ -100,6 +100,8 @@ struct Inner {
     // client bound to the address that advertised it. Missing or expired
     // interest falls back to broadcast on selective streams.
     peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
+    // Coordinates publication between background and manual refresh rounds.
+    interest_refresh_generation: Mutex<u64>,
     // Built at startup from PeerConfig. DNS-pinned clients are created
     // during hostname refresh and live alongside their cached snapshots.
     relay_client: reqwest::Client,
@@ -210,6 +212,7 @@ impl AppState {
                 manifest_tx,
                 routing,
                 peer_interests: DashMap::new(),
+                interest_refresh_generation: Mutex::new(0),
                 relay_client,
                 interest_client,
                 handshake_verifier,
@@ -374,6 +377,29 @@ impl AppState {
         self.inner.peer_interests.clear();
     }
 
+    fn begin_interest_refresh(&self) -> u64 {
+        let mut generation = self
+            .inner
+            .interest_refresh_generation
+            .lock()
+            .expect("interest refresh generation mutex");
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    fn with_current_interest_refresh<T>(
+        &self,
+        generation: u64,
+        update: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let current = self
+            .inner
+            .interest_refresh_generation
+            .lock()
+            .expect("interest refresh generation mutex");
+        (*current == generation).then(update)
+    }
+
     /// Current OIDC JWKS snapshot. Cheap `Arc` clone, independent of a
     /// concurrent refresh.
     pub fn jwks(&self) -> Arc<JwkSet> {
@@ -399,8 +425,8 @@ impl AppState {
         self.inner.interest_client.as_ref()
     }
 
-    /// Relay-coalescing sender (clone per enqueue). `None` ⇒ coalescing
-    /// disabled (or peer-relay off) — caller falls back to direct relay.
+    /// Relay-coalescing sender (clone per enqueue). `None` means direct
+    /// relay when enabled, or no relay when disabled.
     pub fn relay_tx(&self) -> Option<tokio::sync::mpsc::Sender<RelayBatch>> {
         self.inner.relay_tx.clone()
     }

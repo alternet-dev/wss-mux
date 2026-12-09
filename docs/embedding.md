@@ -611,8 +611,7 @@ plus `state.config().peers.relay_timeout` and delivery returns to broadcast.
 
 ```rust
 {
-    let local_addr = listener.local_addr()?;
-    let _refresher = wss_mux::server::relay::spawn_peer_refresher(state.clone(), local_addr);
+    let _refresher = wss_mux::server::relay::spawn_peer_refresher_on(state.clone(), &listener)?;
     wss_mux::server::relay::spawn_relay_flusher(state.clone());
     wss_mux::server::build_server(listener, state)?
         .with_graceful_shutdown(shutdown_signal)
@@ -630,13 +629,16 @@ the relay client's normal DNS resolution.
 
 If you manage membership yourself, publish the other instances' destinations
 for all streams with `state.set_peers(peers)`. Run
-`wss_mux::server::relay::refresh_peer_interests(&state, local_addr).await`
-after peer or manifest changes. Pass the bound listener address from
-`listener.local_addr()` so refresh applies the same peer eligibility checks
-as the background worker. While selective relay is enabled, repeat it
+`wss_mux::server::relay::refresh_peer_interests_on(&state, &listener).await?`
+after peer or manifest changes. Passing the listening socket lets both
+refresh paths check whether an IPv6 wildcard also accepts IPv4 connections.
+If only the bound address is available, use `spawn_peer_refresher` or
+`refresh_peer_interests`. Those functions preserve IPv4 peers when given
+an IPv6 wildcard address. While selective relay is enabled, repeat refresh
 after each `state.config().peers.dns_refresh` interval. Await each refresh
 before scheduling the next. The function returns immediately when
-`WSS_MUX_PEER_RELAY=off`, even with membership supplied by the embedder.
+`WSS_MUX_PEER_RELAY=off`, which also disables event relay when the embedder
+supplies membership.
 The complete selection and operations model is in
 [docs/operations.md](operations.md#selective-relay-opt-in).
 

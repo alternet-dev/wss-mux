@@ -355,9 +355,6 @@ def serve_hostname_fixture():
     class HostnamePeer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            if self.headers["Host"] != f"peer.invalid:{self.server.server_port}":
-                self.send_error(400)
-                return
             if self.path == "/internal/interest":
                 snapshot = (b"\xa1\x67streams\x81\xa3\x66stream\x61s"
                             b"\x68all_keys\xf4\x64keys\x81\x64room")
@@ -366,6 +363,7 @@ def serve_hostname_fixture():
                 self.end_headers()
                 self.wfile.write(snapshot)
             elif (self.path == "/internal/relay"
+                    and self.headers["Host"] == f"peer.invalid:{self.server.server_port}"
                     and b"wanted-at-pin" in body and b"unwanted-at-pin" not in body):
                 self.send_response(204)
                 self.end_headers()
