@@ -116,11 +116,17 @@ pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
 fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
     let bound = bound.to_canonical();
     let ip = ip.to_canonical();
-    if bound.is_unspecified() {
-        (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip)
-    } else {
-        ip == bound
-    }
+    ip == bound
+        || (bound.is_unspecified() && (bound.is_ipv6() || ip.is_ipv4()) && probe(ip) == Some(ip))
+}
+
+pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: SocketAddr) -> bool {
+    peer.port == listener.port()
+        && peer
+            .host
+            .trim_matches(['[', ']'])
+            .parse()
+            .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

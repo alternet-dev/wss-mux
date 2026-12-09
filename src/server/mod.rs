@@ -37,6 +37,7 @@ struct CachedPeerInterest {
     requested_streams: BTreeSet<String>,
     address: SocketAddr,
     client: reqwest::Client,
+    received_at: tokio::time::Instant,
 }
 
 impl CachedPeerInterest {
@@ -51,6 +52,7 @@ impl CachedPeerInterest {
             requested_streams: requested_streams.iter().cloned().collect(),
             address,
             client,
+            received_at: tokio::time::Instant::now(),
         }
     }
 
@@ -95,8 +97,8 @@ struct Inner {
     // Each send takes one snapshot of membership and manifest opt-ins.
     routing: watch::Sender<Arc<RelayRouting>>,
     // Latest aggregate interest for each peer URL, paired with the
-    // client bound to the address that advertised it. Missing means
-    // unknown and therefore fail-open broadcast on selective streams.
+    // client bound to the address that advertised it. Missing or expired
+    // interest falls back to broadcast on selective streams.
     peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
     // Built at startup from PeerConfig. DNS-pinned clients are created
     // during hostname refresh and live alongside their cached snapshots.
@@ -358,9 +360,13 @@ impl AppState {
     }
 
     fn peer_interest(&self, peer: &PeerUrl) -> Option<Arc<CachedPeerInterest>> {
+        let peers = &self.config().peers;
+        // Give the next refresh one request timeout after its scheduled interval.
+        let max_age = peers.dns_refresh.saturating_add(peers.relay_timeout);
         self.inner
             .peer_interests
             .get(peer)
+            .filter(|entry| entry.received_at.elapsed() < max_age)
             .map(|entry| Arc::clone(&entry))
     }
 
