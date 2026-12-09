@@ -4,6 +4,7 @@ use crate::server::AppState;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 #[cfg(test)]
 #[path = "../../../tests/server/selective_discovery.rs"]
@@ -14,20 +15,35 @@ fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
     peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)
 }
 
-/// Start discovery and outbound interest refresh for this listener. An
-/// embedder can abort the returned task when its server shuts down.
-pub fn spawn_peer_refresher(
-    state: AppState,
-    listener: std::net::SocketAddr,
-) -> Option<tokio::task::JoinHandle<()>> {
+/// Owns a peer discovery and interest refresh task. Dropping this handle
+/// aborts the task, including when the enclosing serving task is canceled.
+pub struct PeerRefresher(JoinHandle<()>);
+
+impl PeerRefresher {
+    /// Abort discovery and interest refresh.
+    pub fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for PeerRefresher {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Start discovery and outbound interest refresh for this listener.
+/// Keep the returned handle for the lifetime of the server.
+#[must_use = "dropping the peer refresher stops discovery and interest refresh"]
+pub fn spawn_peer_refresher(state: AppState, listener: SocketAddr) -> Option<PeerRefresher> {
     let peer_cfg = &state.config().peers;
     let Some(refresh_interval) = peer_refresh_interval(peer_cfg) else {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
         return None;
     };
-    if peer_cfg.static_peers.is_empty() {
+    let task = if peer_cfg.static_peers.is_empty() {
         // DNS discovery yields HTTP peers, which always receive broadcast.
-        return Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let peer_cfg = &state.config().peers;
             loop {
                 let peers = crate::peers::discover(peer_cfg, listener.port()).await;
@@ -35,20 +51,22 @@ pub fn spawn_peer_refresher(
                 state.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
             }
-        }));
-    }
-    state.set_peers(peer_cfg.static_peers.clone());
-    state.config().peer_interest_auth_token.as_ref()?;
-    let timeout = peer_cfg.relay_timeout;
-    Some(tokio::spawn(refresh_static_peers(
-        state,
-        listener,
-        refresh_interval,
-        move |peer| {
-            let peer = peer.clone();
-            async move { super::resolve_peer_addresses(&peer, timeout).await }
-        },
-    )))
+        })
+    } else {
+        state.set_peers(peer_cfg.static_peers.clone());
+        state.config().peer_interest_auth_token.as_ref()?;
+        let timeout = peer_cfg.relay_timeout;
+        tokio::spawn(refresh_static_peers(
+            state,
+            listener,
+            refresh_interval,
+            move |peer| {
+                let peer = peer.clone();
+                async move { super::resolve_peer_addresses(&peer, timeout).await }
+            },
+        ))
+    };
+    Some(PeerRefresher(task))
 }
 
 async fn refresh_static_peers<F>(
@@ -63,16 +81,7 @@ async fn refresh_static_peers<F>(
     loop {
         manifests.borrow_and_update();
         let selective = !state.relay_routing().selective_streams.is_empty();
-        if selective {
-            let peers = state.peers();
-            let addresses =
-                crate::peers::static_interest_addresses(&peers, listener, &resolve).await;
-            state.set_static_interest_addresses(addresses);
-            super::refresh_peer_interests(&state).await;
-        } else {
-            state.clear_peer_interests();
-            state.set_static_interest_addresses(Default::default());
-        }
+        super::refresh_peer_interests_with(&state, listener, &resolve).await;
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval), if selective => {}
             changed = manifests.changed() => if changed.is_err() { break; }

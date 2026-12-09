@@ -566,7 +566,7 @@ async fn interest_refresh_skips_plaintext_peers() {
     tokio::select! {
         biased;
         result = listener.accept() => panic!("interest refresh connected to an HTTP peer: {result:?}"),
-        () = refresh_peer_interests(&state) => {}
+        () = refresh_peer_interests(&state, state.config().listen_addr) => {}
     }
 }
 
@@ -576,6 +576,7 @@ async fn manual_interest_refresh_respects_disabled_relay() {
     config.peers.relay_enabled = false;
     let state = AppState::new(config);
     state.set_manifest(selective_manifest());
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     state.set_peers(vec![PeerUrl {
         scheme: Scheme::Https,
@@ -585,7 +586,7 @@ async fn manual_interest_refresh_respects_disabled_relay() {
     tokio::select! {
         biased;
         result = listener.accept() => panic!("disabled relay attempted an interest connection: {result:?}"),
-        () = refresh_peer_interests(&state) => {}
+        () = refresh_peer_interests(&state, local.local_addr().unwrap()) => {}
     }
     assert!(
         !state
@@ -610,7 +611,7 @@ async fn manual_interest_refresh_skips_its_own_listener() {
     tokio::select! {
         biased;
         result = listener.accept() => panic!("interest refresh connected to its own listener: {result:?}"),
-        () = refresh_peer_interests(&state) => {}
+        () = refresh_peer_interests(&state, local_addr) => {}
     }
     assert_eq!(state.peers().as_slice(), [local_peer]);
 }
@@ -778,7 +779,7 @@ async fn selective_relay_broadcasts_to_http_peers_after_refresh() {
     state_a.set_peers(vec![peer(addr_b)]);
 
     // B has no subscribers at refresh time. Plaintext peers remain on broadcast.
-    refresh_peer_interests(&state_a).await;
+    refresh_peer_interests(&state_a, addr_a).await;
     let mut client_b = subscribe(addr_b).await;
     assert!(
         poll_until(Duration::from_secs(2), || {

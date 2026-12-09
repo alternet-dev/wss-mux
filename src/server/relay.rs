@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use axum::http::header;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
@@ -12,15 +13,15 @@ use tokio::sync::mpsc;
 use crate::envelope::EventEnvelope;
 use crate::manifest::Manifest;
 use crate::peers::{
-    build_interest_client, resolve_fqdn, unique_peer_address, PeerUrl, Scheme,
-    StaticInterestAddress, StaticInterestAddresses,
+    build_interest_client, resolve_fqdn, static_interest_addresses, unique_peer_address, PeerUrl,
+    Scheme, StaticInterestAddress, StaticInterestAddresses,
 };
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
 use crate::server::{AppState, CachedPeerInterest, RelayRouting};
 
 mod discovery;
-pub use discovery::spawn_peer_refresher;
+pub use discovery::{spawn_peer_refresher, PeerRefresher};
 
 #[cfg(test)]
 #[path = "../../tests/server/relay_hot_path.rs"]
@@ -231,13 +232,30 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// unavailable, or non-success responses remove the cached entry so
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
-pub async fn refresh_peer_interests(state: &AppState) {
+/// Pass the bound listener address to skip interest requests to that listener.
+pub async fn refresh_peer_interests(state: &AppState, listener: SocketAddr) {
+    let timeout = state.config().peers.relay_timeout;
+    refresh_peer_interests_with(state, listener, |peer| {
+        let peer = peer.clone();
+        async move { resolve_peer_addresses(&peer, timeout).await }
+    })
+    .await;
+}
+
+async fn refresh_peer_interests_with<F>(
+    state: &AppState,
+    listener: SocketAddr,
+    resolve: impl Fn(&PeerUrl) -> F,
+) where
+    F: Future<Output = Vec<SocketAddr>>,
+{
     if !state.config().peers.relay_enabled {
         return;
     }
     let routing = state.relay_routing();
     if routing.selective_streams.is_empty() || routing.peers.is_empty() {
         state.clear_peer_interests();
+        state.set_static_interest_addresses(Default::default());
         return;
     }
     let (Some(token), Some(client)) = (
@@ -256,10 +274,12 @@ pub async fn refresh_peer_interests(state: &AppState) {
         return;
     }
     let body = Bytes::from(body);
-    let addresses = &routing.static_interest_addresses;
+    let addresses = static_interest_addresses(&routing.peers, listener, resolve).await;
+    state.set_static_interest_addresses(addresses.clone());
     let fetches = routing.peers.iter().map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
+        let addresses = &addresses;
         async move {
             let Some((address, client)) =
                 peer_interest_endpoint(state, peer, client, addresses).await
@@ -941,7 +961,7 @@ streams:
         cache_interest(&state, &peer, InterestSnapshot::default(), &["s".into()]);
         assert!(state.peer_interest(&peer).is_some());
 
-        refresh_peer_interests(&state).await;
+        refresh_peer_interests(&state, state.config().listen_addr).await;
         assert!(state.peer_interest(&peer).is_none());
         assert!(state
             .metrics()

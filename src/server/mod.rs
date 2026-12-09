@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{connect_info::IntoMakeServiceWithConnectInfo, ConnectInfo, State};
 use axum::http::StatusCode;
+use axum::middleware::AddExtension;
 use axum::routing::{get, post};
 use axum::Router;
 use dashmap::DashMap;
 use jsonwebtoken::jwk::JwkSet;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
@@ -485,19 +487,32 @@ impl AppState {
 
 /// Serve the ordinary HTTP routes. A loopback-only listener can also receive
 /// the local TLS terminator's peer-interest requests.
-pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    if listener.local_addr()?.ip().to_canonical().is_loopback() {
-        let app = routes()
-            .route("/internal/interest", post(http::relay_interest))
-            .with_state(state)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>();
-        axum::serve(listener, app).await
-    } else {
-        axum::serve(listener, build_app(state)).await
-    }
+pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()> {
+    build_server(listener, state)?.await
 }
 
-/// HTTP routes suitable for an arbitrary listener. Use [`serve`] for a
+/// The Axum server for a specific listener, with connection addresses
+/// available to its handlers.
+pub type Server = axum::serve::Serve<
+    IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
+    AddExtension<Router, ConnectInfo<SocketAddr>>,
+>;
+
+/// Prepare a server that the caller can configure with Axum's graceful
+/// shutdown hook. The interest route is mounted only for loopback binds,
+/// and the resulting server owns the listener used for that check.
+pub fn build_server(listener: TcpListener, state: AppState) -> std::io::Result<Server> {
+    let mut app = routes();
+    if listener.local_addr()?.ip().to_canonical().is_loopback() {
+        app = app.route("/internal/interest", post(http::relay_interest));
+    }
+    Ok(axum::serve(
+        listener,
+        app.with_state(state).into_make_service_with_connect_info(),
+    ))
+}
+
+/// HTTP routes suitable for an arbitrary listener. Use [`build_server`] for a
 /// loopback backend behind a same-host peer TLS terminator.
 pub fn build_app(state: AppState) -> Router {
     routes().with_state(state)
