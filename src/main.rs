@@ -69,7 +69,7 @@ fn run_validate_manifest(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match Manifest::load(path) {
+    match Manifest::load_strict(path) {
         Ok(m) => {
             let names: Vec<&str> = m.streams.iter().map(|s| s.name.as_str()).collect();
             println!(

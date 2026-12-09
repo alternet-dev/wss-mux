@@ -2,17 +2,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_ignored::Path as IgnoredPath;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
     pub streams: Vec<Stream>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Stream {
     #[serde(rename = "stream")]
     pub name: String,
@@ -72,22 +71,84 @@ pub enum ManifestError {
     ZeroMaxPayload(String),
 }
 
+#[derive(Clone, Copy)]
+enum UnknownFields {
+    Warn,
+    Reject,
+}
+
 impl Manifest {
+    /// Load a v1 manifest, warning about unknown fields for compatibility.
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
+        Self::load_with(path, UnknownFields::Warn)
+    }
+
+    /// Load a manifest for pre-flight validation, rejecting unknown fields.
+    pub fn load_strict(path: &Path) -> Result<Self, ManifestError> {
+        Self::load_with(path, UnknownFields::Reject)
+    }
+
+    fn load_with(path: &Path, unknown_fields: UnknownFields) -> Result<Self, ManifestError> {
         let content = std::fs::read_to_string(path).map_err(|source| ManifestError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_str(&content, path)
+        Self::parse(&content, path, unknown_fields)
     }
 
     pub fn from_str(content: &str, path: &Path) -> Result<Self, ManifestError> {
-        let manifest: Manifest =
-            serde_yaml::from_str(content).map_err(|source| ManifestError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        Self::parse(content, path, UnknownFields::Reject)
+    }
+
+    fn parse(
+        content: &str,
+        path: &Path,
+        unknown_fields: UnknownFields,
+    ) -> Result<Self, ManifestError> {
+        let mut ignored_fields = Vec::new();
+        let yaml = serde_yaml::Deserializer::from_str(content);
+        let manifest: Manifest = serde_ignored::deserialize(yaml, |ignored| {
+            if let IgnoredPath::Map { parent, key } = ignored {
+                let index = match parent {
+                    IgnoredPath::Seq { index, .. } => Some(*index),
+                    _ => None,
+                };
+                ignored_fields.push((key, index));
+            }
+        })
+        .map_err(|source| ManifestError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
         manifest.validate()?;
+
+        for (key, index) in ignored_fields {
+            // Resolve stream names after decoding so the `stream` key can
+            // appear anywhere in an entry.
+            let stream = index.and_then(|index| manifest.streams.get(index));
+            match unknown_fields {
+                UnknownFields::Warn => {
+                    tracing::warn!(
+                        manifest = %path.display(),
+                        key,
+                        stream = stream.map(|stream| stream.name.as_str()),
+                        "ignoring unknown manifest key"
+                    );
+                }
+                UnknownFields::Reject => {
+                    let source = match stream {
+                        Some(stream) => {
+                            format!("unknown field `{key}` in stream `{}`", stream.name)
+                        }
+                        None => format!("unknown field `{key}`"),
+                    };
+                    return Err(ManifestError::Parse {
+                        path: path.to_path_buf(),
+                        source: serde::de::Error::custom(source),
+                    });
+                }
+            }
+        }
         Ok(manifest)
     }
 
