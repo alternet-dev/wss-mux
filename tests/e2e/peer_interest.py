@@ -33,9 +33,10 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 self.send_header("Location", "/redirected")
                 self.end_headers()
                 return
-            # CBOR exact interest in messages, with deliberately unsorted keys.
-            body = (b"\xa1\x67streams\x81\xa3\x66stream\x68messages"
-                    b"\x68all_keys\xf4\x64keys\x83\x64room\x61a\x61b")
+            # Exact interest in messages with unsorted keys, broadcast opt-out in mixed.
+            body = (b"\xa1\x67streams\x82\xa3\x66stream\x68messages"
+                    b"\x68all_keys\xf4\x64keys\x83\x64room\x61a\x61b"
+                    b"\xa4\x66stream\x65mixed\x68all_keys\xf5\x64keys\x80\x69broadcast\xf5")
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -166,9 +167,11 @@ def run(binary, directory, peer, coalesce_ms, tls):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     manifest = directory / "streams.yaml"
-    stream = ("version: 1\nstreams:\n  - stream: broadcast\n    subscribe: [member]\n"
-              "  - stream: messages\n    subscribe: [member]\n")
-    manifest.write_text(stream)
+    streams = ("version: 1\nstreams:\n  - stream: broadcast\n    subscribe: [member]\n"
+               "  - stream: mixed\n    subscribe: [member]\n")
+    messages = "  - stream: messages\n    subscribe: [member]\n"
+    opt_in = "    selective_relay: true\n"
+    manifest.write_text(streams + messages)
     env = {
         "WSS_MUX_READ_AUTH_TOKEN": "test-read",
         "WSS_MUX_LISTEN_ADDR": f"127.0.0.1:{port}",
@@ -177,7 +180,7 @@ def run(binary, directory, peer, coalesce_ms, tls):
         "WSS_MUX_HANDSHAKE_SIGNING_KEY": "test-key",
         "WSS_MUX_STREAMS_MANIFEST_PATH": str(manifest),
         "WSS_MUX_PEER_CA_FILE": str(directory / "ca.pem"),
-        "WSS_MUX_PEERS": f"http://127.0.0.1:{port},https://127.0.0.1:{peer.server_port}",
+        "WSS_MUX_PEERS": f"https://127.0.0.1:{peer.server_port}",
         "WSS_MUX_PEER_DNS_REFRESH_SECS": "1",
         "WSS_MUX_RELAY_COALESCE_MS": str(coalesce_ms),
         "WSS_MUX_RELAY_COALESCE_MAX_EVENTS": "2",
@@ -185,14 +188,18 @@ def run(binary, directory, peer, coalesce_ms, tls):
     with subprocess.Popen([binary], env=env) as server:
         try:
             wait_metric(port, "wss_mux_peers_known")
-            assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
-                "broadcast startup must exclude the sender's listener"
-            )
-            manifest.write_text(stream + "    selective_relay: true\n")
+            mixed = {"stream": "mixed", "payload": "receiver-kept-broadcast"}
+            peer.relay_redirect.set()
+            try:
+                request(port, "/events", mixed)
+                assert b"receiver-kept-broadcast" in peer.relayed.get(timeout=3)
+            finally:
+                peer.relay_redirect.clear()
+            manifest.write_text(streams + opt_in + messages + opt_in)
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}')
             assert "wss_mux_peers_known 1" in request(port, "/metrics").splitlines(), (
-                "opting in messages must keep the sender's listener excluded"
+                "opting in must preserve the static peer set"
             )
             check_receiver(directory, port, tls)
             event = {"stream": "messages", "key": "missing", "payload": "unwanted"}
@@ -225,6 +232,12 @@ def run(binary, directory, peer, coalesce_ms, tls):
                 received = peer.relayed.get(timeout=3)
                 assert b"redirected-broadcast" in received and b"pinned-selective" not in received
                 assert peer.relayed.empty(), "the pinned selective POST must not follow the redirect"
+                request(port, "/events/batch", {"events": [retained, mixed]})
+                try:
+                    received = peer.relayed.get(timeout=3)
+                except queue.Empty:
+                    raise AssertionError("receiver opt-out must preserve relay redirects") from None
+                assert b"receiver-kept-broadcast" in received and b"pinned-selective" not in received
             finally:
                 peer.relay_redirect.clear()
 
@@ -233,7 +246,7 @@ def run(binary, directory, peer, coalesce_ms, tls):
             request(port, "/events", event)
             assert b"unwanted" in peer.relayed.get(timeout=3), "failed refresh should restore broadcast"
             assert not peer.followed_redirect.is_set()
-            manifest.write_text(stream)
+            manifest.write_text(streams + messages)
             server.send_signal(signal.SIGHUP)
             wait_metric(port, 'wss_mux_manifest_reloads_total{result="ok"}', 2)
             request(port, "/events", event)

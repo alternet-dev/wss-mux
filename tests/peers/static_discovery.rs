@@ -24,15 +24,28 @@ async fn static_interest_discovery_only_checks_same_port_https_hostnames() {
     );
 }
 
-#[test]
-fn specific_bind_keeps_other_listener_addresses_on_the_same_port() {
+#[tokio::test]
+async fn static_interest_discovery_distinguishes_listener_and_remote_literals() {
     let configured = parse_static_peers(
-        "127.0.0.1:8080,http://[::ffff:127.0.0.1]:8080,127.0.0.2:8080,https://localhost:8443",
+        "https://127.0.0.1:8080,https://[::ffff:127.0.0.1]:8080,https://127.0.0.2:8080,http://127.0.0.1:8080,https://localhost:8443",
     )
     .unwrap();
     let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let peers = initial_static_peers(&configured, listener);
-    assert_eq!(peers, configured[2..]);
+    let addresses = resolve_static_interest_addresses(
+        &configured,
+        listener,
+        |_| None,
+        |_| async { panic!("IP literals do not require DNS") },
+    )
+    .await;
+    assert_eq!(addresses[&configured[0]], StaticInterestAddress::Listener);
+    assert_eq!(addresses[&configured[1]], StaticInterestAddress::Listener);
+    assert_ne!(
+        addresses.get(&configured[2]),
+        Some(&StaticInterestAddress::Listener)
+    );
+    assert!(!addresses.contains_key(&configured[3]));
+    assert!(!addresses.contains_key(&configured[4]));
 }
 
 #[tokio::test]

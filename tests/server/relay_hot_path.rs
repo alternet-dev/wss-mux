@@ -80,6 +80,31 @@ fn mixed_chunk_uses_broadcast_transport_if_all_selective_events_are_rejected() {
         "broadcast must use the ordinary relay client"
     );
 
+    let mut body = Vec::new();
+    ciborium::into_writer(
+        &serde_json::json!({"streams": [
+            {"stream": "selective", "broadcast": true, "all_keys": true, "keys": []},
+            {"stream": "selective", "all_keys": false, "keys": ["unused"]}
+        ]}),
+        &mut body,
+    )
+    .unwrap();
+    state.set_peer_interest(
+        &peer,
+        Some(CachedPeerInterest::new(
+            ciborium::from_reader(body.as_slice()).unwrap(),
+            &["selective".into()],
+            "127.0.0.1:8443".parse().unwrap(),
+            state.interest_client().unwrap().clone(),
+        )),
+    );
+    let delivery = RelayChunk::new(&state, &events, &routing)
+        .filtered_delivery(&peer)
+        .unwrap();
+    assert_eq!(delivery.runs.len(), 1, "both events must use broadcast");
+    assert_eq!(delivery.runs[0].events, [&events[0], &events[1]]);
+    assert!(!delivery.runs[0].pinned);
+
     state.set_static_interest_addresses([(peer.clone(), StaticInterestAddress::Listener)].into());
     assert!(state.peer_interest(&peer).is_none());
     let routing = state.relay_routing();

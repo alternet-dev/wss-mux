@@ -564,19 +564,23 @@ async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
     let mut broadcast = sample_manifest().streams.remove(0);
     broadcast.name = "broadcast".into();
     manifest.streams.push(broadcast);
+    let mut keyless = manifest.streams[0].clone();
+    keyless.name = "keyless".into();
+    manifest.streams.push(keyless);
     state.set_manifest(manifest);
     for stream in ["chat_messages", "broadcast"] {
         state
             .registry()
             .subscribe(stream, 1, "sub".into(), Some("room-42".into()));
     }
+    state.registry().subscribe("keyless", 1, "sub".into(), None);
     let addr = spawn_server(state).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/internal/interest"))
         .header("X-Forwarded-Proto", "https")
         .bearer_auth(PEER_INTEREST_TOKEN)
         .body(cbor_batch(
-            &serde_json::json!({"streams": ["broadcast", "chat_messages", "unknown"]}),
+            &serde_json::json!({"streams": ["broadcast", "chat_messages", "keyless", "unknown"]}),
         ))
         .send()
         .await
@@ -588,12 +592,17 @@ async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
     let streams = snapshot["streams"].as_array().unwrap();
     for name in ["broadcast", "unknown"] {
         assert!(
-            streams.contains(&serde_json::json!({"stream": name, "all_keys": true, "keys": []})),
-            "expected wildcard for {name}"
+            streams.contains(&serde_json::json!({
+                "stream": name, "broadcast": true, "all_keys": true, "keys": []
+            })),
+            "expected broadcast opt-out for {name}"
         );
     }
     assert!(streams.contains(&serde_json::json!({
         "stream": "chat_messages", "all_keys": false, "keys": ["room-42"]
+    })));
+    assert!(streams.contains(&serde_json::json!({
+        "stream": "keyless", "all_keys": true, "keys": []
     })));
 }
 

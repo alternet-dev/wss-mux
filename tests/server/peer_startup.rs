@@ -45,19 +45,52 @@ async fn static_startup_without_interest_token_keeps_hostname_without_refreshing
 }
 
 #[tokio::test]
-async fn static_startup_excludes_listener_ip_from_broadcast() {
-    for token in [None, Some("interest".into())] {
+async fn static_startup_preserves_broadcast_membership_and_delivery_without_selective_relay() {
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::{spawn_relay, RelayBatch};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let app = axum::Router::new().route(
+        "/internal/relay",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                tx.send(batch).await.unwrap();
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (token, selective) in [
+        (None, false),
+        (Some("interest".into()), false),
+        (None, true),
+        (Some("interest".into()), true),
+    ] {
         let mut config = static_config();
         config.peer_interest_auth_token = token;
-        config.peers.static_peers =
-            parse_static_peers("127.0.0.1:8080,127.0.0.2:8080,127.0.0.1:8443").unwrap();
+        config.peers.static_peers = parse_static_peers(&local_addr.to_string()).unwrap();
         let state = AppState::new(config);
-        state.set_manifest(manifest(false));
-        let _refresher = spawn_peer_refresher(state.clone(), "127.0.0.1:8080".parse().unwrap());
-        assert_eq!(
-            state.peers().as_slice(),
-            &state.config().peers.static_peers[1..]
-        );
+        state.set_manifest(manifest(selective));
+        let _refresher = spawn_peer_refresher(state.clone(), local_addr);
+        assert_eq!(state.peers().as_slice(), state.config().peers.static_peers);
+        assert_eq!(state.metrics().peers_known.get(), 1);
+
+        let batch = RelayBatch {
+            events: vec![EventEnvelope {
+                stream: "s".into(),
+                key: None,
+                payload: "broadcast push".into(),
+            }],
+        };
+        spawn_relay(&state, batch.clone());
+        let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("broadcast must reach the configured static listener");
+        assert_eq!(received, Some(batch));
     }
 }
 
