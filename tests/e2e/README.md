@@ -77,7 +77,8 @@ loopback HTTPS peer. It checks that the server excludes its listener at
 broadcast startup and after enabling selective relay via SIGHUP. It checks
 delivery order for a mixed batch and confirms that broadcast events still
 follow a relay redirect when the peer rejects every selective event in the
-batch. It also verifies the return to broadcast after an interest redirect.
+batch or opts out for a stream. It also verifies the return to broadcast after
+an interest redirect.
 Both paths run with coalescing off and on. A TLS proxy queries the running
 receiver for an active SSE subscription's exact key and checks that the
 producer credential receives 401. A second SIGHUP disables selective relay

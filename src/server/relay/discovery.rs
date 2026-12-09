@@ -37,11 +37,7 @@ pub fn spawn_peer_refresher(
             }
         }));
     }
-    // IP literals can identify the listener without waiting for DNS.
-    state.set_peers(crate::peers::initial_static_peers(
-        &peer_cfg.static_peers,
-        listener,
-    ));
+    state.set_peers(peer_cfg.static_peers.clone());
     state.config().peer_interest_auth_token.as_ref()?;
     let timeout = peer_cfg.relay_timeout;
     Some(tokio::spawn(refresh_static_peers(

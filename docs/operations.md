@@ -427,13 +427,14 @@ WSS_MUX_PEER_INTEREST_AUTH_TOKEN=<separate-fleet-secret>
 For streams selected by both manifests, the receiving peer advertises
 aggregate local interest as all keys or a set of exact keys. Advertisements carry
 no connection IDs, subscription IDs, subscriber identities, or counts.
-Streams outside the receiver’s opt-in always advertise all keys.
+Streams outside the receiver's opt-in advertise `broadcast: true` and keep
+using the ordinary relay client, including its redirect policy.
 A keyless subscription, more than 4,096 distinct keys on a stream, or a
 key set that would exceed the remaining 1 MiB response budget produces
 a wildcard for that stream.
 
 In a static fleet with active selective relay, each refresh round checks
-same-port HTTPS hostnames, then fetches interest from eligible HTTPS peers.
+same-port HTTPS addresses, then fetches interest from eligible HTTPS peers.
 The round reuses each same-port lookup to identify the listener and to pin
 HTTPS interest requests. The worker waits for those requests to complete before
 sleeping for `WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). Slow DNS
@@ -477,13 +478,12 @@ explicitly.
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-List the other instances on each node. The server excludes IP literals
-that point at its listener before publishing the peer set.
-`wss_mux_peers_known` counts the published URLs, including configured
-hostnames. Broadcast events and HTTP peers use the relay client's normal DNS
-resolution on delivery. With active selective relay, a same-port HTTPS
-hostname whose resolved addresses all point at the listener is excluded
-only for selective events, until a later refresh updates its address.
+List only the other instances on each node. The server publishes every
+configured static peer and counts it in `wss_mux_peers_known`, even if it
+points to the listener. Broadcast events and HTTP peers use the relay client's
+normal DNS resolution on delivery. With active selective relay, interest
+discovery skips same-port HTTPS peers that point only at the listener for
+selective delivery. This check never changes the published peer set.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

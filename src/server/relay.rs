@@ -62,12 +62,14 @@ pub(super) struct InterestRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StreamInterest {
     stream: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
     all_keys: bool,
     keys: Vec<String>,
 }
 
 /// Aggregate, identity-free subscription interest advertised by one
-/// peer. An absent stream means that peer has no matching subscriber.
+/// peer. An absent requested stream means that peer has no matching subscriber.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InterestSnapshot {
     streams: Vec<StreamInterest>,
@@ -81,18 +83,19 @@ impl InterestSnapshot {
     ) -> Option<Self> {
         let requested: std::collections::BTreeSet<_> = requested.iter().collect();
         // Reserve the response envelope (16 bytes) and space for each
-        // stream map, field names, boolean, and CBOR headers (32 bytes
+        // stream map, field names, booleans, and CBOR headers (43 bytes
         // beyond the stream name). Every requested stream can then
-        // advertise a wildcard even if earlier streams used the key budget.
+        // advertise a wildcard or opt out even if earlier streams used the key budget.
         let mut key_bytes = requested
             .iter()
             .try_fold(MAX_INTEREST_RESPONSE_BYTES - 16, |remaining, stream| {
-                remaining.checked_sub(32)?.checked_sub(stream.len())
+                remaining.checked_sub(43)?.checked_sub(stream.len())
             })?;
         let streams = requested
             .into_iter()
             .filter_map(|stream| {
-                if manifest.stream(stream).is_some_and(|s| s.selective_relay) {
+                let broadcast = !manifest.stream(stream).is_some_and(|s| s.selective_relay);
+                if !broadcast {
                     let interest =
                         registry.interest(stream, MAX_INTEREST_KEYS_PER_STREAM, key_bytes)?;
                     // A text item within the response limit has at most
@@ -102,6 +105,7 @@ impl InterestSnapshot {
                         key_bytes = remaining;
                         return Some(StreamInterest {
                             stream: stream.clone(),
+                            broadcast,
                             all_keys: interest.all_keys,
                             keys: interest.keys,
                         });
@@ -109,6 +113,7 @@ impl InterestSnapshot {
                 }
                 Some(StreamInterest {
                     stream: stream.clone(),
+                    broadcast,
                     all_keys: true,
                     keys: Vec::new(),
                 })
@@ -139,10 +144,12 @@ impl InterestSnapshot {
                 .entry(interest.stream.clone())
                 .or_insert_with(|| StreamInterest {
                     stream: interest.stream.clone(),
+                    broadcast: false,
                     all_keys: false,
                     keys: Vec::new(),
                 });
-            if interest.all_keys {
+            if interest.broadcast || interest.all_keys {
+                entry.broadcast |= interest.broadcast;
                 entry.all_keys = true;
                 entry.keys.clear();
             } else if !entry.all_keys {
@@ -160,17 +167,27 @@ impl InterestSnapshot {
         }
     }
 
-    pub(super) fn wants(&self, event: &EventEnvelope) -> bool {
-        self.streams.iter().any(|interest| {
-            interest.stream == event.stream
-                && (interest.all_keys
-                    || event.key.as_ref().is_some_and(|key| {
-                        interest
-                            .keys
-                            .binary_search_by(|candidate| candidate.as_str().cmp(key.as_str()))
-                            .is_ok()
-                    }))
-        })
+    /// `None` means the receiver opted out and wants ordinary broadcast.
+    pub(super) fn wants(&self, event: &EventEnvelope) -> Option<bool> {
+        let Some(interest) = self
+            .streams
+            .iter()
+            .find(|interest| interest.stream == event.stream)
+        else {
+            return Some(false);
+        };
+        if interest.broadcast {
+            return None;
+        }
+        Some(
+            interest.all_keys
+                || event.key.as_ref().is_some_and(|key| {
+                    interest
+                        .keys
+                        .binary_search_by(|candidate| candidate.as_str().cmp(key.as_str()))
+                        .is_ok()
+                }),
+        )
     }
 }
 
@@ -301,7 +318,8 @@ async fn peer_interest_endpoint(
     let url = reqwest::Url::parse(&peer.base()).ok()?;
     let host = url.host_str()?;
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return Some((SocketAddr::new(ip, peer.port), ip_client.clone()));
+        return (discovered.get(peer) != Some(&StaticInterestAddress::Listener))
+            .then(|| (SocketAddr::new(ip, peer.port), ip_client.clone()));
     }
 
     let cfg = &state.config().peers;
@@ -757,11 +775,13 @@ mod tests {
             streams: vec![
                 StreamInterest {
                     stream: "all".into(),
+                    broadcast: false,
                     all_keys: true,
                     keys: vec![],
                 },
                 StreamInterest {
                     stream: "keyed".into(),
+                    broadcast: false,
                     all_keys: false,
                     keys: vec!["a".into(), "b".into()],
                 },
@@ -772,12 +792,12 @@ mod tests {
             key: key.map(str::to_string),
             payload: serde_json::json!({}),
         };
-        assert!(snapshot.wants(&event("all", None)));
-        assert!(snapshot.wants(&event("all", Some("anything"))));
-        assert!(snapshot.wants(&event("keyed", Some("b"))));
-        assert!(!snapshot.wants(&event("keyed", Some("c"))));
-        assert!(!snapshot.wants(&event("keyed", None)));
-        assert!(!snapshot.wants(&event("missing", Some("a"))));
+        assert_eq!(snapshot.wants(&event("all", None)), Some(true));
+        assert_eq!(snapshot.wants(&event("all", Some("anything"))), Some(true));
+        assert_eq!(snapshot.wants(&event("keyed", Some("b"))), Some(true));
+        assert_eq!(snapshot.wants(&event("keyed", Some("c"))), Some(false));
+        assert_eq!(snapshot.wants(&event("keyed", None)), Some(false));
+        assert_eq!(snapshot.wants(&event("missing", Some("a"))), Some(false));
     }
 
     #[test]
@@ -785,6 +805,7 @@ mod tests {
         let snapshot = InterestSnapshot {
             streams: vec![StreamInterest {
                 stream: "s".into(),
+                broadcast: false,
                 all_keys: false,
                 keys: (0..=MAX_INTEREST_KEYS_PER_STREAM)
                     .map(|i| format!("key-{i}"))
@@ -853,6 +874,7 @@ streams:
             InterestSnapshot {
                 streams: vec![StreamInterest {
                     stream: "s".into(),
+                    broadcast: false,
                     all_keys: false,
                     keys: vec!["z".into(), "a".into(), "b".into()],
                 }],

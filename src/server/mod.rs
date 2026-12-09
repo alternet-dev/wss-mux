@@ -52,12 +52,13 @@ impl CachedPeerInterest {
         }
     }
 
-    /// `None` means the last refresh did not ask about this stream, so
-    /// selective relay must fail open rather than infer no interest.
+    /// `None` means the stream was outside the request or the receiver
+    /// opted out, so use ordinary broadcast rather than selective routing.
     fn wants(&self, event: &EventEnvelope) -> Option<bool> {
-        self.requested_streams
-            .contains(&event.stream)
-            .then(|| self.snapshot.wants(event))
+        if !self.requested_streams.contains(&event.stream) {
+            return None;
+        }
+        self.snapshot.wants(event)
     }
 }
 

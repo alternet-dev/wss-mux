@@ -400,13 +400,14 @@ interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
 trimming whitespace for the comparison. The sender uses the same direct
 HTTPS address for the advertisement and the relay of events selected by that
 advertisement. DNS hostnames still supply the TLS identity. Both requests
-ignore redirects. Broadcast events and events outside a snapshot's scope
-use the ordinary relay client's redirect policy. A batch with both kinds
-of delivery is split into consecutive POSTs to preserve event order.
-A static HTTPS hostname on the listener's port whose addresses all match
-the listener is excluded for selective events. HTTP peers and other HTTPS
-hostnames with zero or multiple resolved addresses receive unconditional
-broadcast. The receiving TLS proxy forwards the request
+ignore redirects. Broadcast events, events outside a snapshot's scope, and
+events for which the receiver opted out use the ordinary relay client's
+redirect policy. A batch with both kinds of delivery is split into consecutive
+POSTs to preserve event order. During interest discovery, a static HTTPS peer
+on the listener's port whose IP literal or resolved addresses all point at the
+listener is excluded for selective events, not for broadcast. HTTP peers and
+other HTTPS hostnames with zero or multiple resolved addresses receive
+unconditional broadcast. The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
 blank interest token yields 503 and senders broadcast.
@@ -414,7 +415,7 @@ blank interest token yields 503 and senders broadcast.
 Request:
 
 ```text
-{ "streams": ["chat_messages", "tenant_events"] }
+{ "streams": ["chat_messages", "tenant_events", "activity"] }
 ```
 
 Response:
@@ -427,7 +428,8 @@ Response:
       "stream": "tenant_events",
       "all_keys": false,
       "keys": ["tenant-1", "tenant-2"]
-    }
+    },
+    { "stream": "activity", "broadcast": true, "all_keys": true, "keys": [] }
   ]
 }
 ```
@@ -435,14 +437,15 @@ Response:
 For a stream included in the request, an omitted entry has no local
 subscribers. A sender treats a stream outside its most recent request as
 unknown and relays to that peer. For requested streams outside its own
-manifest opt-in, the responder returns `all_keys: true` and empty `keys`
-regardless of local subscriptions. A receiver without a loaded manifest
-returns 503. These rules keep mixed manifests on broadcast
-without disclosing demand. A keyless subscription also admits every event
-on a selective stream. For an exact-key advertisement, an event is wanted
-only when its key appears in `keys`; a keyless event is not wanted by
-key-specific subscriptions. Advertisements contain no connection IDs,
-subscriber identities, or subscription counts.
+manifest opt-in, the responder returns `broadcast: true`, `all_keys: true`,
+and empty `keys` regardless of local subscriptions. The `broadcast` flag takes
+precedence over interest and keeps mixed manifests on ordinary broadcast
+without disclosing demand. A receiver without a loaded manifest returns 503.
+When `broadcast` is absent or `false`, `all_keys: true` is a selective
+wildcard, such as one from a keyless subscription. For an exact-key
+advertisement, an event is wanted only when its key appears in `keys`; a
+keyless event is not wanted by key-specific subscriptions. Advertisements
+contain no connection IDs, subscriber identities, or subscription counts.
 
 The responder caps the CBOR response at 1 MiB and each key set at 4,096
 distinct keys. If a stream's exact keys exceed either budget, its

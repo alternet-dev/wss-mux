@@ -113,22 +113,6 @@ pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
     .await
 }
 
-/// Keep hostnames eligible until discovery resolves them. An IP literal
-/// can identify the listener before the asynchronous lookup starts.
-pub(crate) fn initial_static_peers(configured: &[PeerUrl], listener: SocketAddr) -> Vec<PeerUrl> {
-    configured
-        .iter()
-        .filter(|peer| {
-            peer.port != listener.port()
-                || !peer
-                    .host
-                    .parse()
-                    .is_ok_and(|ip| is_listener_ip(listener.ip(), ip, &os_source_ip))
-        })
-        .cloned()
-        .collect()
-}
-
 fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
     let bound = bound.to_canonical();
     let ip = ip.to_canonical();
@@ -148,7 +132,7 @@ pub(crate) enum StaticInterestAddress {
 
 pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress>;
 
-/// Resolve same-port HTTPS hostnames once for listener detection and pinning.
+/// Check same-port HTTPS peers for listener detection and resolve hostnames once for pinning.
 /// Broadcast and HTTP delivery use the configured membership and normal DNS.
 pub(crate) async fn static_interest_addresses<'a, F>(
     configured: &'a [PeerUrl],
@@ -171,11 +155,16 @@ where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
     let mut interest_addresses = HashMap::new();
-    for peer in configured.iter().filter(|peer| {
-        peer.scheme == Scheme::Https
-            && peer.port == listener.port()
-            && peer.host.parse::<IpAddr>().is_err()
-    }) {
+    for peer in configured
+        .iter()
+        .filter(|peer| peer.scheme == Scheme::Https && peer.port == listener.port())
+    {
+        if let Ok(ip) = peer.host.parse() {
+            if is_listener_ip(listener.ip(), ip, &probe) {
+                interest_addresses.insert(peer.clone(), StaticInterestAddress::Listener);
+            }
+            continue;
+        }
         let addresses = resolve(peer).await;
         let result = if !addresses.is_empty()
             && addresses

@@ -614,13 +614,13 @@ if let Some(task) = worker {
 result?;
 ```
 
-For a fixed fleet the worker publishes peers immediately and excludes IP
-literals that point at the listener. With an interest token and a selective
-stream, the worker checks same-port HTTPS hostnames each round. If all
-resolved addresses point at the listener, it skips the interest request and
-omits selective events for that hostname. Other lookup results are reused
-for HTTPS interest requests. Broadcast events and HTTP peers use the
-configured hostnames and the relay client's normal DNS resolution.
+For a fixed fleet the worker publishes all configured peers immediately.
+With an interest token and a selective stream, it checks same-port HTTPS
+peers each round. If an IP literal or all of a hostname's resolved addresses
+point at the listener, it skips the interest request and omits selective
+events for that peer. Other lookup results are reused for HTTPS interest
+requests. Broadcast events and HTTP peers use the configured membership
+and the relay client's normal DNS resolution.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run
