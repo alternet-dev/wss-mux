@@ -30,9 +30,15 @@ the example streams manifest from the checkout.
 
 ## Retry a Homebrew update
 
-Rerun the `homebrew-tap` job if the formula update fails after publication.
-The job checks the current tap version each time it runs. It logs a skip
-for tags outside `vMAJOR.MINOR.PATCH` and for versions at or below the
-current formula. It also skips if `Formula/wss-mux.rb` is missing from the
-tap. When the tag qualifies, the job uses that release's current Linux
-checksums to render the formula.
+If the formula update fails after publication, rerun the `homebrew-tap` job
+only if the original run includes the **Check formula version** step. GitHub
+Actions reruns use the original workflow revision, not the current default
+branch. Do not rerun a Homebrew job from before the version check was added:
+it can overwrite a newer formula or recreate a removed one. Wait for the
+next qualifying stable release instead.
+
+Runs with the version check log a skip for non-stable tags, tags at or below
+the current version, and a missing `Formula/wss-mux.rb`. If the formula is
+present but its version is unreadable or its version declarations conflict,
+the job fails without writing to the tap. When the tag qualifies, the job
+uses the release's Linux checksums to render the formula.
