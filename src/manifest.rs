@@ -5,41 +5,55 @@ use serde::Deserialize;
 use serde_ignored::Path as IgnoredPath;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct Manifest {
-    pub version: u32,
-    pub streams: Vec<Stream>,
+// Both decoders share the same field names, types, and defaults.
+macro_rules! manifest_schema {
+    ($(#[$attr:meta])* $vis:vis $manifest:ident, $stream:ident) => {
+        #[derive(Deserialize)]
+        $(#[$attr])*
+        $vis struct $manifest {
+            $vis version: u32,
+            $vis streams: Vec<$stream>,
+        }
+
+        #[derive(Deserialize)]
+        $(#[$attr])*
+        $vis struct $stream {
+            #[serde(rename = "stream")]
+            $vis name: String,
+            /// Principals admitted to the `subscribe` action on this stream.
+            /// Matching rules: exact match, trailing-`*` prefix, or the bare
+            /// `*` (which admits any authenticated connection).
+            $vis subscribe: Vec<String>,
+            /// Principals admitted to the WS `publish` action on this stream.
+            /// Default empty ⇒ no one may WS-publish here (explicit opt-in
+            /// per stream). HTTP `POST /events` is unaffected — it uses the
+            /// shared `WSS_MUX_PUSH_AUTH_TOKEN`, not principal audience.
+            /// Same matching rules as `subscribe`.
+            #[serde(default)]
+            $vis publish: Vec<String>,
+            /// Optional per-stream payload cap, measured as the length of the
+            /// JSON serialization of the event payload (stable regardless of
+            /// the producer/relay wire codec). Absent ⇒ no cap. A push whose
+            /// payload exceeds it is rejected; in a batch, one oversized event
+            /// rejects the whole batch. The same cap applies to WS publish.
+            #[serde(default)]
+            $vis max_payload_bytes: Option<u64>,
+            /// Optional per-stream send-queue depth override. Absent ⇒ the
+            /// global `WSS_MUX_QUEUE_DEPTH`. This is the max in-flight frames
+            /// for a single subscription on this stream before that
+            /// subscription overflows (and is dropped on its own).
+            #[serde(default)]
+            $vis queue_depth: Option<usize>,
+        }
+    };
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct Stream {
-    #[serde(rename = "stream")]
-    pub name: String,
-    /// Principals admitted to the `subscribe` action on this stream.
-    /// Matching rules: exact match, trailing-`*` prefix, or the bare
-    /// `*` (which admits any authenticated connection).
-    pub subscribe: Vec<String>,
-    /// Principals admitted to the WS `publish` action on this stream.
-    /// Default empty ⇒ no one may WS-publish here (explicit opt-in
-    /// per stream). HTTP `POST /events` is unaffected — it uses the
-    /// shared `WSS_MUX_PUSH_AUTH_TOKEN`, not principal audience.
-    /// Same matching rules as `subscribe`.
-    #[serde(default)]
-    pub publish: Vec<String>,
-    /// Optional per-stream payload cap, measured as the length of the
-    /// JSON serialization of the event payload (stable regardless of
-    /// the producer/relay wire codec). Absent ⇒ no cap. A push whose
-    /// payload exceeds it is rejected; in a batch, one oversized event
-    /// rejects the whole batch. The same cap applies to WS publish.
-    #[serde(default)]
-    pub max_payload_bytes: Option<u64>,
-    /// Optional per-stream send-queue depth override. Absent ⇒ the
-    /// global `WSS_MUX_QUEUE_DEPTH`. This is the max in-flight frames
-    /// for a single subscription on this stream before that
-    /// subscription overflows (and is dropped on its own).
-    #[serde(default)]
-    pub queue_depth: Option<usize>,
-}
+manifest_schema!(
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub Manifest, Stream
+);
+manifest_schema!(LoadManifest, LoadStream);
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -71,43 +85,40 @@ pub enum ManifestError {
     ZeroMaxPayload(String),
 }
 
-#[derive(Clone, Copy)]
-enum UnknownFields {
-    Warn,
-    Reject,
-}
-
 impl Manifest {
     /// Load a v1 manifest, warning about unknown fields for compatibility.
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
-        Self::load_with(path, UnknownFields::Warn)
+        let content = Self::read(path)?;
+        Self::parse_compatible(&content, path)
     }
 
     /// Load a manifest for pre-flight validation, rejecting unknown fields.
     pub fn load_strict(path: &Path) -> Result<Self, ManifestError> {
-        Self::load_with(path, UnknownFields::Reject)
+        let content = Self::read(path)?;
+        Self::from_str(&content, path)
     }
 
-    fn load_with(path: &Path, unknown_fields: UnknownFields) -> Result<Self, ManifestError> {
-        let content = std::fs::read_to_string(path).map_err(|source| ManifestError::Read {
+    fn read(path: &Path) -> Result<String, ManifestError> {
+        std::fs::read_to_string(path).map_err(|source| ManifestError::Read {
             path: path.to_path_buf(),
             source,
-        })?;
-        Self::parse(&content, path, unknown_fields)
+        })
     }
 
     pub fn from_str(content: &str, path: &Path) -> Result<Self, ManifestError> {
-        Self::parse(content, path, UnknownFields::Reject)
+        let manifest: Self =
+            serde_yaml::from_str(content).map_err(|source| ManifestError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        manifest.validate()?;
+        Ok(manifest)
     }
 
-    fn parse(
-        content: &str,
-        path: &Path,
-        unknown_fields: UnknownFields,
-    ) -> Result<Self, ManifestError> {
+    fn parse_compatible(content: &str, path: &Path) -> Result<Self, ManifestError> {
         let mut ignored_fields = Vec::new();
         let yaml = serde_yaml::Deserializer::from_str(content);
-        let manifest: Manifest = serde_ignored::deserialize(yaml, |ignored| {
+        let loaded: LoadManifest = serde_ignored::deserialize(yaml, |ignored| {
             if let IgnoredPath::Map { parent, key } = ignored {
                 let index = match parent {
                     IgnoredPath::Seq { index, .. } => Some(*index),
@@ -120,34 +131,32 @@ impl Manifest {
             path: path.to_path_buf(),
             source,
         })?;
+        let manifest = Self {
+            version: loaded.version,
+            streams: loaded
+                .streams
+                .into_iter()
+                .map(|stream| Stream {
+                    name: stream.name,
+                    subscribe: stream.subscribe,
+                    publish: stream.publish,
+                    max_payload_bytes: stream.max_payload_bytes,
+                    queue_depth: stream.queue_depth,
+                })
+                .collect(),
+        };
         manifest.validate()?;
 
         for (key, index) in ignored_fields {
             // Resolve stream names after decoding so the `stream` key can
             // appear anywhere in an entry.
             let stream = index.and_then(|index| manifest.streams.get(index));
-            match unknown_fields {
-                UnknownFields::Warn => {
-                    tracing::warn!(
-                        manifest = %path.display(),
-                        key,
-                        stream = stream.map(|stream| stream.name.as_str()),
-                        "ignoring unknown manifest key"
-                    );
-                }
-                UnknownFields::Reject => {
-                    let source = match stream {
-                        Some(stream) => {
-                            format!("unknown field `{key}` in stream `{}`", stream.name)
-                        }
-                        None => format!("unknown field `{key}`"),
-                    };
-                    return Err(ManifestError::Parse {
-                        path: path.to_path_buf(),
-                        source: serde::de::Error::custom(source),
-                    });
-                }
-            }
+            tracing::warn!(
+                manifest = %path.display(),
+                key,
+                stream = stream.map(|stream| stream.name.as_str()),
+                "ignoring unknown manifest key"
+            );
         }
         Ok(manifest)
     }
