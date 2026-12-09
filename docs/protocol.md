@@ -404,11 +404,11 @@ ignore redirects. Broadcast events, events outside a snapshot's scope, and
 events for which the receiver opted out use the ordinary relay client's
 redirect policy. A batch with both kinds of delivery is split into consecutive
 POSTs to preserve event order. At fixed-fleet startup, relay membership
-excludes static IP entries that match the bound listener. During interest
-discovery, a same-port HTTPS hostname whose resolved addresses all point at
-the listener is ineligible for interest requests. That hostname uses ordinary
-relay, which resolves it at delivery time. HTTP peers and HTTPS hostnames
-with zero or multiple resolved addresses also receive unconditional broadcast.
+uses the full configured peer list. Interest discovery skips HTTPS IP literals
+that match the listener and same-port HTTPS hostnames that resolve only to
+the listener. Those entries use ordinary relay, which resolves hostnames at
+delivery time. HTTP peers and HTTPS hostnames with zero or multiple resolved
+addresses also receive unconditional broadcast.
 The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
