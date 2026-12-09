@@ -219,6 +219,12 @@ def run(binary, directory, peer, coalesce_ms, tls):
                 request(port, "/events/batch", {"events": [event, broadcast]})
                 received = peer.relayed.get(timeout=3)
                 assert b"redirected-broadcast" in received and b"unwanted" not in received
+                retained = {"stream": "messages", "key": "room",
+                            "payload": "pinned-selective"}
+                request(port, "/events/batch", {"events": [retained, broadcast]})
+                received = peer.relayed.get(timeout=3)
+                assert b"redirected-broadcast" in received and b"pinned-selective" not in received
+                assert peer.relayed.empty(), "the pinned selective POST must not follow the redirect"
             finally:
                 peer.relay_redirect.clear()
 

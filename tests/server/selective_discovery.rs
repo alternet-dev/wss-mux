@@ -30,6 +30,67 @@ fn opt_in_stream(state: &AppState) {
     );
 }
 
+#[tokio::test]
+async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
+    use crate::envelope::EventEnvelope;
+    use crate::server::relay::{spawn_relay, RelayBatch};
+    use axum::{body::Bytes, routing::post, Router};
+
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = remote.local_addr().unwrap();
+    let listener = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let peer = parse_peer_url(&format!("http://localhost:{}", address.port())).unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    state.set_peers(vec![peer]);
+    state.set_manifest(
+        Manifest::from_str(
+            "version: 1\nstreams:\n  - {stream: s, subscribe: [member], selective_relay: true}\n  - {stream: broadcast, subscribe: [member]}\n",
+            std::path::Path::new("test.yaml"),
+        )
+        .unwrap(),
+    );
+    let worker = tokio::spawn(refresh_static_peers(
+        state.clone(),
+        listener,
+        Duration::from_secs(60),
+        move |_| ready(vec![listener]),
+    ));
+    // Finish the interest discovery round with a stale answer for this hostname.
+    tokio::task::yield_now().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/internal/relay",
+        post(move |body: Bytes| async move {
+            tx.send(ciborium::from_reader::<RelayBatch, _>(body.as_ref()).unwrap())
+                .unwrap();
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(remote, app).await.unwrap() });
+    let events = ["broadcast", "s"]
+        .map(|stream| EventEnvelope {
+            stream: stream.into(),
+            key: None,
+            payload: serde_json::Value::Null,
+        })
+        .to_vec();
+    // The relay client's normal resolver can already reach the remote HTTP peer.
+    spawn_relay(
+        &state,
+        RelayBatch {
+            events: events.clone(),
+        },
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("ordinary HTTP relay should reach the peer before the next refresh")
+        .unwrap();
+    assert_eq!(delivered.events, events);
+    worker.abort();
+    server.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn active_refresh_rechecks_a_hostname_that_previously_resolved_to_self() {
     let peer = parse_peer_url("http://rotating.test:8080").unwrap();
