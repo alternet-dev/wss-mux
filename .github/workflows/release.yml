@@ -392,9 +392,10 @@ jobs:
 
               arguments = arguments&.first == :args_add_block ? arguments[1] : []
               value = literal_string(arguments[0])
-              if name == "version"
+              # An unreadable URL can hide a newer version on another platform.
+              if name == "version" || value.nil?
                 versions << value
-              elsif (release = release_url.match(value.to_s))
+              elsif (release = release_url.match(value))
                 versions << release[1]
               elsif value == "#{repository_url}.git"
                 options = arguments[1]

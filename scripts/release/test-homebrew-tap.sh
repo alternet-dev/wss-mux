@@ -231,7 +231,7 @@ grep -Fq 'Skipping Homebrew update for v1.9.9: tap already has v1.10.0.' skip-lo
 
 expect_invalid_formula() {
   : > "$GITHUB_OUTPUT"
-  if (cd tap && REF_NAME=v2.0.0 bash "$tmp/version.sh") > version-log 2>&1; then
+  if (cd tap && REF_NAME=${2:-v2.0.0} bash "$tmp/version.sh") > version-log 2>&1; then
     echo "Expected the version check to fail for $1" >&2
     exit 1
   fi
@@ -266,6 +266,19 @@ class WssMux < Formula
 end
 FORMULA
 expect_invalid_formula 'conflicting release versions'
+
+cat > tap/Formula/wss-mux.rb <<'FORMULA'
+class WssMux < Formula
+  on_macos do
+    release = "v1.10.0"
+    url "https://github.com/alternet-dev/wss-mux/releases/download/#{release}/wss-mux.tar.gz"
+  end
+  on_linux do
+    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
+  end
+end
+FORMULA
+expect_invalid_formula 'an interpolated macOS release URL' v1.9.9
 
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
