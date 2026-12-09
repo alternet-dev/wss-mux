@@ -1,5 +1,5 @@
 use crate::config::PeerConfig;
-use crate::peers::{resolve_fqdn, PeerUrl};
+use crate::peers::PeerUrl;
 use crate::server::AppState;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -20,41 +20,40 @@ pub fn spawn_peer_refresher(
     state: AppState,
     listener: std::net::SocketAddr,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let peer_cfg = state.config().peers.clone();
-    let Some(refresh_interval) = peer_refresh_interval(&peer_cfg) else {
+    let peer_cfg = &state.config().peers;
+    let Some(refresh_interval) = peer_refresh_interval(peer_cfg) else {
         tracing::info!("peer relay disabled (WSS_MUX_PEER_RELAY=off)");
         return None;
     };
     if peer_cfg.static_peers.is_empty() {
         // DNS discovery yields HTTP peers, which always receive broadcast.
         return Some(tokio::spawn(async move {
+            let peer_cfg = &state.config().peers;
             loop {
-                let peers = crate::peers::discover(&peer_cfg, listener.port()).await;
+                let peers = crate::peers::discover(peer_cfg, listener.port()).await;
                 tracing::debug!(peers = peers.len(), "peer set refreshed");
                 state.set_peers(peers);
                 tokio::time::sleep(refresh_interval).await;
             }
         }));
     }
-    if state.config().peer_interest_auth_token.is_none() {
-        state.set_peers(peer_cfg.static_peers);
+    // IP literals can identify the listener without waiting for DNS.
+    let peers = crate::peers::initial_static_peers(&peer_cfg.static_peers, listener);
+    let check_hostnames = peers
+        .iter()
+        .any(|peer| peer.port == listener.port() && peer.host.parse::<std::net::IpAddr>().is_err());
+    state.set_peers(peers);
+    if !check_hostnames && state.config().peer_interest_auth_token.is_none() {
         return None;
     }
-    // Publish membership before yielding to DNS. Selective events can
-    // reach any configured destination that has not been identified as
-    // the listener.
-    let eligible = crate::peers::initial_static_peers(&peer_cfg.static_peers, listener);
-    state.set_relay_peers(
-        peer_cfg.static_peers.clone(),
-        Some(eligible.into_iter().collect()),
-    );
+    let timeout = peer_cfg.relay_timeout;
     Some(tokio::spawn(refresh_static_peers(
         state,
         listener,
         refresh_interval,
-        |peer| {
-            let (host, port) = (peer.host.clone(), peer.port);
-            async move { resolve_fqdn(&host, port).await }
+        move |peer| {
+            let peer = peer.clone();
+            async move { super::resolve_peer_addresses(&peer, timeout).await }
         },
     )))
 }
@@ -68,19 +67,30 @@ async fn refresh_static_peers<F>(
     F: Future<Output = Vec<SocketAddr>>,
 {
     let mut manifests = state.subscribe_manifest();
+    let has_interest_token = state.config().peer_interest_auth_token.is_some();
+    let mut initial = true;
     loop {
         manifests.borrow_and_update();
-        let selective = !state.relay_routing().selective_streams.is_empty();
-        if selective {
-            let eligible = crate::peers::static_peers_for_listener(
+        let selective = has_interest_token && !state.relay_routing().selective_streams.is_empty();
+        if initial || selective {
+            let (peers, addresses) = crate::peers::static_peers_for_listener(
                 &state.config().peers.static_peers,
                 listener,
                 &resolve,
             )
             .await;
-            state.set_selective_peers(eligible);
+            state.set_peers(peers);
+            initial = false;
+            if selective {
+                super::refresh_peer_interests_with(&state, &addresses).await;
+            }
         }
-        super::refresh_peer_interests(&state).await;
+        if !selective {
+            state.clear_peer_interests();
+        }
+        if !has_interest_token {
+            return;
+        }
         tokio::select! {
             _ = tokio::time::sleep(refresh_interval), if selective => {}
             changed = manifests.changed() => if changed.is_err() { break; }

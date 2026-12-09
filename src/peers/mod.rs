@@ -10,7 +10,7 @@
 //!
 //! Sources, in priority order:
 //! 1. `WSS_MUX_PEER_RELAY=off` — relay disabled entirely.
-//! 2. static `WSS_MUX_PEERS` CSV — a fixed fleet, no DNS polling.
+//! 2. static `WSS_MUX_PEERS` CSV — a fixed list of peer URLs.
 //! 3. `WSS_MUX_PEER_DNS` — an explicit FQDN, resolved on the refresh
 //!    interval.
 //! 4. composed `{service}.{namespace}.svc.{cluster_domain}` — the
@@ -38,6 +38,7 @@ pub use discovery::{
 };
 pub use url::{parse_peer_url, parse_static_peers, PeerUrl, PeerUrlError, Scheme};
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::config::PeerConfig;
@@ -138,47 +139,63 @@ fn is_listener_ip(bound: IpAddr, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<I
     }
 }
 
-/// Look up same-port static hostnames before selecting peers for interest
-/// refresh and selective deliveries.
+/// An entry of `None` means the lookup yielded no single address. A
+/// peer absent from the map had no hostname lookup during discovery.
+pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, Option<SocketAddr>>;
+
+/// Check same-port static peers against the listener and keep the
+/// address results needed for HTTPS interest requests.
 pub(crate) async fn static_peers_for_listener<'a, F>(
     configured: &'a [PeerUrl],
     listener: SocketAddr,
     resolve: impl Fn(&'a PeerUrl) -> F,
-) -> Vec<PeerUrl>
+) -> (Vec<PeerUrl>, StaticInterestAddresses)
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
-    exclude_static_self(configured, listener, os_source_ip, resolve).await
+    inspect_static_peers(configured, listener, os_source_ip, resolve).await
 }
 
-async fn exclude_static_self<'a, F>(
+async fn inspect_static_peers<'a, F>(
     configured: &'a [PeerUrl],
     listener: SocketAddr,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
     resolve: impl Fn(&'a PeerUrl) -> F,
-) -> Vec<PeerUrl>
+) -> (Vec<PeerUrl>, StaticInterestAddresses)
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
     let is_self = |ip| is_listener_ip(listener.ip(), ip, &probe);
     let mut peers = Vec::new();
+    let mut interest_addresses = HashMap::new();
     for peer in configured {
         if peer.port == listener.port() {
-            let local = match peer.host.parse::<IpAddr>() {
-                Ok(ip) => is_self(ip),
+            match peer.host.parse::<IpAddr>() {
+                Ok(ip) if is_self(ip) => continue,
                 Err(_) => {
                     let addresses = resolve(peer).await;
-                    !addresses.is_empty() && addresses.iter().all(|addr| is_self(addr.ip()))
+                    if !addresses.is_empty() && addresses.iter().all(|addr| is_self(addr.ip())) {
+                        continue;
+                    }
+                    if peer.scheme == Scheme::Https {
+                        interest_addresses.insert(peer.clone(), unique_peer_address(&addresses));
+                    }
                 }
-            };
-            if local {
-                continue;
+                Ok(_) => {}
             }
         }
         // Preserve the configured hostname for TLS.
         peers.push(peer.clone());
     }
-    peers
+    (peers, interest_addresses)
+}
+
+pub(crate) fn unique_peer_address(addresses: &[SocketAddr]) -> Option<SocketAddr> {
+    let address = *addresses.first()?;
+    addresses
+        .iter()
+        .all(|candidate| *candidate == address)
+        .then_some(address)
 }
 
 #[cfg(test)]

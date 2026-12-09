@@ -11,7 +11,10 @@ use tokio::sync::mpsc;
 
 use crate::envelope::EventEnvelope;
 use crate::manifest::Manifest;
-use crate::peers::{build_interest_client, resolve_fqdn, PeerUrl, Scheme};
+use crate::peers::{
+    build_interest_client, resolve_fqdn, unique_peer_address, PeerUrl, Scheme,
+    StaticInterestAddresses,
+};
 use crate::registry::Registry;
 use crate::server::metrics::{RelayFailure, RelayFailureLabel, ReloadResult, ReloadResultLabel};
 use crate::server::{AppState, CachedPeerInterest, RelayRouting};
@@ -212,6 +215,10 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
 /// relay falls back to unconditional broadcast. This is also the
 /// rolling-upgrade path for peers that do not yet expose the endpoint.
 pub async fn refresh_peer_interests(state: &AppState) {
+    refresh_peer_interests_with(state, &StaticInterestAddresses::new()).await;
+}
+
+async fn refresh_peer_interests_with(state: &AppState, addresses: &StaticInterestAddresses) {
     if !state.config().peers.relay_enabled {
         return;
     }
@@ -236,15 +243,13 @@ pub async fn refresh_peer_interests(state: &AppState) {
         return;
     }
     let body = Bytes::from(body);
-    let peers = routing
-        .peers
-        .iter()
-        .filter(|peer| routing.accepts_selective(peer));
-    let fetches = peers.map(|peer| {
+    let fetches = routing.peers.iter().map(|peer| {
         let body = body.clone();
         let streams = &request.streams;
         async move {
-            let Some((address, client)) = peer_interest_endpoint(state, peer, client).await else {
+            let Some((address, client)) =
+                peer_interest_endpoint(state, peer, client, addresses).await
+            else {
                 state.set_peer_interest(peer, None);
                 return;
             };
@@ -291,6 +296,7 @@ async fn peer_interest_endpoint(
     state: &AppState,
     peer: &PeerUrl,
     ip_client: &reqwest::Client,
+    discovered: &StaticInterestAddresses,
 ) -> Option<(SocketAddr, reqwest::Client)> {
     if peer.scheme != Scheme::Https {
         return None;
@@ -302,13 +308,10 @@ async fn peer_interest_endpoint(
     }
 
     let cfg = &state.config().peers;
-    let addresses = tokio::time::timeout(cfg.relay_timeout, resolve_fqdn(host, peer.port))
-        .await
-        .ok()?;
-    let address = *addresses.first()?;
-    if addresses.iter().any(|candidate| *candidate != address) {
-        return None;
-    }
+    let address = match discovered.get(peer) {
+        Some(address) => (*address)?,
+        None => unique_peer_address(&resolve_peer_addresses(peer, cfg.relay_timeout).await)?,
+    };
     if let Some(cached) = state.peer_interest(peer) {
         if cached.address == address {
             return Some((address, cached.client.clone()));
@@ -317,6 +320,18 @@ async fn peer_interest_endpoint(
     }
     let client = build_interest_client(cfg, Some((host, address))).ok()?;
     Some((address, client))
+}
+
+async fn resolve_peer_addresses(peer: &PeerUrl, timeout: std::time::Duration) -> Vec<SocketAddr> {
+    let Ok(url) = reqwest::Url::parse(&peer.base()) else {
+        return Vec::new();
+    };
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    tokio::time::timeout(timeout, resolve_fqdn(host, peer.port))
+        .await
+        .unwrap_or_default()
 }
 
 /// Read a successful interest response without letting a discovered peer
@@ -431,11 +446,8 @@ impl<'a> RelayChunk<'a> {
             return None;
         }
         if self.has_selective_events {
-            if !self.routing.accepts_selective(peer) {
-                return Some((self.filtered_body(None)?, None));
-            }
             if let Some(interest) = self.state.peer_interest(peer) {
-                return Some((self.filtered_body(Some(&interest))?, Some(interest)));
+                return self.filtered_delivery(interest);
             }
         }
         Some((self.broadcast_body()?, None))
@@ -447,32 +459,39 @@ impl<'a> RelayChunk<'a> {
             .clone()
     }
 
-    // For a destination excluded by discovery, retain just broadcast events.
-    // An eligible destination with an advertisement also gets wanted and
-    // unknown selective events.
-    fn filtered_body(&self, interest: Option<&CachedPeerInterest>) -> Option<Bytes> {
+    fn filtered_delivery(
+        &self,
+        interest: Arc<CachedPeerInterest>,
+    ) -> Option<(Bytes, Option<Arc<CachedPeerInterest>>)> {
+        let mut has_selective = false;
         let wanted: Vec<_> = self
             .events
             .iter()
             .filter(|event| {
-                !self.routing.selective_streams.contains(&event.stream)
-                    || interest.is_some_and(|advert| advert.wants(event) != Some(false))
+                if !self.routing.selective_streams.contains(&event.stream) {
+                    return true;
+                }
+                let wanted = interest.wants(event) != Some(false);
+                has_selective |= wanted;
+                wanted
             })
             .collect();
         let skipped = self.events.len() - wanted.len();
-        if skipped == 0 {
-            return self.broadcast_body();
-        }
-        if interest.is_some() {
+        if skipped != 0 {
             self.state
                 .metrics()
                 .relay_events_skipped
                 .inc_by(skipped as u64);
         }
-        if wanted.is_empty() {
-            return None;
-        }
-        encode_batch(self.state, &wanted)
+        let body = if skipped == 0 {
+            self.broadcast_body()
+        } else if wanted.is_empty() {
+            None
+        } else {
+            encode_batch(self.state, &wanted)
+        }?;
+        // Only selective events need the direct client tied to the snapshot.
+        Some((body, has_selective.then_some(interest)))
     }
 
     async fn send_to(&self, peer: &PeerUrl) {
@@ -790,18 +809,7 @@ streams:
             port: 11,
             ..keyed.clone()
         };
-        let listener = PeerUrl {
-            port: 12,
-            ..http.clone()
-        };
         state.set_peers(vec![
-            http.clone(),
-            keyed.clone(),
-            empty.clone(),
-            unknown.clone(),
-            listener.clone(),
-        ]);
-        state.set_selective_peers(vec![
             http.clone(),
             keyed.clone(),
             empty.clone(),
@@ -848,7 +856,6 @@ streams:
         assert_eq!(decode(&empty), events[2..]);
         assert_eq!(decode(&http), events);
         assert_eq!(decode(&unknown), events);
-        assert_eq!(decode(&listener), [events[2].clone()]);
         assert_eq!(state.metrics().relay_events_skipped.get(), 3);
         assert_eq!(
             chunk.delivery_for(&http).unwrap().0.as_ptr(),

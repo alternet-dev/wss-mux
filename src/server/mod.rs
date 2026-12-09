@@ -65,17 +65,6 @@ impl CachedPeerInterest {
 struct RelayRouting {
     peers: Arc<Vec<PeerUrl>>,
     selective_streams: BTreeSet<String>,
-    // Static discovery can narrow the destinations of opted-in streams.
-    // None means every peer is eligible for both modes.
-    selective_peers: Option<HashSet<PeerUrl>>,
-}
-
-impl RelayRouting {
-    fn accepts_selective(&self, peer: &PeerUrl) -> bool {
-        self.selective_peers
-            .as_ref()
-            .map_or(true, |peers| peers.contains(peer))
-    }
 }
 
 #[derive(Clone)]
@@ -297,40 +286,24 @@ impl AppState {
     /// publishes the `wss_mux_peers_known` gauge so it tracks the live
     /// set from a single place.
     pub fn set_peers(&self, peers: Vec<PeerUrl>) {
-        self.set_relay_peers(peers, None);
-    }
-
-    fn set_relay_peers(&self, peers: Vec<PeerUrl>, selective_peers: Option<HashSet<PeerUrl>>) {
-        self.inner.routing.send_modify(|current| {
+        self.inner.routing.send_if_modified(|current| {
+            if current.peers.as_slice() == peers {
+                return false;
+            }
             if !self.inner.peer_interests.is_empty() {
-                let live: std::collections::HashSet<_> = peers.iter().collect();
+                let live: HashSet<_> = peers.iter().collect();
                 self.inner
                     .peer_interests
                     .retain(|peer, _| live.contains(peer));
             }
             self.inner.metrics.peers_known.set(peers.len() as i64);
-            let routing = Arc::make_mut(current);
-            routing.peers = Arc::new(peers);
-            routing.selective_peers = selective_peers;
+            Arc::make_mut(current).peers = Arc::new(peers);
+            true
         });
     }
 
     fn relay_routing(&self) -> Arc<RelayRouting> {
         self.inner.routing.borrow().clone()
-    }
-
-    fn set_selective_peers(&self, peers: Vec<PeerUrl>) {
-        let peers: HashSet<_> = peers.into_iter().collect();
-        self.inner.routing.send_if_modified(|routing| {
-            if routing.selective_peers.as_ref() == Some(&peers) {
-                return false;
-            }
-            self.inner
-                .peer_interests
-                .retain(|peer, _| peers.contains(peer));
-            Arc::make_mut(routing).selective_peers = Some(peers);
-            true
-        });
     }
 
     /// Install a peer's latest valid aggregate-interest snapshot, or
@@ -340,7 +313,7 @@ impl AppState {
             // Discovery may have removed the peer during the request. Hold
             // the membership read lock through insertion, paired with set_peers.
             let routing = self.inner.routing.borrow();
-            if routing.peers.contains(peer) && routing.accepts_selective(peer) {
+            if routing.peers.contains(peer) {
                 self.inner
                     .peer_interests
                     .insert(peer.clone(), Arc::new(entry));
