@@ -223,7 +223,8 @@ occupancy is near zero outside fanout bursts.
   `docs/operations.md`. A stream can opt into selective relay: peers
   expose bounded, aggregate stream/key interest snapshots, and senders
   retain them until a later refresh changes them. The refresh loop sleeps
-  after each round of interest requests. DNS discovery runs independently.
+  after each round of interest requests. Fixed fleets reuse same-port
+  hostname lookups for listener exclusion and HTTPS interest requests.
   These snapshots contain aggregate keys and stay in memory. Missing data
   falls back to broadcast. The HTTPS client uses a dedicated peer-interest
   bearer distinct from the producer and SSE read tokens. A snapshot records

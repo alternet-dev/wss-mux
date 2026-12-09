@@ -612,12 +612,11 @@ if let Some(task) = worker {
 result?;
 ```
 
-For a fixed fleet the worker publishes every configured URL for broadcast
-immediately. Same-port peers can receive selective events at startup.
-The worker excludes a same-port IP literal that points at the listener.
-Each active refresh rechecks same-port hostnames. A hostname is excluded
-only when its lookup returns one or more addresses and every address
-points at the listener.
+For a fixed fleet the worker publishes peers immediately and excludes IP
+literals that point at the listener. It checks same-port hostnames in the
+background at startup. It excludes a hostname from all streams when
+every resolved address points at the listener. Active selective relay
+rechecks those hostnames and reuses the answers for HTTPS interest requests.
 
 If you manage membership yourself, publish the destinations for all streams
 with `state.set_peers(peers)`. Run

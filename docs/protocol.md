@@ -398,8 +398,10 @@ dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
 interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
 `WSS_MUX_READ_AUTH_TOKEN`, or `WSS_MUX_HANDSHAKE_SIGNING_KEY` after
 trimming whitespace for the comparison. The sender uses the same direct
-HTTPS address for the advertisement and any relay filtered by it. DNS
-hostnames still supply the TLS identity. Both requests ignore redirects.
+HTTPS address for the advertisement and relay deliveries that include
+selective events retained by its filter. DNS hostnames still supply the
+TLS identity. Both requests ignore redirects. A delivery containing only
+broadcast events follows the ordinary relay client's redirect policy.
 HTTP peers and HTTPS hostnames with zero or multiple resolved addresses
 receive unconditional broadcast. The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing

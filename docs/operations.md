@@ -190,7 +190,7 @@ zero-config.
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | Overrides the namespace auto-read from the ServiceAccount file. |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS domain. |
 | `WSS_MUX_PEER_DNS` | — | Full FQDN override; skips composition (non-conventional Service names). |
-| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`); a fixed fleet, no DNS polling. Non-k8s. |
+| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`). Same-port hostname checks run at startup. Active selective relay adds recurring hostname lookups. |
 | `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | Re-resolution interval. |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | Per-relay request timeout. |
 | `WSS_MUX_PEER_CA_FILE` | — | Trust a private CA for `https://` peers. |
@@ -432,11 +432,15 @@ key set that would exceed the remaining 1 MiB response budget produces
 a wildcard for that stream.
 
 Senders refresh advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`
-(default 3 seconds). Each round uses
-the current peer set. The interest worker sleeps for the configured interval
-after requests complete. Set `WSS_MUX_PEER_RELAY=off` to disable outbound
-interest requests. Filtering happens after coalescing, so peers can receive
-different subsets of the same batch.
+(default 3 seconds). Each round checks same-port hostnames and resolves
+other HTTPS hostnames for interest requests. The round reuses each
+same-port lookup for listener exclusion and for HTTPS interest requests.
+The interest worker sleeps for the configured interval after requests
+complete. Set `WSS_MUX_PEER_RELAY=off` to disable outbound interest
+requests. Filtering happens after coalescing, so peers can receive
+different subsets of the same batch. A delivery containing only
+broadcast events uses the ordinary relay client, including its redirect
+handling.
 
 The freshness tradeoff is explicit:
 
@@ -465,24 +469,23 @@ does not reduce the counter.
 ## Non-Kubernetes / fixed fleet
 
 For a fixed fleet on bare metal, Compose, or VMs, list the peer URLs
-explicitly. Static membership skips periodic DNS discovery.
+explicitly.
 
 ```
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-List the other instances on each node. Broadcast streams use the full list
-as soon as the server starts, including when another stream opts into
-selective relay. Including the local listener can deliver a broadcast event
-to local subscribers twice. `wss_mux_peers_known` counts the configured URLs.
+List the other instances on each node. The server excludes IP literals
+that point at its listener before publishing the peer set, then checks
+same-port hostnames in the background. A hostname remains eligible
+while its first lookup is pending, when the lookup yields a remote
+address, or when the lookup returns no addresses. A hostname whose
+resolved addresses all point at the listener is excluded from every
+stream. `wss_mux_peers_known` counts the eligible URLs.
 
-With a selective stream and an interest token, same-port peers are eligible
-for selective events at startup. The worker excludes an IP literal pointing
-at the bound listener immediately. Each active refresh rechecks
-same-port hostnames and excludes one only when every returned address
-points at the listener. A hostname is eligible when a lookup yields a
-remote address or returns no addresses. Disabling selective relay on a stream
-immediately restores broadcast delivery for that stream.
+Same-port hostname checks recur while at least one stream is selective
+and the interest token is configured. Disabling selective relay on a
+stream immediately restores broadcast delivery to the current peer set.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

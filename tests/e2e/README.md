@@ -73,16 +73,15 @@ and most laptop setups without extra installs.
 ## Peer interest over TLS
 
 The peer-interest test configures the server with its own listener and a
-loopback HTTPS peer. It checks the configured static list at broadcast startup,
-enables selective relay via SIGHUP, and sends a
-batch with matching keys, unmatched keys, and a broadcast
-stream. It checks that the configured listener still receives broadcast
-events and that only the remote peer receives selective events. It verifies
-delivery order and the return to broadcast after an
-interest redirect, with coalescing both off and on. A TLS proxy also queries
-the running receiver for an active SSE subscription's exact key and checks
-that the producer credential receives 401. A second SIGHUP disables selective
-relay and verifies both peers receive the previously selective stream.
+loopback HTTPS peer. It checks that the server excludes its listener at
+broadcast startup and after enabling selective relay via SIGHUP. It checks
+delivery order for a mixed batch and confirms that broadcast events still
+follow a relay redirect when the peer rejects every selective event in the
+batch. It also verifies the return to broadcast after an interest redirect.
+Both paths run with coalescing off and on. A TLS proxy queries the running
+receiver for an active SSE subscription's exact key and checks that the
+producer credential receives 401. A second SIGHUP disables selective relay
+and verifies the remote peer receives the previously selective stream.
 The test uses Python 3 and OpenSSL.
 
 ```bash
