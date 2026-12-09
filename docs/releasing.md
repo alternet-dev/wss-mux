@@ -33,5 +33,6 @@ the example streams manifest from the checkout.
 Rerun the `homebrew-tap` job if the formula update fails after publication.
 The job checks the current tap version each time it runs. It logs a skip
 for tags outside `vMAJOR.MINOR.PATCH` and for versions at or below the
-current formula. When the tag qualifies, the job uses that release's
-current Linux checksums to render the formula.
+current formula. It also skips if `Formula/wss-mux.rb` is missing from the
+tap. When the tag qualifies, the job uses that release's current Linux
+checksums to render the formula.

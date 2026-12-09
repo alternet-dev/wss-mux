@@ -203,6 +203,16 @@ cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
+# An older stable release must never recreate a removed or relocated formula.
+mv tap/Formula/wss-mux.rb tap/Formula/relocated-wss-mux.rb
+: > "$GITHUB_OUTPUT"
+(cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh") > skip-log
+if [[ -s $GITHUB_OUTPUT ]]; then
+  echo 'Expected v1.9.9 to skip the update when the tap formula is missing' >&2
+  exit 1
+fi
+grep -Fq 'Skipping Homebrew update for v1.9.9: Formula/wss-mux.rb is missing from the tap.' skip-log
+
 GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
   echo 'Expected the release notes to identify the prebuilt archives as Linux archives' >&2

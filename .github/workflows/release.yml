@@ -363,23 +363,26 @@ jobs:
           end
 
           path = "Formula/wss-mux.rb"
-          if File.exist?(path)
-            formula = File.read(path)
-            versions = formula.scan(/^\s*version\s+["']([^"']+)["']/).flatten
-            if versions.empty?
-              release_url = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}/releases/download/")
-              versions = formula.scan(/^\s*url\s+["']#{release_url}([^\/"']+)\//).flatten
-            end
-            versions = versions.map { |version| URI::DEFAULT_PARSER.unescape(version) }.uniq
-            installed = /\Av?(#{number})\.(#{number})\.(#{number})(-[\w.-]+)?(?:\+[\w.-]+)?\z/.match(versions.first.to_s)
-            abort "Cannot determine the current version in #{path}." unless versions.size == 1 && installed
+          unless File.exist?(path)
+            puts "Skipping Homebrew update for #{tag}: #{path} is missing from the tap."
+            exit
+          end
 
-            candidate_key = candidate.captures.map(&:to_i) + [1]
-            installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
-            if (candidate_key <=> installed_key) <= 0
-              puts "Skipping Homebrew update for #{tag}: tap already has #{versions.first}."
-              exit
-            end
+          formula = File.read(path)
+          versions = formula.scan(/^\s*version\s+["']([^"']+)["']/).flatten
+          if versions.empty?
+            release_url = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}/releases/download/")
+            versions = formula.scan(/^\s*url\s+["']#{release_url}([^\/"']+)\//).flatten
+          end
+          versions = versions.map { |version| URI::DEFAULT_PARSER.unescape(version) }.uniq
+          installed = /\Av?(#{number})\.(#{number})\.(#{number})(-[\w.-]+)?(?:\+[\w.-]+)?\z/.match(versions.first.to_s)
+          abort "Cannot determine the current version in #{path}." unless versions.size == 1 && installed
+
+          candidate_key = candidate.captures.map(&:to_i) + [1]
+          installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
+          if (candidate_key <=> installed_key) <= 0
+            puts "Skipping Homebrew update for #{tag}: tap already has #{versions.first}."
+            exit
           end
 
           File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |output| output.puts "update=true" }
