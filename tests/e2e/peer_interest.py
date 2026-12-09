@@ -274,6 +274,24 @@ def run(binary, directory, peer, coalesce_ms, tls):
                 finally:
                     peer.release_stalled.set()
 
+            if coalesce_ms:
+                peer.stalled.clear()
+                peer.release_stalled.clear()
+                previous_timeouts = metric(port, timeout_metric)
+                request(port, "/events/batch", {"events": [
+                    {**mixed, "payload": "slow-first-run"},
+                    mixed,
+                    {**broadcast, "payload": "broadcast-after-timeout"},
+                ]})
+                assert peer.stalled.wait(timeout=3), "the ordinary POST never reached the peer"
+                try:
+                    wait_metric(port, timeout_metric, previous_timeouts + 1)
+                    assert b"broadcast-after-timeout" in peer.relayed.get(timeout=3)
+                except queue.Empty:
+                    raise AssertionError("a receiver opt-out must preserve later broadcast chunks") from None
+                finally:
+                    peer.release_stalled.set()
+
             refresh_errors = 'wss_mux_relay_interest_refresh_total{result="error"}'
             previous_errors = metric(port, refresh_errors)
             peer.trailing_data.set()

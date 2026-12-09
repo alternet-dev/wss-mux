@@ -351,17 +351,16 @@ async fn late_refresh_failure_cannot_clear_newer_different_port_interest() {
 }
 
 #[tokio::test]
-async fn pinned_client_construction_failure_is_metered() {
+async fn hostname_pin_can_connect_after_the_startup_ca_file_is_removed() {
     use crate::server::relay::refresh_peer_interests_with;
 
-    // AppState builds the ordinary and unpinned clients at startup. The
-    // pin needs to read the CA again after DNS resolves the hostname.
     let ca = std::env::current_dir()
         .unwrap()
         .join("tests/server/peer-test-ca.pem");
-    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let address = "127.0.0.1:8443".parse().unwrap();
-    let peer = parse_peer_url("https://peer.invalid:8443").unwrap();
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = remote.local_addr().unwrap();
+    let listener = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let peer = parse_peer_url(&format!("https://peer.invalid:{}", address.port())).unwrap();
     let mut config = config_with_peer(&peer);
     config.peer_interest_auth_token = Some("interest".into());
     let directory = std::env::temp_dir().join(format!("wss-mux-peer-ca-{}", std::process::id()));
@@ -372,16 +371,59 @@ async fn pinned_client_construction_failure_is_metered() {
     let state = AppState::new(config);
     std::fs::remove_file(ca_copy).unwrap();
     std::fs::remove_dir(directory).unwrap();
-    state.set_peers(vec![peer.clone()]);
+    state.set_peers(vec![peer]);
     opt_in_stream(&state);
 
-    refresh_peer_interests_with(&state, listener, |_| ready(vec![address])).await;
+    let refresh = refresh_peer_interests_with(&state, listener, |_| ready(vec![address]));
+    let accept = async {
+        let (connection, _) = remote.accept().await.unwrap();
+        drop(connection);
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(refresh, accept)
+    })
+    .await
+    .expect("DNS pinning must use the CA already loaded at startup");
+}
 
-    assert!(state.peer_interest(&peer).is_none());
-    assert!(state
-        .metrics()
-        .encode()
-        .contains("wss_mux_relay_interest_refresh_total{result=\"error\"} 1"));
+#[tokio::test]
+async fn stalled_same_port_dns_does_not_delay_other_interest_requests() {
+    use crate::server::relay::refresh_peer_interests_with;
+
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = remote.local_addr().unwrap();
+    let listener = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let ip_peer = parse_peer_url(&format!("https://{address}")).unwrap();
+    let mut config = config_with_peer(&ip_peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    state.set_peers(vec![
+        parse_peer_url(&format!("https://first.invalid:{}", listener.port())).unwrap(),
+        parse_peer_url(&format!("https://second.invalid:{}", listener.port())).unwrap(),
+        ip_peer,
+    ]);
+    opt_in_stream(&state);
+
+    let (started, mut lookups) = tokio::sync::mpsc::unbounded_channel();
+    let refresh = refresh_peer_interests_with(&state, listener, |peer| {
+        started.send(peer.host.clone()).unwrap();
+        std::future::pending()
+    });
+    let observe = async {
+        let (accepted, hostname) = tokio::join!(remote.accept(), lookups.recv());
+        accepted.unwrap();
+        let mut hosts = [hostname.unwrap(), lookups.recv().await.unwrap()];
+        hosts.sort();
+        assert_eq!(hosts, ["first.invalid", "second.invalid"]);
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            () = refresh => panic!("refresh completed with DNS still pending"),
+            () = observe => {}
+        }
+    })
+    .await
+    .expect("both lookups and the IP request must start independently");
 }
 
 #[tokio::test]
@@ -416,7 +458,7 @@ async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
     let peer = parse_peer_url(&format!("https://peer.invalid:{port}")).unwrap();
     let wrong_name = parse_peer_url(&format!("https://wrong.invalid:{port}")).unwrap();
     let mut config = config_with_peer(&peer);
-    config.peers.ca_file = Some(ca.into());
+    config.peers.ca_file = Some((&ca).into());
     config.peer_interest_auth_token = Some("interest".into());
     let events =
         [("room", "wanted-at-pin"), ("missing", "unwanted-at-pin")].map(|(key, payload)| {
@@ -427,8 +469,9 @@ async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
             }
         });
 
-    for listener_port in [port, other_port] {
-        let state = AppState::new(config.clone());
+    let states = [AppState::new(config.clone()), AppState::new(config)];
+    std::fs::write(ca, include_bytes!("peer-test-ca.pem")).unwrap();
+    for (state, listener_port) in states.into_iter().zip([port, other_port]) {
         state.set_peers(vec![peer.clone(), wrong_name.clone()]);
         opt_in_stream(&state);
         let listener = SocketAddr::from(([192, 0, 2, 1], listener_port));
