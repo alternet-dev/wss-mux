@@ -65,7 +65,7 @@ streams:
     )
     .unwrap();
 
-    let (result, logs) = capture_manifest_warnings(&tmp, || Manifest::load(&path));
+    let (result, logs) = capture_manifest_warnings(&tmp, || Manifest::load_for_server(&path));
     let manifest = result.expect("server to load a v1 manifest with unknown keys");
     assert_eq!(manifest.streams.len(), 2);
     assert_eq!(manifest.streams[0].max_payload_bytes, None);

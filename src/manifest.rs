@@ -86,16 +86,16 @@ pub enum ManifestError {
 }
 
 impl Manifest {
-    /// Load a v1 manifest, warning about unknown fields for compatibility.
+    /// Load and validate a manifest, rejecting unknown fields.
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
         let content = Self::read(path)?;
-        Self::parse_compatible(&content, path)
+        Self::from_str(&content, path)
     }
 
-    /// Load a manifest for pre-flight validation, rejecting unknown fields.
-    pub fn load_strict(path: &Path) -> Result<Self, ManifestError> {
+    /// Load a manifest at server startup or reload, warning about unknown v1 fields.
+    pub fn load_for_server(path: &Path) -> Result<Self, ManifestError> {
         let content = Self::read(path)?;
-        Self::from_str(&content, path)
+        Self::parse_compatible(&content, path)
     }
 
     fn read(path: &Path) -> Result<String, ManifestError> {
