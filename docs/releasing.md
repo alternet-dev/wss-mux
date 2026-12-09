@@ -47,8 +47,9 @@ branch. Do not rerun a Homebrew job from before the version check was added:
 it can overwrite a newer formula or recreate a removed one. Wait for the
 next qualifying stable release instead.
 
-Runs with the version check log a skip for non-stable tags, tags at or below
-the current version, and a missing `Formula/wss-mux.rb`. If the formula is
-present but its version is unreadable or its version declarations conflict,
-the job fails without writing to the tap. When the tag qualifies, the job
-uses the release's Linux checksums to render the formula.
+The version check logs a skip for non-stable tags and tags at or below the
+current version. A stable tag can publish the first formula when
+`Formula/wss-mux.rb` is missing. For an existing formula, the job checks the
+generated release URLs and fails before writing if the format is unrecognized
+or the URLs disagree on the tag. When the tag qualifies, the job uses the
+release's Linux checksums to render the formula.

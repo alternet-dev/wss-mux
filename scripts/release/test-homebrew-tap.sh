@@ -157,14 +157,29 @@ chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
 export REF_NAME=v1.10.0
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.9/wss-mux-v1.9.9-x86_64-unknown-linux-gnu.tar.gz"
-end
-FORMULA
+REF_NAME=v1.9.9 bash "$tmp/render.sh"
+cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 git -C tap add Formula/wss-mux.rb
 git -C tap commit -qm 'Publish v1.9.9'
 
+(cd tap && bash "$tmp/version.sh")
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+
+# The previous renderer used the same macOS archive for both platform blocks.
+legacy_archive="https://github.com/$REPO/releases/download/v1.9.9/wss-mux-v1.9.9-aarch64-apple-darwin.tar.gz"
+{
+  for arch in arm intel; do
+    printf '    on_%s do\n' "$arch"
+    printf '      url "%s"\n      sha256 "%064d"\n    end\n' "$legacy_archive" 0
+  done
+} > legacy-macos
+sed -e '/^    url .*\.git"/d' -e '/^    depends_on "rust"/{
+r legacy-macos
+d
+}' -e '/^    if OS.mac?$/,/^    end$/c\
+    bin.install "wss-mux"
+' "$tmp/wss-mux.rb" > tap/Formula/wss-mux.rb
+: > "$GITHUB_OUTPUT"
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
@@ -212,26 +227,9 @@ for tag in v1.9.9 v2.0.0-rc.1 v1.10.0; do
   test "$(grep -c '^push$' "$tmp/pushes")" -eq 1
 done
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  url "https://github.com/alternet-dev/wss-mux/releases/download/v1.10.0/wss-mux.tar.gz"
-  resource "dependency" do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.0.0/dependency.tar.gz"
-    version "1.0.0"
-  end
-end
-FORMULA
-: > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh") > skip-log
-if [[ -s $GITHUB_OUTPUT ]]; then
-  echo 'Expected the v1.10.0 formula to take precedence over its resource version' >&2
-  exit 1
-fi
-grep -Fq 'Skipping Homebrew update for v1.9.9: tap already has v1.10.0.' skip-log
-
 expect_invalid_formula() {
   : > "$GITHUB_OUTPUT"
-  if (cd tap && REF_NAME=${2:-v2.0.0} bash "$tmp/version.sh") > version-log 2>&1; then
+  if (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh") > version-log 2>&1; then
     echo "Expected the version check to fail for $1" >&2
     exit 1
   fi
@@ -239,100 +237,32 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  url "https://github.com/alternet-dev/wss-mux/releases/download/v1.10.0/wss-mux.tar.gz"
-  version "unparseable"
-end
-FORMULA
-expect_invalid_formula 'an unparseable explicit version'
+sed '/^  def install$/i\
+  def version\
+    "2.0.0"\
+  end
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a version method override'
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  version "1.9.9"
-  version("1.10.0")
-end
-FORMULA
-expect_invalid_formula 'conflicting explicit versions'
+sed 's/^  on_macos do$/  on_macoss do/' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a misspelled platform block'
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  on_macos do
-    url "https://github.com/alternet-dev/wss-mux.git", tag: "v1.9.9"
-  end
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.10.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-expect_invalid_formula 'conflicting release versions'
+sed '/^  def install$/i\
+  version "2.0.0"
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'an explicit version declaration'
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  on_macos do
-    release = "v1.10.0"
-    url "https://github.com/alternet-dev/wss-mux/releases/download/#{release}/wss-mux.tar.gz"
-  end
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-expect_invalid_formula 'an interpolated macOS release URL' v1.9.9
+sed '/aarch64-unknown-linux-gnu\.tar\.gz/s/v1\.10\.0/v2.0.0/g' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'conflicting platform release tags'
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  on_macos do
-    url "https://github.com/alternet-dev/wss-mux/archive/refs/tags/v1.10.0.tar.gz"
-  end
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-expect_invalid_formula 'an unrecognized literal macOS release URL' v1.9.9
+sed '/aarch64-unknown-linux-gnu\.tar\.gz/s/wss-mux-v1\.10\.0/wss-mux-v2.0.0/' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'an archive name with a different tag than the release URL'
 
-for macos_tag in v1.9.0 v1.10.0; do
-  cat > tap/Formula/wss-mux.rb <<FORMULA
-class WssMux < Formula
-  on_macos { url "https://github.com/alternet-dev/wss-mux.git", tag: "$macos_tag" }
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-  if [[ $macos_tag == v1.9.0 ]]; then
-    : > "$GITHUB_OUTPUT"
-    (cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh")
-    grep -Fxq 'update=true' "$GITHUB_OUTPUT"
-  else
-    expect_invalid_formula 'a conflicting macOS version inside a brace block' v1.9.9
-  fi
-done
+sed 's/, revision: "[^"]*"$//' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a macOS source without a pinned revision'
 
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  if OS.mac?
-    url "https://github.com/alternet-dev/wss-mux.git", tag: "v1.10.0"
-  end
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-expect_invalid_formula 'a macOS source inside a Ruby conditional' v1.9.9
-
-cat > tap/Formula/wss-mux.rb <<'FORMULA'
-class WssMux < Formula
-  on_macos do
-    url("https://github.com/alternet-dev/wss-mux.git", tag: "v1.10.0") if OS.mac?
-  end
-  on_linux do
-    url "https://github.com/alternet-dev/wss-mux/releases/download/v1.9.0/wss-mux.tar.gz"
-  end
-end
-FORMULA
-expect_invalid_formula 'a conditional source inside a macOS platform block' v1.9.9
+sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a formula without release URLs'
 
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
@@ -341,15 +271,21 @@ cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
-# An older stable release must never recreate a removed or relocated formula.
-mv tap/Formula/wss-mux.rb tap/Formula/relocated-wss-mux.rb
+# Only a stable tag may publish the first formula in an empty tap.
+git -C tap rm -fq Formula/wss-mux.rb
+git -C tap commit -qm 'Set up an empty tap'
+test ! -d tap/Formula
 : > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh") > skip-log
-if [[ -s $GITHUB_OUTPUT ]]; then
-  echo 'Expected v1.9.9 to skip the update when the tap formula is missing' >&2
-  exit 1
-fi
-grep -Fq 'Skipping Homebrew update for v1.9.9: Formula/wss-mux.rb is missing from the tap.' skip-log
+(cd tap && REF_NAME=v1.11.0-rc.1 bash "$tmp/version.sh") > skip-log
+test ! -s "$GITHUB_OUTPUT"
+grep -Fq 'Skipping Homebrew update for v1.11.0-rc.1: expected a stable' skip-log
+(cd tap && bash "$tmp/version.sh") > first-publish-log
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+grep -Fq 'Publishing Homebrew formula for v1.10.0: Formula/wss-mux.rb is missing from the tap.' first-publish-log
+bash "$tmp/render.sh"
+(cd tap && GH_TOKEN=fixture-tap-token bash "$tmp/publish.sh")
+cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
+test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
 
 GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then

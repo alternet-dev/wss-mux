@@ -354,135 +354,67 @@ jobs:
         id: formula-version
         working-directory: tap
         run: |
-          ruby -rripper -ruri <<'RUBY'
-          def formula_call(node)
-            name, arguments =
-              case node[0]
-              when :command
-                [node.dig(1, 1), node[2]]
-              when :method_add_arg
-                return [] unless node.dig(1, 0) == :fcall
-
-                [node.dig(1, 1, 1), node[2][1]]
-              end
-
-            return [name, []] if arguments.nil?
-            return [] unless arguments.first == :args_add_block && arguments[2] == false &&
-                             literal_arguments?(arguments[1])
-
-            [name, arguments[1]]
-          end
-
-          def literal_arguments?(node)
-            return true if node.nil?
-            return false unless node.is_a?(Array)
-            return node.all? { |child| literal_arguments?(child) } unless node.first.is_a?(Symbol)
-
-            case node.first
-            when :@ident, :@label, :@int, :@tstring_content
-              true
-            when :array, :hash, :bare_assoc_hash, :assoclist_from_args, :assoc_new,
-                 :string_literal, :string_content, :symbol_literal, :symbol
-              node.drop(1).all? { |child| literal_arguments?(child) }
-            else
-              false
-            end
-          end
-
-          def formula_body(node)
-            node[1] if node&.first == :bodystmt && node.drop(2).all?(&:nil?)
-          end
-
-          def literal_string(node)
-            return unless node.is_a?(Array) && node.first == :string_literal
-
-            content = node[1]
-            content.dig(1, 1) if content.size == 2 && content.dig(1, 0) == :@tstring_content
-          end
-
-          def formula_versions(statements, repository_url)
-            return unless statements
-
-            release_url = %r{\A#{Regexp.escape(repository_url)}/releases/download/([^/]+)/}
-            statements.each_with_object([]) do |statement, versions|
-              # Only inspect the declarative formula DSL. Other Ruby syntax,
-              # including conditionals, can hide a platform's source version.
-              next if %i[void_stmt def].include?(statement[0])
-
-              if statement[0] == :method_add_block
-                name, = formula_call(statement[1])
-                return unless name
-                next if %w[resource test livecheck bottle].include?(name)
-
-                block = statement[2]
-                return unless name.start_with?("on_") && block[1].nil?
-
-                body = block[0] == :brace_block ? block[2] : formula_body(block[2])
-                platform_versions = formula_versions(body, repository_url)
-                return unless platform_versions
-
-                versions.concat(platform_versions)
-                next
-              end
-
-              name, arguments = formula_call(statement)
-              return unless name
-              next if %w[desc homepage license sha256 depends_on].include?(name)
-              return unless %w[version url].include?(name)
-
-              value = literal_string(arguments[0])
-              # An unreadable URL can hide a newer version on another platform.
-              version =
-                if name == "version"
-                  value
-                elsif (release = release_url.match(value))
-                  release[1]
-                elsif value == "#{repository_url}.git"
-                  options = arguments[1]
-                  keywords = options&.first == :bare_assoc_hash ? options[1] : []
-                  tag = keywords.find { |option| option.dig(1, 1) == "tag:" }
-                  literal_string(tag&.[](2))
-                end
-              versions << version
-            end
-          end
-
+          ruby <<'RUBY'
           tag = ENV.fetch("REF_NAME")
           number = /0|[1-9][0-9]*/
-          stable = /\Av(#{number})\.(#{number})\.(#{number})\z/
-          candidate = stable.match(tag)
+          version = /v(#{number})\.(#{number})\.(#{number})/
+          candidate = /\A#{version}\z/.match(tag)
           unless candidate
             puts "Skipping Homebrew update for #{tag}: expected a stable vMAJOR.MINOR.PATCH tag."
             exit
           end
 
           path = "Formula/wss-mux.rb"
-          unless File.exist?(path)
-            puts "Skipping Homebrew update for #{tag}: #{path} is missing from the tap."
-            exit
-          end
+          if File.exist?(path) || File.symlink?(path)
+            repository = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
+            release_tag = /v(?:#{number})\.(?:#{number})\.(?:#{number})(?:-[0-9A-Za-z.-]+)?/
+            archive = lambda do |platform, target|
+              [
+                "    on_#{platform} do",
+                # The archive filename repeats the tag from the release path.
+                %r{      url "#{repository}/releases/download/(#{release_tag})/wss-mux-\k<-1>-#{target}\.tar\.gz"},
+                /      sha256 "[0-9a-fA-F]{64}"/,
+                "    end",
+              ]
+            end
+            source = [%r{    url "#{repository}\.git", tag: "(#{release_tag})", revision: "[0-9a-f]{40}"},
+                      '    depends_on arch: :arm64', '    depends_on "rust" => :build']
+            # The tap can still contain the previous renderer's macOS archives.
+            binaries = ['    depends_on arch: :arm64', archive.call('arm', 'aarch64-apple-darwin'),
+                        archive.call('intel', 'aarch64-apple-darwin')]
+            header = ['class WssMux < Formula', '  desc "WebSocket multiplexer for server-driven event fanout"',
+                      %r{  homepage "#{repository}"}, '  license any_of: ["MIT", "Apache-2.0"]', '  on_macos do']
+            linux = ['  end', '  on_linux do', archive.call('intel', 'x86_64-unknown-linux-gnu'),
+                     archive.call('arm', 'aarch64-unknown-linux-gnu'), '  end', '  def install']
+            prebuilt_install = ['    bin.install "wss-mux"']
+            source_install = ['    if OS.mac?', '      system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"',
+                              '    else', '      bin.install "wss-mux"', '    end']
+            footer = ['    doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"', '  end', '  test do',
+                      '    assert_match version.to_s, shell_output("#{bin}/wss-mux --version")', '  end', 'end']
 
-          statements = Array(Ripper.sexp(File.read(path))&.dig(1)).reject { |node| node[0] == :void_stmt }
-          formula = statements.first
-          unless statements.size == 1 && formula[0] == :class &&
-                 formula[1].first == :const_ref && formula.dig(1, 1, 1) == "WssMux" &&
-                 formula[2]&.first == :var_ref && formula.dig(2, 1, 1) == "Formula"
-            abort "Cannot determine the current version in #{path}."
-          end
+            # Match the generated formula as text before using any URL to authorize a write.
+            contents = File.readlines(path, chomp: true).reject do |line|
+              line.strip.empty? || line.lstrip.start_with?("#")
+            end.join("\n")
+            patterns = [[source, source_install], [binaries, prebuilt_install]].map do |macos, install|
+              lines = [header, macos, linux, install, footer].flatten.map do |line|
+                line.is_a?(Regexp) ? line.source : Regexp.escape(line)
+              end
+              /\A#{lines.join("\n")}\z/
+            end
+            match = patterns.lazy.map { |pattern| pattern.match(contents) }.find(&:itself)
+            tags = match&.captures&.uniq
+            abort "Cannot determine the current version in #{path}." unless tags&.size == 1
 
-          versions = formula_versions(formula_body(formula[3]), "https://github.com/#{ENV.fetch('REPO')}")
-          abort "Cannot determine the current version in #{path}." unless versions
-
-          versions = versions.map { |version| URI::DEFAULT_PARSER.unescape(version) if version }
-          versions = versions.uniq { |version| version&.sub(/\Av/, "") }
-          installed = /\Av?(#{number})\.(#{number})\.(#{number})(-[\w.-]+)?(?:\+[\w.-]+)?\z/.match(versions.first.to_s)
-          abort "Cannot determine the current version in #{path}." unless versions.size == 1 && installed
-
-          candidate_key = candidate.captures.map(&:to_i) + [1]
-          installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
-          if (candidate_key <=> installed_key) <= 0
-            puts "Skipping Homebrew update for #{tag}: tap already has #{versions.first}."
-            exit
+            installed = /\A#{version}(-[0-9A-Za-z.-]+)?\z/.match(tags.first)
+            candidate_key = candidate.captures.map(&:to_i) + [1]
+            installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
+            if (candidate_key <=> installed_key) <= 0
+              puts "Skipping Homebrew update for #{tag}: tap already has #{tags.first}."
+              exit
+            end
+          else
+            puts "Publishing Homebrew formula for #{tag}: #{path} is missing from the tap."
           end
 
           File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |output| output.puts "update=true" }
@@ -536,6 +468,7 @@ jobs:
           set -euo pipefail
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          mkdir -p Formula
           cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb
           git add Formula/wss-mux.rb
           if git diff --cached --quiet; then
