@@ -20,3 +20,24 @@ fn version_flag_prints_package_version_without_server_config() {
     );
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn help_lists_version_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .arg("--help")
+        .env_clear()
+        .output()
+        .expect("run wss-mux --help");
+
+    assert!(output.status.success(), "{output:?}");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.lines().chain(stderr.lines()).any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("wss-mux") && words.next() == Some("--version")
+        }),
+        "expected a wss-mux --version entry in help output\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
