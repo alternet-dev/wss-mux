@@ -257,6 +257,32 @@ mod tests {
     }
 
     #[test]
+    fn websocket_fanout_shares_the_event_payload() {
+        let state = AppState::new(test_config(8));
+        let mut a = subscribe(&state, 1, "a", "chat_messages", 8);
+        let mut b = subscribe(&state, 2, "b", "chat_messages", 8);
+        let stats = dispatch(
+            &state,
+            EventEnvelope {
+                stream: "chat_messages".into(),
+                key: None,
+                payload: json!({"text": "shared"}),
+            },
+            EventOrigin::Producer,
+        );
+        assert_eq!(stats.delivered, 2);
+        let a = a.try_drain().pop().unwrap();
+        let b = b.try_drain().pop().unwrap();
+        let payload = |item: &Outbound| {
+            let Outbound::Frame(ServerFrame::Event { payload, .. }) = item else {
+                panic!("expected event");
+            };
+            payload["text"].as_str().unwrap().as_ptr()
+        };
+        assert_eq!(payload(&a), payload(&b), "fanout copied the payload");
+    }
+
+    #[test]
     fn closed_subscription_channel_counts_as_dropped_closed() {
         let state = AppState::new(test_config(8));
         let rx = subscribe(&state, 7, "s1", "chat_messages", 8);

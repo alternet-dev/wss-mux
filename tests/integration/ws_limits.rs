@@ -1,0 +1,388 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio_tungstenite::tungstenite::protocol::frame::{
+    coding::{Data, OpCode},
+    Frame,
+};
+use tokio_tungstenite::tungstenite::Message;
+use wss_mux::config::Config;
+use wss_mux::connection::{Outbound, SendError};
+use wss_mux::dispatcher::{dispatch, EventOrigin};
+use wss_mux::envelope::{ClientFrame, EventEnvelope, ServerFrame};
+use wss_mux::manifest::Manifest;
+use wss_mux::server::AppState;
+
+use crate::common::{
+    connect_ws, connect_ws_cbor, poll_until, recv_close_code, recv_error_frame, recv_event,
+    sample_manifest, send_frame, sign_token, spawn_server, test_config, Ws,
+};
+
+const WAIT: Duration = Duration::from_secs(2);
+const STREAM: &str = "chat_messages";
+const FRAME_LIMIT: usize = 2 * 1024 * 1024;
+const SUBSCRIPTION_LIMIT: usize = 256;
+
+async fn start(cfg: Config) -> (AppState, std::net::SocketAddr) {
+    let state = AppState::new(cfg);
+    state.set_manifest(sample_manifest());
+    let addr = spawn_server(state.clone()).await;
+    (state, addr)
+}
+
+async fn auth(ws: &mut Ws) {
+    send_frame(
+        ws,
+        &ClientFrame::Auth {
+            token: sign_token(&["role:member"]),
+        },
+    )
+    .await;
+}
+
+async fn subscribe(ws: &mut Ws, id: &str, stream: &str, key: Option<String>) {
+    send_frame(
+        ws,
+        &ClientFrame::Subscribe {
+            id: id.into(),
+            stream: stream.into(),
+            key,
+        },
+    )
+    .await;
+}
+
+async fn assert_subscriptions(state: &AppState, count: i64) {
+    assert!(poll_until(WAIT, || state.metrics().subscriptions_active.get() == count).await);
+}
+
+fn assert_limited(state: &AppState, limit: &str) {
+    assert!(state.metrics().encode().contains(&format!(
+        "wss_mux_connections_limited_total{{limit=\"{limit}\"}} 1"
+    )));
+}
+
+fn padded_auth(len: usize, cbor: bool) -> Vec<u8> {
+    let mut frame = json!({"type": "auth", "token": sign_token(&["role:member"]), "padding": ""});
+    let encode = |frame: &serde_json::Value| {
+        if cbor {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(frame, &mut bytes).unwrap();
+            bytes
+        } else {
+            serde_json::to_vec(frame).unwrap()
+        }
+    };
+    // CBOR's text header grows by four bytes at this size.
+    let extra = if cbor { 4 } else { 0 };
+    frame["padding"] = json!("x".repeat(len - encode(&frame).len() - extra));
+    let bytes = encode(&frame);
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+async fn check_message_size(cbor: bool, fragmented: bool) {
+    let (state, addr) = start(test_config()).await;
+    for len in [FRAME_LIMIT, FRAME_LIMIT + 1] {
+        let mut ws = if cbor {
+            connect_ws_cbor(addr).await
+        } else {
+            connect_ws(addr).await
+        };
+        let bytes = padded_auth(len, cbor);
+        if fragmented {
+            let (first, last) = bytes.split_at(len / 2);
+            let kind = if cbor { Data::Binary } else { Data::Text };
+            ws.send(Message::Frame(Frame::message(
+                first.to_vec(),
+                OpCode::Data(kind),
+                false,
+            )))
+            .await
+            .unwrap();
+            ws.send(Message::Frame(Frame::message(
+                last.to_vec(),
+                OpCode::Data(Data::Continue),
+                true,
+            )))
+            .await
+            .unwrap();
+        } else {
+            let message = if cbor {
+                Message::Binary(bytes)
+            } else {
+                Message::Text(String::from_utf8(bytes).unwrap())
+            };
+            ws.send(message).await.unwrap();
+        }
+        if len == FRAME_LIMIT {
+            let sub = ClientFrame::Subscribe {
+                id: "at-limit".into(),
+                stream: STREAM.into(),
+                key: None,
+            };
+            if cbor {
+                crate::common::send_frame_cbor(&mut ws, &sub).await;
+            } else {
+                send_frame(&mut ws, &sub).await;
+            }
+            assert_subscriptions(&state, 1).await;
+            ws.close(None).await.unwrap();
+            assert_subscriptions(&state, 0).await;
+        } else {
+            assert_eq!(recv_close_code(&mut ws).await, 1009);
+            assert_limited(&state, "max_frame_bytes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_frame_size_limit() {
+    check_message_size(false, false).await;
+}
+
+#[tokio::test]
+async fn cbor_message_size_limit_across_fragments() {
+    check_message_size(true, true).await;
+}
+
+#[tokio::test]
+async fn every_non_auth_frame_closes_before_rate_limiting() {
+    for burst in [0, 1] {
+        let mut cfg = test_config();
+        cfg.inbound_rate_per_sec = 1;
+        cfg.inbound_burst = burst;
+        let (_, addr) = start(cfg).await;
+        for body in [
+            json!({"type": "subscribe", "id": "s", "stream": STREAM}),
+            json!({"type": "unsubscribe", "id": "u"}),
+            json!({"type": "publish", "id": "p", "stream": STREAM, "payload": null}),
+            json!({"type": "unrecognized"}),
+        ] {
+            let mut ws = connect_ws(addr).await;
+            ws.send(Message::Text(body.to_string())).await.unwrap();
+            assert_eq!(
+                recv_error_frame(&mut ws).await,
+                (
+                    "unauthenticated".into(),
+                    body["id"].as_str().map(String::from)
+                )
+            );
+            assert_eq!(recv_close_code(&mut ws).await, 4401);
+        }
+    }
+}
+
+// Prevent the paused clock from auto-advancing while a loopback socket is
+// waiting on I/O. Each test advances the clock only at a known boundary.
+fn pause_clock() {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+}
+
+#[tokio::test]
+async fn sign_in_deadline_applies_until_auth_succeeds() {
+    let (state, addr) = start(test_config()).await;
+    let mut unsigned = connect_ws(addr).await;
+    let mut signed = connect_ws(addr).await;
+    auth(&mut signed).await;
+    subscribe(&mut signed, "ok", STREAM, None).await;
+    assert_subscriptions(&state, 1).await;
+
+    pause_clock();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    // Resume so a missing close fails with the receive timeout.
+    tokio::time::resume();
+    assert_eq!(
+        recv_error_frame(&mut unsigned).await,
+        ("unauthenticated".into(), None)
+    );
+    assert_eq!(recv_close_code(&mut unsigned).await, 4401);
+    assert_limited(&state, "auth_timeout");
+    subscribe(&mut signed, "still-open", STREAM, None).await;
+    assert_subscriptions(&state, 2).await;
+}
+
+#[tokio::test]
+async fn pong_keeps_an_idle_connection_open() {
+    let (state, addr) = start(test_config()).await;
+    let mut alive = connect_ws(addr).await;
+    let mut silent = connect_ws(addr).await;
+    auth(&mut alive).await;
+    auth(&mut silent).await;
+    subscribe(&mut alive, "alive", STREAM, None).await;
+    subscribe(&mut silent, "silent", STREAM, None).await;
+    assert_subscriptions(&state, 2).await;
+
+    for _ in 0..3 {
+        pause_clock();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let message = tokio::time::timeout(WAIT, alive.next())
+            .await
+            .expect("expected a Ping");
+        assert!(matches!(message, Some(Ok(Message::Ping(_)))));
+        alive.flush().await.expect("flush automatic Pong");
+    }
+    assert_subscriptions(&state, 1).await;
+    assert_eq!(state.metrics().connections_active.get(), 1);
+    assert_limited(&state, "ping_timeout");
+    subscribe(&mut alive, "still-open", STREAM, None).await;
+    assert_subscriptions(&state, 2).await;
+}
+
+#[tokio::test]
+async fn subscription_limit_preserves_existing_subscriptions_and_unsubscribe_frees_a_slot() {
+    let (state, addr) = start(test_config()).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    for i in 0..SUBSCRIPTION_LIMIT {
+        subscribe(&mut ws, &i.to_string(), STREAM, Some(i.to_string())).await;
+    }
+    assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
+    subscribe(&mut ws, "extra", STREAM, None).await;
+    let ServerFrame::Error { code, id, message } = recv_event(&mut ws).await else {
+        panic!("expected subscription limit error");
+    };
+    assert_eq!(code, "rate_limited");
+    assert_eq!(id.as_deref(), Some("extra"));
+    assert!(message.contains("subscription limit"));
+    let stats = dispatch(
+        &state,
+        EventEnvelope {
+            stream: STREAM.into(),
+            key: Some("0".into()),
+            payload: json!("event"),
+        },
+        EventOrigin::Producer,
+    );
+    assert_eq!(stats.delivered, 1);
+    assert!(matches!(recv_event(&mut ws).await, ServerFrame::Event { id, .. } if id == "0"));
+
+    send_frame(&mut ws, &ClientFrame::Unsubscribe { id: "0".into() }).await;
+    subscribe(&mut ws, "extra", STREAM, Some("replacement".into())).await;
+    assert!(
+        poll_until(WAIT, || state
+            .registry()
+            .matches(STREAM, Some("replacement"))
+            .len()
+            == 1)
+        .await
+    );
+    assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
+}
+
+#[tokio::test]
+async fn manifest_reload_delivers_every_revocation_at_the_subscription_limit() {
+    let (state, addr) = start(test_config()).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    for i in 0..SUBSCRIPTION_LIMIT {
+        subscribe(&mut ws, &i.to_string(), STREAM, None).await;
+    }
+    assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
+    assert_eq!(
+        state.control_sender(1).unwrap().capacity(),
+        Some(SUBSCRIPTION_LIMIT + 64)
+    );
+    state.set_manifest(
+        Manifest::from_str(
+            "version: 1\nstreams:\n  - stream: other\n    subscribe: [role:member]\n",
+            Path::new("test.yaml"),
+        )
+        .unwrap(),
+    );
+    let mut seen = HashSet::new();
+    for _ in 0..SUBSCRIPTION_LIMIT {
+        let (code, id) = recv_error_frame(&mut ws).await;
+        assert_eq!(code, "unknown_stream");
+        assert!(seen.insert(id.unwrap()));
+    }
+    assert_subscriptions(&state, 0).await;
+    subscribe(&mut ws, "still-open", "other", None).await;
+    assert_subscriptions(&state, 1).await;
+}
+
+async fn subscribed_nonreader() -> (AppState, Ws) {
+    let (state, addr) = start(test_config()).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    subscribe(&mut ws, "s", STREAM, None).await;
+    assert_subscriptions(&state, 1).await;
+    (state, ws)
+}
+
+async fn assert_nonreader_torn_down(state: &AppState, ws: &mut Ws, limit: &str) {
+    assert!(poll_until(WAIT, || state.metrics().connections_active.get() == 0).await);
+    assert_subscriptions(state, 0).await;
+    assert_eq!(state.registry().binding_count(STREAM), 0);
+    assert_limited(state, limit);
+    // The client still owns the connection. EOF or close proves that
+    // the writer has also released its half of the socket.
+    tokio::time::timeout(WAIT, async {
+        while let Some(Ok(message)) = ws.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("server still owns the socket");
+}
+
+#[tokio::test]
+async fn stalled_write_releases_both_socket_halves_and_gauges() {
+    let (state, mut ws) = subscribed_nonreader().await;
+    let payload = json!("x".repeat(1024 * 1024));
+    for _ in 0..32 {
+        let stats = dispatch(
+            &state,
+            EventEnvelope {
+                stream: STREAM.into(),
+                key: None,
+                payload: payload.clone(),
+            },
+            EventOrigin::Producer,
+        );
+        assert_eq!(stats.delivered, 1);
+    }
+    pause_clock();
+    // Let a write start before advancing its deadline.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_nonreader_torn_down(&state, &mut ws, "write_timeout").await;
+}
+
+#[tokio::test]
+async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
+    let (state, mut ws) = subscribed_nonreader().await;
+    let control = state.control_sender(1).unwrap();
+    for _ in 0..SUBSCRIPTION_LIMIT + 64 {
+        control
+            .try_send(Outbound::Frame(ServerFrame::Error {
+                code: "unknown_stream".into(),
+                message: "test reply".into(),
+                id: None,
+            }))
+            .unwrap();
+    }
+    assert!(matches!(
+        control.try_send(Outbound::Frame(ServerFrame::Error {
+            code: "unknown_stream".into(),
+            message: "last reply".into(),
+            id: None
+        })),
+        Err(SendError::Full)
+    ));
+    assert_nonreader_torn_down(&state, &mut ws, "reply_queue").await;
+}

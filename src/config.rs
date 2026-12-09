@@ -646,6 +646,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_websocket_limits_name_the_setting() {
+        for (var, value) in [
+            ("WSS_MUX_MAX_FRAME_BYTES", "0"),
+            ("WSS_MUX_MAX_FRAME_BYTES", "invalid"),
+            ("WSS_MUX_MAX_SUBSCRIPTIONS", "0"),
+            ("WSS_MUX_MAX_SUBSCRIPTIONS", &usize::MAX.to_string()),
+            ("WSS_MUX_AUTH_TIMEOUT_SECS", "-1"),
+            ("WSS_MUX_WRITE_TIMEOUT_SECS", "invalid"),
+            ("WSS_MUX_PING_INTERVAL_SECS", "-1"),
+        ] {
+            let mut pairs = minimal();
+            pairs.push((var, value));
+            let err = Config::from_getter(env(&pairs)).expect_err(var);
+            assert!(err.to_string().contains(var), "{err}");
+        }
+    }
+
+    #[test]
     fn inbound_rate_defaults_and_overrides() {
         let cfg = Config::from_getter(env(&minimal())).expect("config");
         assert_eq!(cfg.inbound_rate_per_sec, DEFAULT_INBOUND_RATE);
