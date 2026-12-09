@@ -7,7 +7,7 @@ use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
 use wss_mux::server::relay::{refresh_peer_interests, spawn_peer_refresher};
-use wss_mux::server::{serve, AppState};
+use wss_mux::server::{build_server, serve, AppState};
 
 use crate::common::{
     connect_ws, poll_metrics_for, poll_until, recv_event, sample_manifest, send_frame, sign_token,
@@ -256,6 +256,45 @@ async fn interest_requires_a_loopback_backend_and_https_proxy() {
             reqwest::StatusCode::NOT_FOUND,
             "listener {bind}"
         );
+    }
+}
+
+#[tokio::test]
+async fn embedded_interest_server_supports_graceful_shutdown() {
+    let state = selective_state();
+    let http = reqwest::Client::new();
+    let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
+    for (bind, expected) in [
+        ("127.0.0.1:0", reqwest::StatusCode::OK),
+        ("0.0.0.0:0", reqwest::StatusCode::NOT_FOUND),
+    ] {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown, signal) = tokio::sync::oneshot::channel();
+        let server = build_server(listener, state.clone()).unwrap();
+        let task = tokio::spawn(async move {
+            server
+                .with_graceful_shutdown(async { signal.await.unwrap() })
+                .await
+        });
+
+        let response = http
+            .post(format!("http://127.0.0.1:{port}/internal/interest"))
+            .bearer_auth(PEER_INTEREST_TOKEN)
+            .header("X-Forwarded-Proto", "https")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "listener {bind}");
+        response.bytes().await.unwrap();
+
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server did not stop after the shutdown signal")
+            .unwrap()
+            .unwrap();
     }
 }
 
