@@ -5,7 +5,7 @@ WebSocket multiplexer.
 
 - Zero runtime dependencies.
 - Browser-first (uses `globalThis.WebSocket`; injectable for other hosts).
-- Automatic reconnect with exponential backoff.
+- Automatic reconnect with jittered exponential backoff.
 - Token refresh via a caller-provided `getToken` callback on initial connect
   and on close-code `4401` (`expired_token`).
 - Subscribe **and** publish over a single WebSocket connection.
@@ -30,7 +30,7 @@ const client = new WssMuxClient({
   onError: (err) => console.warn(err.code, err.message),
 });
 
-const sid = await client.subscribe("notification_banner", "*", (event) => {
+const sid = await client.subscribe("notification_banner", (event) => {
   console.log(event.payload);
 });
 
@@ -51,18 +51,15 @@ cached token.
 
 ### `getToken` contract (in detail)
 
-The SDK invokes `getToken()` in exactly two situations:
-
-1. **Initial connection.** Once, before sending the first `auth` frame.
-2. **Reconnect after a close-code 4401.** When the server closes with
-   `4401` (`expired_token` / `unauthenticated`), the SDK re-invokes
-   `getToken()` before re-auth'ing, sends the **freshly returned value**
-   on the new connection, and replays subscriptions.
-
-The fresh value reaches the wire — the SDK does not cache the previous
-token across a 4401-driven reconnect. (Other reconnects, e.g. a transient
-1006 disconnect, *do* reuse the cached token to avoid hammering the
-token issuer on flapping connections.)
+1. **Initial connection.** The SDK calls `getToken()` before sending the
+   first `auth` frame. If the request fails, waiting calls reject with
+   that error, their subscriptions are removed, and the client returns
+   to `idle`. The next call starts a new token request.
+2. **Reconnect after close code 4401.** The SDK requests a fresh token,
+   sends it in the new connection's `auth` frame, and replays
+   subscriptions. If the request fails, it counts toward
+   `reconnect.maxAttempts` and the SDK requests a fresh token on the
+   next attempt after backoff. Other disconnects reuse the cached token.
 
 This is the safety net the SDK provides for token rotation: the consumer
 keeps the latest token reachable from inside the callback — typically a
@@ -85,12 +82,16 @@ the safety net for when that pre-emptive refresh missed.
 | `getToken` | `() => string \| Promise<string>` | required | Returns the auth token. |
 | `WebSocket` | `typeof WebSocket` | `globalThis.WebSocket` | Constructor override for non-browser hosts. |
 | `reconnect.maxAttempts` | `number` | `Infinity` | Cap on reconnect attempts. |
-| `reconnect.initialBackoffMs` | `number` | `1000` | Initial backoff. |
-| `reconnect.maxBackoffMs` | `number` | `30000` | Max backoff. |
+| `reconnect.initialBackoffMs` | `number` | `1000` | Upper bound for the first backoff delay. |
+| `reconnect.maxBackoffMs` | `number` | `30000` | Cap on the backoff delay. |
 | `reconnect.backoffMultiplier` | `number` | `2` | Backoff multiplier per attempt. |
 | `onError` | `(err: ProtocolError) => void` | — | Called when the server sends an `error` frame. |
 | `onStateChange` | `(state: ConnectionState) => void` | — | Called on connection state transitions. |
 | `publishSettleMs` | `number` | `250` | How long `publish()` waits for a possible error frame before resolving. |
+
+Each reconnect waits a random delay between zero and the current
+exponential backoff limit. The attempt count resets when an event
+arrives or the socket has been open for five seconds.
 
 ### `client.subscribe(stream, [key], callback) → Promise<SubscriptionId>`
 
@@ -135,6 +136,13 @@ of the documented wss-mux error codes (`unauthorized_subscribe`,
 per-subscription fatal codes the SDK automatically removes the
 subscription from its local map; for publish errors the awaited
 `publish()` promise rejects (and `onError` still fires for parity).
+
+When `rate_limited` names an active subscription, the SDK retries it
+with the same jittered backoff as reconnects, up to eight times. If
+the eighth retry is throttled, the SDK removes the subscription.
+`onError` fires for every error frame. Unsubscribing or closing cancels
+the pending retry. Reconnect cancels pending retries and replays
+subscriptions on the new socket.
 
 `ConnectionClosedError` is surfaced when the server closes with code
 `4400` (`bad_frame`), which indicates a protocol bug — the SDK does not
