@@ -629,6 +629,33 @@ async fn manual_interest_refresh_respects_disabled_relay() {
 }
 
 #[tokio::test]
+async fn producer_push_respects_disabled_relay_with_manually_set_peers() {
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::{spawn_relay, RelayBatch};
+
+    let mut config = interest_config();
+    config.peers.relay_enabled = false;
+    let state = AppState::new(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    state.set_peers(vec![wss_mux::peers::parse_peer_url(&format!(
+        "http://{address}"
+    ))
+    .unwrap()]);
+    spawn_relay(
+        &state,
+        RelayBatch {
+            events: vec![EventEnvelope {
+                stream: "messages".into(),
+                key: None,
+                payload: serde_json::Value::Null,
+            }],
+        },
+    );
+    assert_eq!(state.metrics().relay_events_relayed.get(), 0);
+}
+
+#[tokio::test]
 async fn manual_interest_refresh_skips_its_own_listener() {
     let state = selective_state();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -10,6 +10,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -37,11 +38,17 @@ class Peer(http.server.BaseHTTPRequestHandler):
             body = (b"\xa1\x67streams\x82\xa3\x66stream\x68messages"
                     b"\x68all_keys\xf4\x64keys\x83\x64room\x61a\x61b"
                     b"\xa4\x66stream\x65mixed\x68all_keys\xf5\x64keys\x80\x69broadcast\xf5")
+            if self.server.trailing_data.is_set():
+                body = b"\xa1\x67streams\x80\xff"
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/internal/relay":
+            if b"slow-first-run" in received:
+                self.server.stalled.set()
+                self.server.release_stalled.wait(timeout=3)
+                return
             if self.server.relay_redirect.is_set():
                 self.send_response(307)
                 self.send_header("Location", "/relayed")
@@ -111,7 +118,7 @@ def check_receiver(directory, port, tls):
                 proxy.shutdown()
 
 
-def certificate(directory):
+def certificate(directory, identities="IP:127.0.0.1,DNS:localhost"):
     def openssl(*args):
         subprocess.run(["openssl", *args], check=True, cwd=directory, capture_output=True)
 
@@ -125,7 +132,7 @@ def certificate(directory):
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
             "-keyout", "peer.key", "-out", "peer.csr")
     (directory / "extensions").write_text(
-        "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n"
+        f"basicConstraints=CA:FALSE\nsubjectAltName={identities}\nextendedKeyUsage=serverAuth\n"
     )
     openssl("x509", "-sha256", "-req", "-in", "peer.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "peer.pem")
@@ -149,13 +156,20 @@ def request(port, path, event=None):
         conn.close()
 
 
+def metric(port, name):
+    for line in request(port, "/metrics").splitlines():
+        if line.startswith(name + " "):
+            return float(line.split()[-1])
+    return 0
+
+
 def wait_metric(port, name, minimum=1):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         try:
-            for line in request(port, "/metrics").splitlines():
-                if line.startswith(name + " ") and float(line.split()[-1]) >= minimum:
-                    return float(line.split()[-1])
+            value = metric(port, name)
+            if value >= minimum:
+                return value
         except ConnectionRefusedError:
             pass
         time.sleep(0.02)
@@ -241,8 +255,40 @@ def run(binary, directory, peer, coalesce_ms, tls):
             finally:
                 peer.relay_redirect.clear()
 
+            for events in ([retained, broadcast], [retained, retained, broadcast]):
+                peer.stalled.clear()
+                peer.release_stalled.clear()
+                timeout_metric = 'wss_mux_relay_failed_total{reason="timeout"}'
+                previous_timeouts = metric(port, timeout_metric)
+                request(port, "/events/batch", {"events": [
+                    {**item, "payload": "slow-first-run" if item is retained else "must-not-overtake"}
+                    for item in events
+                ]})
+                assert peer.stalled.wait(timeout=3), "the pinned POST never reached the peer"
+                try:
+                    wait_metric(port, timeout_metric, previous_timeouts + 1)
+                    unexpected = peer.relayed.get(timeout=0.75)
+                    raise AssertionError(f"a later POST overtook the timed-out run: {unexpected!r}")
+                except queue.Empty:
+                    pass
+                finally:
+                    peer.release_stalled.set()
+
+            refresh_errors = 'wss_mux_relay_interest_refresh_total{result="error"}'
+            previous_errors = metric(port, refresh_errors)
+            peer.trailing_data.set()
+            try:
+                wait_metric(port, refresh_errors, previous_errors + 1)
+                request(port, "/events", event)
+                assert b"unwanted" in peer.relayed.get(timeout=3), (
+                    "trailing CBOR data must restore broadcast"
+                )
+            finally:
+                peer.trailing_data.clear()
+
+            previous_errors = metric(port, refresh_errors)
             peer.redirect.set()
-            wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="error"}')
+            wait_metric(port, refresh_errors, previous_errors + 1)
             request(port, "/events", event)
             assert b"unwanted" in peer.relayed.get(timeout=3), "failed refresh should restore broadcast"
             assert not peer.followed_redirect.is_set()
@@ -305,7 +351,49 @@ def check_ambiguous_hostname(binary, directory, peer):
             server.terminate()
 
 
+def serve_hostname_fixture():
+    class HostnamePeer(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.headers["Host"] != f"peer.invalid:{self.server.server_port}":
+                self.send_error(400)
+                return
+            if self.path == "/internal/interest":
+                snapshot = (b"\xa1\x67streams\x81\xa3\x66stream\x61s"
+                            b"\x68all_keys\xf4\x64keys\x81\x64room")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(snapshot)))
+                self.end_headers()
+                self.wfile.write(snapshot)
+            elif (self.path == "/internal/relay"
+                    and b"wanted-at-pin" in body and b"unwanted-at-pin" not in body):
+                self.send_response(204)
+                self.end_headers()
+            else:
+                self.send_error(400)
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), HostnamePeer
+    ) as peer:
+        directory = Path(tmp)
+        tls = certificate(directory, "DNS:peer.invalid")
+        peer.socket = tls.wrap_socket(peer.socket, server_side=True)
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        print(peer.server_port, flush=True)
+        print(directory / "ca.pem", flush=True)
+        try:
+            sys.stdin.buffer.read()
+        finally:
+            peer.shutdown()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--hostname-fixture"]:
+        serve_hostname_fixture()
+        sys.exit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the built wss-mux binary")
     binary = parser.parse_args().binary.resolve()
@@ -316,6 +404,9 @@ if __name__ == "__main__":
         peer.redirect = threading.Event()
         peer.relay_redirect = threading.Event()
         peer.followed_redirect = threading.Event()
+        peer.trailing_data = threading.Event()
+        peer.stalled = threading.Event()
+        peer.release_stalled = threading.Event()
         peer.interest_hosts = queue.Queue()
         peer.relayed = queue.Queue()
         threading.Thread(target=peer.serve_forever, daemon=True).start()

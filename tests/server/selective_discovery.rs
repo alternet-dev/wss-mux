@@ -300,3 +300,149 @@ async fn assert_https_interest_pins_resolver_answer(same_port: bool) {
     assert_eq!(state.peers().as_slice(), [peer]);
     worker.abort();
 }
+
+#[tokio::test]
+async fn late_refresh_failure_cannot_clear_newer_different_port_interest() {
+    use crate::server::relay::{refresh_peer_interests_with, InterestSnapshot};
+    use crate::server::CachedPeerInterest;
+
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    let address = "127.0.0.1:8443".parse().unwrap();
+    let peer = parse_peer_url("https://rotating.test:8443").unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let state = AppState::new(config);
+    state.set_peers(vec![peer.clone()]);
+    opt_in_stream(&state);
+
+    let (old_resolving, resolving) = tokio::sync::oneshot::channel();
+    let (release, proceed) = tokio::sync::oneshot::channel();
+    let old = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let resolver = std::sync::Mutex::new(Some((old_resolving, proceed)));
+            refresh_peer_interests_with(&state, listener, |_| {
+                let (old_resolving, proceed) = resolver.lock().unwrap().take().unwrap();
+                async move {
+                    old_resolving.send(()).unwrap();
+                    proceed.await.unwrap();
+                    Vec::new()
+                }
+            })
+            .await;
+        }
+    });
+    resolving.await.unwrap();
+    refresh_peer_interests_with(&state, listener, |_| ready(Vec::new())).await;
+
+    // Install the newer round's result without relying on system DNS or TLS.
+    state.set_peer_interest(
+        &peer,
+        Some(CachedPeerInterest::new(
+            InterestSnapshot::default(),
+            &["s".into()],
+            address,
+            state.interest_client().unwrap().clone(),
+        )),
+    );
+    release.send(()).unwrap();
+    old.await.unwrap();
+    assert_eq!(state.peer_interest(&peer).unwrap().address, address);
+}
+
+#[tokio::test]
+async fn pinned_client_construction_failure_is_metered() {
+    use crate::server::relay::refresh_peer_interests_with;
+
+    // AppState builds the ordinary and unpinned clients at startup. The
+    // pin needs to read the CA again after DNS resolves the hostname.
+    let ca = std::env::current_dir()
+        .unwrap()
+        .join("tests/server/peer-test-ca.pem");
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    let address = "127.0.0.1:8443".parse().unwrap();
+    let peer = parse_peer_url("https://peer.invalid:8443").unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peer_interest_auth_token = Some("interest".into());
+    let directory = std::env::temp_dir().join(format!("wss-mux-peer-ca-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let ca_copy = directory.join("ca.pem");
+    std::fs::copy(ca, &ca_copy).unwrap();
+    config.peers.ca_file = Some(ca_copy.clone());
+    let state = AppState::new(config);
+    std::fs::remove_file(ca_copy).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+    state.set_peers(vec![peer.clone()]);
+    opt_in_stream(&state);
+
+    refresh_peer_interests_with(&state, listener, |_| ready(vec![address])).await;
+
+    assert!(state.peer_interest(&peer).is_none());
+    assert!(state
+        .metrics()
+        .encode()
+        .contains("wss_mux_relay_interest_refresh_total{result=\"error\"} 1"));
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3 and OpenSSL for the loopback TLS peer"]
+async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
+    use crate::envelope::EventEnvelope;
+    use crate::server::relay::{refresh_peer_interests_with, RelayChunk};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct TlsPeer(Child);
+    impl Drop for TlsPeer {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut fixture = TlsPeer(
+        Command::new("python3")
+            .args(["tests/e2e/peer_interest.py", "--hostname-fixture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut startup = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+    let port: u16 = startup.next().unwrap().unwrap().parse().unwrap();
+    let ca = startup.next().unwrap().unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let other_port = if port == 8080 { 8443 } else { 8080 };
+    let peer = parse_peer_url(&format!("https://peer.invalid:{port}")).unwrap();
+    let wrong_name = parse_peer_url(&format!("https://wrong.invalid:{port}")).unwrap();
+    let mut config = config_with_peer(&peer);
+    config.peers.ca_file = Some(ca.into());
+    config.peer_interest_auth_token = Some("interest".into());
+    let events =
+        [("room", "wanted-at-pin"), ("missing", "unwanted-at-pin")].map(|(key, payload)| {
+            EventEnvelope {
+                stream: "s".into(),
+                key: Some(key.into()),
+                payload: payload.into(),
+            }
+        });
+
+    for listener_port in [port, other_port] {
+        let state = AppState::new(config.clone());
+        state.set_peers(vec![peer.clone(), wrong_name.clone()]);
+        opt_in_stream(&state);
+        let listener = SocketAddr::from(([192, 0, 2, 1], listener_port));
+        refresh_peer_interests_with(&state, listener, |_| ready(vec![address])).await;
+
+        assert_eq!(state.peer_interest(&peer).unwrap().address, address);
+        assert!(state.peer_interest(&wrong_name).is_none());
+        let routing = state.relay_routing();
+        let chunk = RelayChunk::new(&state, &events, &routing);
+        let delivery = chunk.filtered_delivery(&peer).unwrap();
+        assert_eq!(delivery.runs.len(), 1);
+        assert!(delivery.runs[0].pinned);
+        assert_eq!(delivery.runs[0].events, [&events[0]]);
+        let _ = chunk.send_to(&peer).await;
+        assert_eq!(state.metrics().relay_sent.get(), 1);
+    }
+}

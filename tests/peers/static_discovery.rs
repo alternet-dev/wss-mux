@@ -2,6 +2,25 @@ use super::*;
 use std::future::ready;
 
 #[tokio::test]
+async fn ipv6_wildcard_does_not_exclude_a_same_port_ipv4_peer() {
+    let listener: SocketAddr = "[::]:8080".parse().unwrap();
+    let remote: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let configured = parse_static_peers("http://127.0.0.1:8080,https://ipv4.test:8080").unwrap();
+    let addresses = resolve_static_interest_addresses(
+        &configured,
+        listener,
+        |ip| Some(ip),
+        |_| ready(vec![remote]),
+    )
+    .await;
+    assert_eq!(
+        addresses[&configured[1]],
+        StaticInterestAddress::Remote(remote)
+    );
+    assert!(!static_peer_is_listener(&configured[0], listener));
+}
+
+#[tokio::test]
 async fn static_interest_discovery_only_checks_same_port_https_hostnames() {
     let configured = parse_static_peers(
         "127.0.0.1:8080,localhost:8080,https://localhost:8443,https://local.example:8080",
