@@ -433,12 +433,15 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
   }
   sockets[3].close(CLOSE_UNAUTHENTICATED);
   assert.equal(client.connectionState, "closed");
+  assert.equal(client.subscriptionCount, 0);
   t.mock.timers.tick(1000);
   assert.equal(sockets.length, 4);
 });
 
 for (const signal of ["an event", "five seconds open"]) {
   test(`retry budget resets after ${signal}`, async (t) => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
     const { client, sockets, random } = controlledClient(t, {
       reconnect: { maxAttempts: 2 },
     });
@@ -449,6 +452,7 @@ for (const signal of ["an event", "five seconds open"]) {
     sockets[1].open();
 
     // Time on a previous socket cannot count toward the new socket.
+    now += 4999;
     t.mock.timers.tick(4999);
     sockets[1].close();
     t.mock.timers.tick(199);
@@ -459,6 +463,7 @@ for (const signal of ["an event", "five seconds open"]) {
     if (signal === "an event") {
       sockets[2].receive({ type: "event", id, stream: "chat", payload: null });
     } else {
+      now += 5000;
       t.mock.timers.tick(5000);
     }
 
@@ -469,6 +474,48 @@ for (const signal of ["an event", "five seconds open"]) {
     assert.equal(sockets.length, 4);
   });
 }
+
+test("five seconds open restores the retry budget before timers run", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { client, sockets, random } = controlledClient(t, {
+    reconnect: { maxAttempts: 1 },
+  });
+  random.mock.mockImplementation(() => 1);
+  await subscribeAndOpen(client, sockets);
+  sockets[0].close();
+  t.mock.timers.tick(100);
+  sockets[1].open();
+
+  // Advance elapsed time while the timer queue is paused.
+  now += 5000;
+  sockets[1].close();
+  assert.equal(client.connectionState, "reconnecting");
+  t.mock.timers.tick(100);
+  assert.equal(sockets.length, 3);
+});
+
+test("a subscription added in the ready callback is sent once", async (t) => {
+  let added;
+  const { client, sockets } = controlledClient(t, {
+    onStateChange: (state) => {
+      if (state === "ready" && sockets.length === 2) {
+        added = client.subscribe("new", () => {});
+      }
+    },
+  });
+  const id = await subscribeAndOpen(client, sockets);
+  sockets[0].close();
+  t.mock.timers.tick(50);
+  sockets[1].open();
+
+  assert.ok(added);
+  const newId = await added;
+  assert.deepEqual(
+    subscriptionFrames(sockets[1]).map((frame) => frame.id).sort(),
+    [id, newId],
+  );
+});
 
 test("reconnect delay samples zero, half, and nearly all of the computed limit", async (t) => {
   const { client, sockets, random } = controlledClient(t, {
@@ -534,6 +581,23 @@ test("unsubscribe cancels a pending retry while other subscriptions still retry"
   await client.unsubscribe(canceled);
   t.mock.timers.tick(50);
   assert.deepEqual(subscriptionFrames(socket).map((frame) => frame.id), [canceled, active, active]);
+});
+
+test("a fatal subscription error cancels a pending throttled retry", async (t) => {
+  const { client, sockets } = controlledClient(t);
+  const id = await subscribeAndOpen(client, sockets);
+  const [socket] = sockets;
+  throttle(socket, id);
+  socket.receive({
+    type: "error",
+    code: "unauthorized_subscribe",
+    message: "no audience match",
+    id,
+  });
+
+  assert.equal(client.subscriptionCount, 0);
+  t.mock.timers.tick(50);
+  assert.equal(subscriptionFrames(socket).length, 1);
 });
 
 test("reconnect cancels subscription retry timers and starts a fresh retry budget", async (t) => {
