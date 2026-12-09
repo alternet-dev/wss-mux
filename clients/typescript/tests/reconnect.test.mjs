@@ -2,6 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { WebSocketServer, WebSocket as WsClient } from "ws";
 
 import {
@@ -209,4 +210,354 @@ test("maxAttempts: gives up after the configured cap", async () => {
 
   await assert.rejects(() => client.subscribe("chat", () => {}));
   assert.ok(states.includes("closed"));
+});
+
+// Control socket events independently of token resolution and the retry clock.
+function controlledClient(t, options = {}) {
+  const sockets = [];
+  const states = [];
+  class Socket extends EventTarget {
+    OPEN = 1;
+    readyState = 0;
+    frames = [];
+
+    constructor() {
+      super();
+      sockets.push(this);
+    }
+
+    open() {
+      this.readyState = this.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }
+
+    close(code = 1006) {
+      this.readyState = 3;
+      this.dispatchEvent(Object.assign(new Event("close"), { code, reason: "" }));
+    }
+
+    receive(frame) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+    }
+
+    send(data) {
+      this.frames.push(JSON.parse(data));
+    }
+  }
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const random = t.mock.method(Math, "random", () => 0.5);
+  const client = new WssMuxClient({
+    wssUrl: "ws://example.test/stream",
+    getToken: () => "token",
+    WebSocket: Socket,
+    onStateChange: (state) => states.push(state),
+    ...options,
+    reconnect: { initialBackoffMs: 100, ...options.reconnect },
+  });
+  t.after(() => client.close());
+  return { client, sockets, states, random };
+}
+
+async function subscribeAndOpen(client, sockets) {
+  const subscription = client.subscribe("chat", () => {});
+  await nextTurn();
+  sockets[0].open();
+  return subscription;
+}
+
+async function assertSettled(promise) {
+  const pending = Symbol("pending");
+  assert.notEqual(await Promise.race([promise, nextTurn(pending)]), pending);
+}
+
+for (const waitForConnection of [true, false]) {
+  const callers = waitForConnection ? "with a waiting call" : "without waiting calls";
+  test(`close during reconnect backoff ${callers}`, async (t) => {
+    const { client, sockets } = controlledClient(t);
+    await subscribeAndOpen(client, sockets);
+    sockets[0].close();
+    assert.equal(client.connectionState, "reconnecting");
+    const waiting = waitForConnection
+      ? assert.rejects(client.subscribe("new", () => {}), /client closed/)
+      : Promise.resolve();
+
+    await client.close();
+    await assertSettled(waiting);
+    t.mock.timers.tick(100);
+    assert.equal(sockets.length, 1);
+    assert.equal(client.connectionState, "closed");
+  });
+}
+
+test("close during a pending token request rejects all waiting calls before the token arrives", async (t) => {
+  let resolveToken;
+  const { client, sockets, states } = controlledClient(t, {
+    getToken: () => new Promise((resolve) => { resolveToken = resolve; }),
+  });
+  const waiting = Promise.all([
+    assert.rejects(client.subscribe("chat", () => {}), /client closed/),
+    assert.rejects(client.publish("chat", {}), /client closed/),
+  ]);
+
+  await client.close();
+  try {
+    await assertSettled(waiting);
+  } finally {
+    resolveToken("token");
+    await nextTurn();
+  }
+  assert.deepEqual(states, ["connecting", "closing", "closed"]);
+  assert.equal(sockets.length, 0);
+  assert.equal(client.subscriptionCount, 0);
+});
+
+test("close during a background token refresh leaves no socket or unhandled rejection", async (t) => {
+  let resolveToken;
+  const { client, sockets, states, random } = controlledClient(t, {
+    getToken: () => sockets.length === 0
+      ? "token"
+      : new Promise((resolve) => { resolveToken = resolve; }),
+  });
+  random.mock.mockImplementation(() => 1);
+  await subscribeAndOpen(client, sockets);
+  sockets[0].close(CLOSE_UNAUTHENTICATED);
+  t.mock.timers.tick(100);
+  assert.equal(client.connectionState, "connecting");
+
+  await client.close();
+  resolveToken("fresh token");
+  await nextTurn();
+  assert.equal(sockets.length, 1);
+  assert.deepEqual(states.slice(-2), ["closing", "closed"]);
+});
+
+test("close before the socket opens keeps the socket and client closed", async (t) => {
+  const { client, sockets, states } = controlledClient(t);
+  const waiting = assert.rejects(client.subscribe("chat", () => {}), /client closed/);
+  await nextTurn();
+  assert.equal(sockets.length, 1);
+
+  await client.close();
+  await assertSettled(waiting);
+  sockets[0].open();
+  assert.equal(sockets[0].readyState, 3);
+  assert.deepEqual(sockets[0].frames, []);
+  assert.deepEqual(states, ["connecting", "closing", "closed"]);
+});
+
+test("initial token failure rejects waiting calls, removes their subscriptions, and permits a new connect", async (t) => {
+  let rejectToken;
+  let tokenRequests = 0;
+  const error = new Error("token unavailable");
+  const { client, sockets, states } = controlledClient(t, {
+    getToken: () => ++tokenRequests === 1
+      ? new Promise((_, reject) => { rejectToken = reject; })
+      : "new token",
+  });
+  const waiting = Promise.all([
+    assert.rejects(client.subscribe("first", () => {}), (err) => err === error),
+    assert.rejects(client.subscribe("second", () => {}), (err) => err === error),
+    assert.rejects(client.publish("chat", {}), (err) => err === error),
+  ]);
+
+  rejectToken(error);
+  await assertSettled(waiting);
+  assert.equal(client.connectionState, "idle");
+  assert.deepEqual(states, ["connecting", "idle"]);
+  assert.equal(client.subscriptionCount, 0);
+  assert.equal(sockets.length, 0);
+
+  const id = await subscribeAndOpen(client, sockets);
+  assert.equal(tokenRequests, 2);
+  assert.deepEqual(sockets[0].frames, [
+    { type: "auth", token: "new token" },
+    { type: "subscribe", id, stream: "chat" },
+  ]);
+});
+
+test("failed token refresh backs off and requests a fresh token before replaying subscriptions", async (t) => {
+  let tokenRequests = 0;
+  const { client, sockets, random } = controlledClient(t, {
+    getToken: () => {
+      if (++tokenRequests === 2) throw new Error("token unavailable");
+      return `token-${tokenRequests}`;
+    },
+    reconnect: { maxAttempts: 2 },
+  });
+  random.mock.mockImplementation(() => 1);
+  const id = await subscribeAndOpen(client, sockets);
+  sockets[0].close(CLOSE_UNAUTHENTICATED);
+
+  t.mock.timers.tick(100);
+  await nextTurn();
+  assert.equal(client.connectionState, "reconnecting");
+  assert.equal(tokenRequests, 2);
+  assert.equal(sockets.length, 1);
+  const waiting = client.subscribe("new", () => {});
+
+  t.mock.timers.tick(199);
+  assert.equal(tokenRequests, 2);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(tokenRequests, 3);
+  sockets[1].open();
+  const newId = await waiting;
+  assert.deepEqual(sockets[1].frames, [
+    { type: "auth", token: "token-3" },
+    { type: "subscribe", id, stream: "chat" },
+    { type: "subscribe", id: newId, stream: "new" },
+  ]);
+
+  // A failed refresh consumed one of the two attempts.
+  sockets[1].close(CLOSE_UNAUTHENTICATED);
+  assert.equal(client.connectionState, "closed");
+});
+
+test("refused tokens increase the retry delay limit and exhaust maxAttempts", async (t) => {
+  const { client, sockets, random } = controlledClient(t, {
+    reconnect: { maxAttempts: 3, maxBackoffMs: 250 },
+  });
+  random.mock.mockImplementation(() => 1);
+  await subscribeAndOpen(client, sockets);
+
+  for (const [attempt, delay] of [100, 200, 250].entries()) {
+    sockets[attempt].close(CLOSE_UNAUTHENTICATED);
+    t.mock.timers.tick(delay - 1);
+    await nextTurn();
+    assert.equal(sockets.length, attempt + 1);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.equal(sockets.length, attempt + 2);
+    sockets[attempt + 1].open();
+  }
+  sockets[3].close(CLOSE_UNAUTHENTICATED);
+  assert.equal(client.connectionState, "closed");
+  t.mock.timers.tick(1000);
+  assert.equal(sockets.length, 4);
+});
+
+for (const signal of ["an event", "five seconds open"]) {
+  test(`retry budget resets after ${signal}`, async (t) => {
+    const { client, sockets, random } = controlledClient(t, {
+      reconnect: { maxAttempts: 2 },
+    });
+    random.mock.mockImplementation(() => 1);
+    const id = await subscribeAndOpen(client, sockets);
+    sockets[0].close();
+    t.mock.timers.tick(100);
+    sockets[1].open();
+
+    // Time on a previous socket cannot count toward the new socket.
+    t.mock.timers.tick(4999);
+    sockets[1].close();
+    t.mock.timers.tick(199);
+    assert.equal(sockets.length, 2);
+    t.mock.timers.tick(1);
+    sockets[2].open();
+
+    if (signal === "an event") {
+      sockets[2].receive({ type: "event", id, stream: "chat", payload: null });
+    } else {
+      t.mock.timers.tick(5000);
+    }
+
+    sockets[2].close();
+    t.mock.timers.tick(99);
+    assert.equal(sockets.length, 3);
+    t.mock.timers.tick(1);
+    assert.equal(sockets.length, 4);
+  });
+}
+
+test("reconnect delay samples zero, half, and nearly all of the computed limit", async (t) => {
+  const { client, sockets, random } = controlledClient(t, {
+    reconnect: { initialBackoffMs: 1000, maxBackoffMs: 1000, maxAttempts: 3 },
+  });
+  await subscribeAndOpen(client, sockets);
+
+  for (const [attempt, [sample, delay]] of [[0, 0], [0.5, 500], [0.999, 999]].entries()) {
+    random.mock.mockImplementation(() => sample);
+    sockets[attempt].close();
+    if (delay > 0) {
+      t.mock.timers.tick(delay - 1);
+      assert.equal(sockets.length, attempt + 1);
+      t.mock.timers.tick(1);
+    } else {
+      t.mock.timers.tick(0);
+    }
+    assert.equal(sockets.length, attempt + 2);
+    sockets[attempt + 1].open();
+  }
+});
+
+function throttle(socket, id) {
+  socket.receive({ type: "error", code: "rate_limited", message: "throttled", id });
+}
+
+function subscriptionFrames(socket) {
+  return socket.frames.filter((frame) => frame.type === "subscribe");
+}
+
+test("a subscription gets eight retries and every throttle reaches onError", async (t) => {
+  const errors = [];
+  const { client, sockets } = controlledClient(t, {
+    reconnect: { maxBackoffMs: 400 },
+    onError: (err) => errors.push(err),
+  });
+  const id = await subscribeAndOpen(client, sockets);
+  const [socket] = sockets;
+
+  for (const [retry, delay] of [50, 100, 200, 200, 200, 200, 200, 200].entries()) {
+    throttle(socket, id);
+    t.mock.timers.tick(delay - 1);
+    assert.equal(subscriptionFrames(socket).length, retry + 1);
+    t.mock.timers.tick(1);
+    assert.deepEqual(subscriptionFrames(socket).at(-1), { type: "subscribe", id, stream: "chat" });
+    assert.equal(subscriptionFrames(socket).length, retry + 2);
+  }
+  throttle(socket, id);
+  t.mock.timers.tick(1000);
+  assert.equal(subscriptionFrames(socket).length, 9);
+  assert.equal(client.subscriptionCount, 0);
+  assert.deepEqual(errors.map((err) => [err.code, err.subscriptionId]), Array(9).fill(["rate_limited", id]));
+});
+
+test("unsubscribe cancels a pending retry while other subscriptions still retry", async (t) => {
+  const { client, sockets } = controlledClient(t);
+  const canceled = await subscribeAndOpen(client, sockets);
+  const active = await client.subscribe("active", () => {});
+  const [socket] = sockets;
+  throttle(socket, canceled);
+  throttle(socket, active);
+
+  await client.unsubscribe(canceled);
+  t.mock.timers.tick(50);
+  assert.deepEqual(subscriptionFrames(socket).map((frame) => frame.id), [canceled, active, active]);
+});
+
+test("reconnect cancels subscription retry timers and starts a fresh retry budget", async (t) => {
+  const { client, sockets, random } = controlledClient(t);
+  const id = await subscribeAndOpen(client, sockets);
+  throttle(sockets[0], id);
+  t.mock.timers.tick(50);
+  assert.equal(subscriptionFrames(sockets[0]).length, 2);
+  throttle(sockets[0], id);
+
+  random.mock.mockImplementationOnce(() => 0);
+  sockets[0].close();
+  t.mock.timers.tick(0);
+  sockets[1].open();
+  t.mock.timers.tick(100);
+  assert.equal(subscriptionFrames(sockets[1]).length, 1);
+
+  throttle(sockets[1], id);
+  t.mock.timers.tick(50);
+  assert.equal(subscriptionFrames(sockets[1]).length, 2);
+
+  throttle(sockets[1], id);
+  await client.close();
+  t.mock.timers.tick(100);
+  assert.equal(subscriptionFrames(sockets[1]).length, 2);
+  assert.equal(client.subscriptionCount, 0);
 });

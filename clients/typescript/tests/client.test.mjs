@@ -3,6 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { WebSocketServer, WebSocket as WsClient } from "ws";
 
 import { WssMuxClient, ProtocolError } from "../dist/index.js";
@@ -154,15 +155,25 @@ test("error frame invokes onError; fatal-per-sub codes drop the subscription", a
   await srv.close();
 });
 
-test("keep-open error (rate_limited) leaves the subscription intact", async () => {
+test("a throttled subscription retries with the same frame and receives events", { timeout: 2000 }, async (t) => {
   const srv = await startServer();
+  t.after(() => srv.close());
   const errors = [];
   const client = makeClient(srv.url, { onError: (e) => errors.push(e) });
+  t.after(() => client.close());
 
-  const id = await client.subscribe("chat", () => {});
-  await tick();
+  const subscribed = once(srv.wss, "connection");
+  let receive;
+  const event = new Promise((resolve) => { receive = resolve; });
+  const id = await client.subscribe("chat", "room-1", receive);
+  const [ws] = await subscribed;
+  // The first subscribe may still be in transit when subscribe() resolves.
+  while (!srv.frames.some((frame) => frame.type === "subscribe")) {
+    await once(ws, "message");
+  }
 
-  srv.clients[0].send(
+  const retried = once(ws, "message");
+  ws.send(
     JSON.stringify({
       type: "error",
       code: "rate_limited",
@@ -170,14 +181,16 @@ test("keep-open error (rate_limited) leaves the subscription intact", async () =
       id,
     }),
   );
-  await tick(20);
+  const [data] = await retried;
+  const frame = JSON.parse(data.toString());
+  assert.deepEqual(frame, { type: "subscribe", id, stream: "chat", key: "room-1" });
 
   assert.equal(errors.length, 1);
   assert.equal(errors[0].code, "rate_limited");
-  assert.equal(client.subscriptionCount, 1, "rate_limited keeps the sub");
+  assert.equal(client.subscriptionCount, 1);
 
-  await client.close();
-  await srv.close();
+  ws.send(JSON.stringify({ type: "event", id, stream: "chat", key: "room-1", payload: 42 }));
+  assert.equal((await event).payload, 42);
 });
 
 test("unsubscribe sends frame and is idempotent", async () => {
