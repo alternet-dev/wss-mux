@@ -403,11 +403,12 @@ advertisement. DNS hostnames still supply the TLS identity. Both requests
 ignore redirects. Broadcast events, events outside a snapshot's scope, and
 events for which the receiver opted out use the ordinary relay client's
 redirect policy. A batch with both kinds of delivery is split into consecutive
-POSTs to preserve event order. During interest discovery, a static HTTPS peer
-on the listener's port whose IP literal or resolved addresses all point at the
-listener is ineligible for interest requests. Its events use ordinary relay,
-which resolves hostnames at delivery time. HTTP peers and HTTPS hostnames with
-zero or multiple resolved addresses also receive unconditional broadcast.
+POSTs to preserve event order. At fixed-fleet startup, relay membership
+excludes static IP entries that match the bound listener. During interest
+discovery, a same-port HTTPS hostname whose resolved addresses all point at
+the listener is ineligible for interest requests. That hostname uses ordinary
+relay, which resolves it at delivery time. HTTP peers and HTTPS hostnames
+with zero or multiple resolved addresses also receive unconditional broadcast.
 The receiving TLS proxy forwards the request
 with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
 HTTP listeners return 404 for this route. On the proxy path, an unset or
@@ -459,14 +460,16 @@ as unknown and fail open to unconditional relay.
 This makes rolling upgrades and temporary coordination failures delivery-safe.
 
 Interest is refreshed on `WSS_MUX_PEER_DNS_REFRESH_SECS`. The refresh loop
-sleeps for that interval between rounds of interest requests.
+sleeps for that interval between rounds of interest requests. Each snapshot
+expires one refresh interval after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS`.
+Delivery falls back to ordinary broadcast when a snapshot expires.
 `WSS_MUX_PEER_RELAY=off` disables outbound interest requests, including
 manual refreshes. Request time adds to the interval between snapshots. A new
-subscription can miss selective events until a later refresh completes. A
-removed subscription can leave stale interest and cause unnecessary relay
-traffic to its peer, but that peer has already removed the subscription, so no
-event is delivered to the removed subscription. This staleness is part of the
-best-effort, at-most-once peer-relay contract.
+subscription can miss selective events until a later refresh completes or
+the snapshot expires. An unsubscribe can leave stale interest and cause
+unnecessary relay traffic to its peer without delivery to the removed
+subscription. This staleness is part of the best-effort, at-most-once
+peer-relay contract.
 
 ## Forward compatibility
 

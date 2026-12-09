@@ -438,7 +438,10 @@ same-port HTTPS addresses, then fetches interest from eligible HTTPS peers.
 The round reuses each same-port lookup to identify the listener and to pin
 HTTPS interest requests. The worker waits for those requests to complete before
 sleeping for `WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). Slow DNS
-lookups and interest requests add to the time between rounds. Set
+lookups and interest requests add to the time between rounds. Each cached
+advertisement expires one refresh interval after receipt, plus
+`WSS_MUX_PEER_RELAY_TIMEOUT_MS` (default 500 ms). If the next refresh is late
+or stops, expired advertisements fall back to ordinary broadcast. Set
 `WSS_MUX_PEER_RELAY=off` to disable outbound interest requests. Filtering
 happens after coalescing. A mixed batch can produce multiple POSTs to a peer,
 in event order. Broadcast events always use the ordinary relay client's
@@ -447,12 +450,11 @@ client with redirects disabled.
 
 The freshness tradeoff is explicit:
 
-- A new subscription can miss selective events until a later interest refresh
-  completes. Its delay includes the wait for the next cycle plus
-  peer-interest request time, so the configured interval is not a hard upper
-  bound.
+- A new subscription can miss selective events while a fresh advertisement
+  still records no matching interest. A later refresh or the advertisement's
+  expiry lets delivery resume.
 - An unsubscribe can leave stale interest until a later refresh completes,
-  causing extra peer relay traffic but no delivery to the removed
+  causing extra peer relay traffic without delivery to the removed
   subscription.
 - A missing, invalid, unauthorized, or unreachable interest response is
   treated as unknown and fails open to unconditional relay. This keeps
@@ -478,12 +480,14 @@ explicitly.
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-List only the other instances on each node. The server publishes every
-configured static peer and counts it in `wss_mux_peers_known`, even if it
-points to the listener. With active selective relay, the worker skips interest
-requests to same-port HTTPS peers that point only at the listener. Delivery to
-those peers uses ordinary relay and its normal DNS resolution. A hostname that
-moves to a remote peer can receive events before the next interest refresh.
+List only the other instances on each node, using their hostnames, IP
+addresses, or TLS terminators. At startup, the server excludes static IP
+entries that match its bound listener and counts the published destinations
+in `wss_mux_peers_known`. With active selective relay, the
+worker skips interest requests to same-port HTTPS hostnames that point only
+at the listener. Delivery to those hostnames uses ordinary relay and its normal
+DNS resolution. A hostname that moves to a remote peer can receive events
+before the next interest refresh.
 
 Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
 list the other instances' HTTPS terminators on each node and configure a

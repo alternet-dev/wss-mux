@@ -605,7 +605,9 @@ Start the peer refresher and relay flusher before serving. The refresher
 manages membership and outbound interest requests. The flusher drains the
 outbound queue when coalescing is enabled and returns immediately otherwise.
 Keep the refresher handle in the serving scope so it stops when serving
-finishes or the serving task is canceled.
+finishes or the serving task is canceled. If the same `AppState` keeps
+serving, cached advertisements expire after `state.config().peers.dns_refresh`
+plus `state.config().peers.relay_timeout` and delivery returns to broadcast.
 
 ```rust
 {
@@ -618,16 +620,16 @@ finishes or the serving task is canceled.
 }
 ```
 
-For a fixed fleet the worker publishes all configured peers immediately.
-With an interest token and a selective stream, it checks same-port HTTPS
-peers each round. If an IP literal or all of a hostname's resolved addresses
-point at the listener, it skips the interest request and uses ordinary relay
-for that peer. Other lookup results are reused for HTTPS interest requests.
-Ordinary relay uses the configured membership and the relay client's normal
-DNS resolution.
+For a fixed fleet the worker immediately publishes configured peers after
+excluding IP literals that match the listener's address and port. With an
+interest token and a selective stream, it checks same-port HTTPS hostnames
+each round. If all of a hostname's resolved addresses point at the listener,
+it skips the interest request and uses ordinary relay for that peer. Other
+lookup results are reused for HTTPS interest requests. Ordinary relay uses
+the relay client's normal DNS resolution.
 
-If you manage membership yourself, publish the destinations for all streams
-with `state.set_peers(peers)`. Run
+If you manage membership yourself, publish the other instances' destinations
+for all streams with `state.set_peers(peers)`. Run
 `wss_mux::server::relay::refresh_peer_interests(&state, local_addr).await`
 after peer or manifest changes. Pass the bound listener address from
 `listener.local_addr()` so refresh applies the same peer eligibility checks

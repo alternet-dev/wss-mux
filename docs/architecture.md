@@ -222,14 +222,15 @@ occupancy is near zero outside fanout bursts.
   local subscriber) over `wss_mux_relay_events_relayed_total`. See
   `docs/operations.md`. A stream can opt into selective relay: peers
   expose bounded, aggregate stream/key interest snapshots, and senders
-  retain them until a later refresh changes them. The refresh loop sleeps
-  after each round of interest requests. Fixed fleets check same-port HTTPS
-  peers for listener addresses and reuse hostname lookups to pin interest
-  requests. Peers that resolve only to the listener stay on ordinary broadcast
-  and receive no interest requests.
-  These snapshots contain aggregate keys and stay in memory. Missing data
-  and receiver opt-outs use ordinary broadcast. The HTTPS client uses a
-  dedicated peer-interest bearer distinct from the producer and SSE read tokens.
+  use them for up to one refresh interval plus one relay request timeout.
+  The refresh loop sleeps after each round of interest requests. Fixed fleets
+  exclude static IP entries that match the listener at startup. Interest
+  refresh checks same-port HTTPS hostnames for listener addresses and reuses
+  the lookups to pin interest requests. Hostnames that resolve only to the
+  listener stay on ordinary broadcast and receive no interest requests.
+  These snapshots contain aggregate keys and stay in memory. Missing or
+  expired data and receiver opt-outs use ordinary broadcast. The HTTPS client
+  uses a dedicated peer-interest bearer distinct from the producer and SSE read tokens.
   A snapshot records its request scope; streams outside that scope fail open
   rather than looking unwanted.
   The counters are process-wide and unlabeled: the unwanted/relayed ratio
