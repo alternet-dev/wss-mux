@@ -18,6 +18,10 @@ use crate::server::{AppState, CachedPeerInterest, RelayRouting};
 mod discovery;
 pub use discovery::spawn_peer_refresher;
 
+#[cfg(test)]
+#[path = "../../tests/server/relay_hot_path.rs"]
+mod relay_hot_path;
+
 /// Maximum exact keys advertised for one stream. Above this bound the
 /// peer advertises `all_keys`, preserving delivery while bounding each
 /// cached snapshot.

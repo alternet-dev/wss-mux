@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 
@@ -23,6 +24,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         received = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/internal/interest":
+            self.server.interest_hosts.put(self.headers["Host"])
             if self.headers.get("Authorization") != "Bearer test-interest":
                 self.send_error(401)
                 return
@@ -113,7 +115,7 @@ def certificate(directory):
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
             "-keyout", "peer.key", "-out", "peer.csr")
     (directory / "extensions").write_text(
-        "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+        "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n"
     )
     openssl("x509", "-sha256", "-req", "-in", "peer.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "peer.pem")
@@ -216,6 +218,41 @@ def run(binary, directory, peer, coalesce_ms, tls):
             server.terminate()
 
 
+def check_ambiguous_hostname(binary, directory, peer):
+    hosts = socket.getaddrinfo("localhost", peer.server_port, type=socket.SOCK_STREAM)
+    if len({host[4][0] for host in hosts}) < 2:
+        return
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    manifest = directory / "streams.yaml"
+    manifest.write_text("version: 1\nstreams:\n  - stream: messages\n"
+                        "    subscribe: [member]\n    selective_relay: true\n")
+    env = {
+        "WSS_MUX_LISTEN_ADDR": f"127.0.0.1:{port}",
+        "WSS_MUX_PUSH_AUTH_TOKEN": "test-push",
+        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN": "test-interest",
+        "WSS_MUX_HANDSHAKE_SIGNING_KEY": "test-key",
+        "WSS_MUX_STREAMS_MANIFEST_PATH": str(manifest),
+        "WSS_MUX_PEER_CA_FILE": str(directory / "ca.pem"),
+        "WSS_MUX_PEERS": f"https://localhost:{peer.server_port},https://127.0.0.1:{peer.server_port}",
+        "WSS_MUX_PEER_DNS_REFRESH_SECS": "1",
+    }
+    peer.redirect.clear()
+    peer.interest_hosts = queue.Queue()
+    with subprocess.Popen([binary], env=env) as server:
+        try:
+            wait_metric(port, 'wss_mux_relay_interest_refresh_total{result="ok"}', 2)
+            hosts = Counter(peer.interest_hosts.get(timeout=2) for _ in range(2))
+            assert hosts == {f"127.0.0.1:{peer.server_port}": 2}, hosts
+            event = {"stream": "messages", "key": "missing", "payload": "ambiguous-peer"}
+            request(port, "/events", event)
+            assert b"ambiguous-peer" in peer.relayed.get(timeout=3)
+            wait_metric(port, "wss_mux_relay_events_skipped_total")
+        finally:
+            server.terminate()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the built wss-mux binary")
@@ -226,12 +263,14 @@ if __name__ == "__main__":
         peer.socket = tls.wrap_socket(peer.socket, server_side=True)
         peer.redirect = threading.Event()
         peer.followed_redirect = threading.Event()
+        peer.interest_hosts = queue.Queue()
         peer.relayed = queue.Queue()
         threading.Thread(target=peer.serve_forever, daemon=True).start()
         try:
             for coalesce_ms in (0, 10):
                 peer.redirect.clear()
                 run(binary, directory, peer, coalesce_ms, tls)
+            check_ambiguous_hostname(binary, directory, peer)
         finally:
             peer.shutdown()
     print("Verified HTTPS interest refresh, selective delivery, and redirect fallback.")

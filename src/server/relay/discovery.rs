@@ -1,6 +1,10 @@
 use crate::config::PeerConfig;
 use crate::server::AppState;
 
+#[cfg(test)]
+#[path = "../../../tests/server/selective_discovery.rs"]
+mod selective_discovery;
+
 /// Both workers use the configured cadence. Disabling relay silences both.
 fn peer_refresh_interval(peer_cfg: &PeerConfig) -> Option<std::time::Duration> {
     peer_cfg.relay_enabled.then_some(peer_cfg.dns_refresh)

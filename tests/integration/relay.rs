@@ -333,6 +333,77 @@ async fn interest_endpoint_requires_auth_and_advertises_aggregate_keys() {
     drop(client);
 }
 
+#[tokio::test]
+async fn interest_response_budget_preserves_small_and_absent_streams() {
+    let state = test_state();
+    state.set_manifest(
+        Manifest::from_str(
+            "version: 1\nstreams:\n  - {stream: a_large, subscribe: [member], selective_relay: true}\n  - {stream: b_large, subscribe: [member], selective_relay: true}\n  - {stream: small, subscribe: [member], selective_relay: true}\n  - {stream: absent, subscribe: [member], selective_relay: true}\n",
+            std::path::Path::new("test.yaml"),
+        )
+        .unwrap(),
+    );
+    let prefix = "k".repeat(300 * 1024);
+    for stream in ["a_large", "b_large"] {
+        for n in 0..2 {
+            state
+                .registry()
+                .subscribe(stream, n, format!("sub-{n}"), Some(format!("{prefix}{n}")));
+        }
+    }
+    state
+        .registry()
+        .subscribe("small", 2, "small".into(), Some("exact".into()));
+    let addr = spawn_server(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(&serde_json::json!({
+            "streams": ["a_large", "b_large", "small", "absent", "small"]
+        })))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let bytes = response.bytes().await.unwrap();
+    assert!(
+        bytes.len() <= 1024 * 1024,
+        "response was {} bytes",
+        bytes.len()
+    );
+    let snapshot: serde_json::Value = ciborium::from_reader(bytes.as_ref()).unwrap();
+    let streams = snapshot["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 3);
+    assert_eq!(streams[0]["stream"], "a_large");
+    assert_eq!(streams[0]["all_keys"], false);
+    assert_eq!(streams[0]["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        streams[1],
+        serde_json::json!({"stream": "b_large", "all_keys": true, "keys": []})
+    );
+    assert_eq!(
+        streams[2],
+        serde_json::json!({"stream": "small", "all_keys": false, "keys": ["exact"]})
+    );
+}
+
+#[tokio::test]
+async fn interest_response_rejects_unrepresentable_stream_names() {
+    let addr = spawn_server(selective_state()).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/internal/interest"))
+        .header("X-Forwarded-Proto", "https")
+        .bearer_auth(PEER_INTEREST_TOKEN)
+        .body(cbor_batch(
+            &serde_json::json!({"streams": ["s".repeat(1024 * 1024)]}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 #[test]
 fn producer_and_interest_credentials_must_be_distinct() {
     let mut config = test_config();
