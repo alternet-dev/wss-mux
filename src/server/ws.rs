@@ -7,9 +7,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::ws::{
-    CloseFrame as AxumCloseFrame, Message as AxumMessage, WebSocket, WebSocketUpgrade,
-};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -32,8 +29,7 @@ use tokio_tungstenite::WebSocketStream;
 use crate::auth::{audience_admits, AuthError, Claims};
 use crate::config::WS_REPLY_HEADROOM;
 use crate::connection::{
-    control_channel, event_channel, ConnId, EventRx, Outbound, OutboundRx, OutboundTx,
-    SubscriptionItem,
+    control_channel, ConnId, ControlRx, ControlTx, Outbound, OutboundRx, QueuedEvent,
 };
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{ClientFrame, ClientFrameKind, ClientMessage, EventEnvelope, ServerFrame};
@@ -47,131 +43,16 @@ use crate::server::metrics::{
 use crate::server::relay::{spawn_relay, RelayBatch};
 use crate::server::AppState;
 
-pub const SUBPROTOCOL: &str = "wss-mux";
-pub const SUBPROTOCOL_CBOR: &str = "wss-mux.cbor";
+const SUBPROTOCOL: &str = "wss-mux";
+const SUBPROTOCOL_CBOR: &str = "wss-mux.cbor";
 
 /// Per-connection wire encoding, fixed at subprotocol negotiation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Codec {
+enum Codec {
     /// `wss-mux` — frames as UTF-8 JSON text messages.
     Json,
     /// `wss-mux.cbor` — frames as CBOR binary messages.
     Cbor,
-}
-
-/// Handle an upgrade supplied by an Axum router.
-///
-/// The idle deadline is refreshed by complete messages and control frames
-/// exposed by Axum. The `/stream` route in [`super::build_app`] also counts
-/// bytes read while assembling a fragmented message.
-pub async fn ws_handler(
-    ws: WebSocketUpgrade,
-    headers: HeaderMap,
-    State(state): State<AppState>,
-) -> Response {
-    let Some(codec) = negotiate_codec(&headers) else {
-        return missing_subprotocol();
-    };
-    let max = state.config().max_frame_bytes;
-    ws.protocols([SUBPROTOCOL_CBOR, SUBPROTOCOL])
-        .max_frame_size(max)
-        .max_message_size(max)
-        .on_upgrade(move |socket| async move {
-            let activity =
-                (!state.config().ping_interval.is_zero()).then(|| Mutex::new(Instant::now()));
-            let socket = AxumSocket {
-                socket,
-                activity: activity.as_ref(),
-            };
-            handle_socket(socket, state, codec, activity.as_ref()).await;
-        })
-}
-
-// Axum exposes complete messages. The built-in route also observes reads
-// while a fragmented message is being assembled.
-struct AxumSocket<'a> {
-    socket: WebSocket,
-    activity: Option<&'a Mutex<Instant>>,
-}
-
-impl Stream for AxumSocket<'_> {
-    type Item = Result<Message, WsError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.socket.poll_next_unpin(cx) {
-            Poll::Ready(Some(Ok(message))) => {
-                if let Some(last_read) = self.activity {
-                    *last_read.lock().unwrap() = Instant::now();
-                }
-                Poll::Ready(Some(Ok(from_axum_message(message))))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(axum_websocket_error(error)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl Sink<Message> for AxumSocket<'_> {
-    type Error = WsError;
-
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        self.socket
-            .poll_ready_unpin(cx)
-            .map_err(axum_websocket_error)
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), WsError> {
-        self.socket
-            .start_send_unpin(to_axum_message(message))
-            .map_err(axum_websocket_error)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        self.socket
-            .poll_flush_unpin(cx)
-            .map_err(axum_websocket_error)
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        self.socket
-            .poll_close_unpin(cx)
-            .map_err(axum_websocket_error)
-    }
-}
-
-fn axum_websocket_error(error: axum::Error) -> WsError {
-    match error.into_inner().downcast::<WsError>() {
-        Ok(error) => *error,
-        Err(error) => WsError::Io(io::Error::other(error)),
-    }
-}
-
-fn from_axum_message(message: AxumMessage) -> Message {
-    match message {
-        AxumMessage::Text(text) => Message::Text(text),
-        AxumMessage::Binary(bytes) => Message::Binary(bytes),
-        AxumMessage::Ping(bytes) => Message::Ping(bytes),
-        AxumMessage::Pong(bytes) => Message::Pong(bytes),
-        AxumMessage::Close(frame) => Message::Close(frame.map(|frame| CloseFrame {
-            code: CloseCode::from(frame.code),
-            reason: frame.reason,
-        })),
-    }
-}
-
-fn to_axum_message(message: Message) -> AxumMessage {
-    match message {
-        Message::Text(text) => AxumMessage::Text(text),
-        Message::Binary(bytes) => AxumMessage::Binary(bytes),
-        Message::Ping(bytes) => AxumMessage::Ping(bytes),
-        Message::Pong(bytes) => AxumMessage::Pong(bytes),
-        Message::Close(frame) => AxumMessage::Close(frame.map(|frame| AxumCloseFrame {
-            code: frame.code.into(),
-            reason: frame.reason,
-        })),
-        Message::Frame(_) => unreachable!("the writer sends complete messages"),
-    }
 }
 
 fn missing_subprotocol() -> Response {
@@ -303,8 +184,7 @@ fn encode_frame(codec: Codec, frame: &impl Serialize) -> Option<Message> {
 
 /// Effective per-subscription send-queue depth: the stream's manifest
 /// `queue_depth` if set (`0` ⇒ unlimited), else the global default
-/// (`WSS_MUX_QUEUE_DEPTH`, also `0` ⇒ unlimited). The value is passed
-/// straight to `outbound_channel` (which treats `0` as unbounded).
+/// (`WSS_MUX_QUEUE_DEPTH`, also `0` ⇒ unlimited).
 fn effective_cap(manifest: Option<&Manifest>, stream: &str, global: usize) -> usize {
     manifest
         .and_then(|m| m.stream(stream).and_then(|s| s.queue_depth))
@@ -315,12 +195,12 @@ fn effective_cap(manifest: Option<&Manifest>, stream: &str, global: usize) -> us
 // cannot build up a second queue of receiver registrations.
 #[derive(Default)]
 struct SubscriptionReceivers {
-    streams: Mutex<StreamMap<String, EventRx>>,
+    streams: Mutex<StreamMap<String, OutboundRx>>,
     changed: Notify,
 }
 
 impl SubscriptionReceivers {
-    fn insert(&self, id: String, rx: EventRx, limit: usize) {
+    fn insert(&self, id: String, rx: OutboundRx, limit: usize) {
         let mut streams = self.streams.lock().unwrap();
         if streams.len() >= limit {
             // A writer stalled in a send has not polled away retired
@@ -342,7 +222,7 @@ impl SubscriptionReceivers {
         self.streams.lock().unwrap().remove(id);
     }
 
-    async fn next(&self) -> SubscriptionItem {
+    async fn next(&self) -> QueuedEvent {
         loop {
             tokio::select! {
                 _ = self.changed.notified() => {}
@@ -402,8 +282,9 @@ async fn handle_socket_with_verifier(
     let conn_id = state.next_conn_id();
     let cfg = state.config();
     let reply_full = Arc::new(Notify::new());
-    let (control_tx, control_rx) = control_channel(WS_REPLY_HEADROOM, reply_full.clone());
-    let (revocation_tx, revocation_rx) = control_channel(cfg.max_subscriptions, reply_full.clone());
+    let (control_tx, control_rx) = control_channel(WS_REPLY_HEADROOM, Some(reply_full.clone()));
+    let (revocation_tx, revocation_rx) =
+        control_channel(cfg.max_subscriptions, Some(reply_full.clone()));
     state.register_control(conn_id, control_tx.clone());
     state.metrics().connections_total.inc();
     state.metrics().connections_active.inc();
@@ -552,8 +433,8 @@ fn close_message(code: u16, reason: String) -> Message {
 
 async fn writer_loop(
     writer: &mut (impl Sink<Message, Error = WsError> + Unpin),
-    mut control_rx: OutboundRx,
-    mut revocation_rx: OutboundRx,
+    mut control_rx: ControlRx,
+    mut revocation_rx: ControlRx,
     subs: &SubscriptionReceivers,
     write_timeout: Duration,
     ping_interval: Duration,
@@ -573,20 +454,16 @@ async fn writer_loop(
                 }
                 continue;
             }
-            revocation = revocation_rx.recv() => match revocation {
+            revocation = revocation_rx.next() => match revocation {
                 Some(item) => item,
                 None => return Ok(()),
             },
-            control = control_rx.recv() => match control {
+            control = control_rx.next() => match control {
                 Some(item) => item,
                 None => return Ok(()),
             },
             event = subs.next() => {
-                let message = match event {
-                    SubscriptionItem::Event { id, envelope } => encode_frame(codec, &envelope.frame(&id)),
-                    SubscriptionItem::Frame(Outbound::Frame(frame)) => encode_frame(codec, &frame),
-                    SubscriptionItem::Frame(Outbound::Close { .. }) => None,
-                };
+                let message = encode_frame(codec, &event.envelope().frame(event.id()));
                 if let Some(message) = message {
                     if !write_message(writer, message, write_timeout).await? {
                         return Ok(());
@@ -686,7 +563,7 @@ fn reload_subscriptions(
     conn_id: ConnId,
     manifest: Option<&Manifest>,
     principals: &[String],
-    revocations: &OutboundTx,
+    revocations: &ControlTx,
     receivers: &SubscriptionReceivers,
 ) {
     for (id, stream, cap) in state.live_subscriptions(conn_id) {
@@ -757,8 +634,8 @@ async fn authenticate_before_deadline(
 }
 
 struct Replies<'a> {
-    ordinary: &'a OutboundTx,
-    revocations: &'a OutboundTx,
+    ordinary: &'a ControlTx,
+    revocations: &'a ControlTx,
 }
 
 async fn reader_loop(
@@ -936,18 +813,16 @@ async fn reader_loop(
                     &stream,
                     state.config().queue_depth,
                 );
-                let (sub_tx, sub_rx) = event_channel(cap);
-                receivers.insert(id.clone(), sub_rx, cfg.max_subscriptions);
-                state.register_event_sender(
+                let sub_rx = state.subscribe(
                     &stream,
                     Binding {
                         conn_id,
-                        sub_id: id,
+                        sub_id: id.clone(),
                         key,
                     },
-                    sub_tx,
                     cap,
                 );
+                receivers.insert(id, sub_rx, cfg.max_subscriptions);
             }
             (ClientFrame::Unsubscribe { id }, Some(_)) => {
                 state.remove_sub_sender(conn_id, &id);
@@ -1394,18 +1269,16 @@ mod tests {
     fn retiring_a_subscription_does_not_wait_for_the_writer_map() {
         let state = AppState::new(config());
         let receivers = SubscriptionReceivers::default();
-        let (tx, rx) = event_channel(1);
-        receivers.insert("s".into(), rx, 1);
-        state.register_event_sender(
+        let rx = state.subscribe(
             "events",
             Binding {
                 conn_id: 1,
                 sub_id: "s".into(),
                 key: None,
             },
-            tx,
             1,
         );
+        receivers.insert("s".into(), rx, 1);
         let writer_map = receivers.streams.lock().unwrap();
         let (done, result) = std::sync::mpsc::channel();
         let dispatch_state = state.clone();
@@ -1429,7 +1302,15 @@ mod tests {
         dispatch.join().unwrap();
         assert_eq!(result.expect("retirement waited for the writer map"), 1);
         assert_eq!(state.metrics().subscriptions_active.get(), 0);
-        let (_next_tx, next_rx) = event_channel(1);
+        let next_rx = state.subscribe(
+            "events",
+            Binding {
+                conn_id: 1,
+                sub_id: "next".into(),
+                key: None,
+            },
+            1,
+        );
         receivers.insert("next".into(), next_rx, 1);
         let streams = receivers.streams.lock().unwrap();
         assert_eq!(streams.len(), 1, "receiver slots must remain bounded");
@@ -1440,18 +1321,16 @@ mod tests {
     async fn reload_resize_cannot_restore_a_retired_subscription() {
         let state = AppState::new(config());
         let receivers = SubscriptionReceivers::default();
-        let (tx, rx) = event_channel(1);
-        receivers.insert("s".into(), rx, 1);
-        state.register_event_sender(
+        let rx = state.subscribe(
             "events",
             Binding {
                 conn_id: 1,
                 sub_id: "s".into(),
                 key: None,
             },
-            tx,
             1,
         );
+        receivers.insert("s".into(), rx, 1);
 
         // Dispatch retires the subscription after reload sees it live.
         assert!(state.sub_sender(1, "s").is_some());

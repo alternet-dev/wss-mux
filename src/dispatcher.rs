@@ -133,9 +133,10 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::connection::{event_channel, outbound_channel, Outbound, SubscriptionItem};
+    use crate::connection::{control_channel, Outbound, OutboundRx};
     use crate::envelope::ServerFrame;
     use crate::registry::Binding;
+    use futures_util::{FutureExt, StreamExt};
     use serde_json::json;
 
     fn test_config(queue_depth: usize) -> Config {
@@ -161,32 +162,16 @@ mod tests {
         }
     }
 
-    /// Register a subscription end-to-end the way the reader does: a
-    /// per-sub channel of `cap` plus a binding in the registry.
-    fn subscribe(
-        state: &AppState,
-        conn: u64,
-        sub: &str,
-        stream: &str,
-        cap: usize,
-    ) -> OutboundRxHandle {
-        let (tx, rx) = outbound_channel(cap);
-        state.register_sub_sender(conn, sub, tx, cap);
-        state.registry().subscribe(stream, conn, sub.into(), None);
-        OutboundRxHandle(rx)
-    }
-
-    // Keeps the per-sub receiver alive in tests (dropping it would make
-    // try_send return Closed). `recv` drains synchronously.
-    struct OutboundRxHandle(crate::connection::OutboundRx);
-    impl OutboundRxHandle {
-        fn try_drain(&mut self) -> Vec<Outbound> {
-            let mut out = Vec::new();
-            while let Ok(v) = self.0.try_recv() {
-                out.push(v);
-            }
-            out
-        }
+    fn subscribe(state: &AppState, conn: u64, sub: &str, stream: &str, cap: usize) -> OutboundRx {
+        state.subscribe(
+            stream,
+            Binding {
+                conn_id: conn,
+                sub_id: sub.into(),
+                key: None,
+            },
+            cap,
+        )
     }
 
     #[test]
@@ -239,57 +224,12 @@ mod tests {
         );
 
         assert_eq!(stats.delivered, 1);
-        let drained = rx.try_drain();
-        assert_eq!(drained.len(), 1);
-        let id = match &drained[0] {
-            Outbound::Frame(ServerFrame::Event { id, .. }) => id,
-            Outbound::Frame(ServerFrame::Error { .. }) | Outbound::Close { .. } => {
-                panic!("expected event frame")
-            }
-        };
-        assert_eq!(id, "s1");
+        assert_eq!(rx.try_recv().unwrap().id(), "s1");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn websocket_fanout_shares_the_event_payload() {
-        let state = AppState::new(test_config(8));
-        let subscribe = |conn, id: &str| {
-            let (tx, rx) = event_channel(8);
-            state.register_event_sender(
-                "chat_messages",
-                Binding {
-                    conn_id: conn,
-                    sub_id: id.into(),
-                    key: None,
-                },
-                tx,
-                8,
-            );
-            rx
-        };
-        let mut a = subscribe(1, "a");
-        let mut b = subscribe(2, "b");
-        let stats = dispatch(
-            &state,
-            EventEnvelope {
-                stream: "chat_messages".into(),
-                key: None,
-                payload: json!({"text": "shared"}),
-            },
-            EventOrigin::Producer,
-        );
-        assert_eq!(stats.delivered, 2);
-        let Ok(SubscriptionItem::Event { envelope: a, .. }) = a.try_recv() else {
-            panic!("first subscriber did not receive an event");
-        };
-        let Ok(SubscriptionItem::Event { envelope: b, .. }) = b.try_recv() else {
-            panic!("second subscriber did not receive an event");
-        };
-        assert!(Arc::ptr_eq(&a, &b), "fanout copied the envelope");
-    }
-
-    #[test]
-    fn library_fanout_retains_the_original_payload_until_consumed() {
+    fn fanout_shares_the_original_payload_across_bounded_and_unbounded_queues() {
         let state = AppState::new(test_config(8));
         let mut a = subscribe(&state, 1, "a", "events", 8);
         let mut b = subscribe(&state, 2, "b", "events", 0);
@@ -305,31 +245,29 @@ mod tests {
             EventOrigin::Producer,
         );
         assert_eq!(stats.delivered, 2);
-        assert_eq!(a.try_drain().len(), 1);
-        let received = b.try_drain();
-        let [Outbound::Frame(ServerFrame::Event { id, payload, .. })] = received.as_slice() else {
-            panic!("expected one library event");
-        };
-        assert_eq!(id, "b");
-        assert_eq!(payload.as_str().unwrap().as_ptr(), original);
+        let a = a.try_recv().unwrap();
+        let b = b.try_recv().unwrap();
+        assert!(std::ptr::eq(a.envelope(), b.envelope()));
+        for (event, expected_id) in [(a, "a"), (b, "b")] {
+            assert_eq!(event.id(), expected_id);
+            let payload = event.envelope().payload.as_str().unwrap();
+            assert_eq!(payload.as_ptr(), original);
+        }
     }
 
     #[test]
     fn a_matched_sender_cannot_route_to_a_reused_subscription_id() {
         let state = AppState::new(test_config(8));
         let register = |key: &str| {
-            let (tx, rx) = event_channel(8);
-            state.register_event_sender(
+            state.subscribe(
                 "chat_messages",
                 Binding {
                     conn_id: 1,
                     sub_id: "same-id".into(),
                     key: Some(key.into()),
                 },
-                tx,
                 8,
-            );
-            rx
+            )
         };
         let old_rx = register("old-key");
         let matched = state
@@ -386,11 +324,10 @@ mod tests {
         let state = AppState::new(test_config(2));
         // Connection control channel (where the keep-open overflow
         // error must be delivered).
-        let (ctl_tx, ctl_rx) = outbound_channel(0);
+        let (ctl_tx, mut ctl_rx) = control_channel(0, None);
         state.register_control(1, ctl_tx);
-        let mut ctl = OutboundRxHandle(ctl_rx);
         // s1 cap 2, never drained → fills then overflows. s2 healthy.
-        let mut rx1 = subscribe(&state, 1, "s1", "chat_messages", 2);
+        let rx1 = subscribe(&state, 1, "s1", "chat_messages", 2);
         let mut rx2 = subscribe(&state, 1, "s2", "other", 8);
 
         for _ in 0..2 {
@@ -406,16 +343,16 @@ mod tests {
         assert!(state.sub_sender(1, "s1").is_none());
         assert!(state.registry().matches("chat_messages", None).is_empty());
         dispatch(&state, env("other"), EventOrigin::Producer);
-        assert_eq!(rx2.try_drain().len(), 1, "s2 keeps delivering");
+        assert_eq!(rx2.try_recv().unwrap().id(), "s2");
 
         // Client got a keep-open overflow error for s1 on the control
         // channel.
-        let saw = ctl.try_drain().into_iter().any(|o| {
-            matches!(o, Outbound::Frame(ServerFrame::Error { code, id, .. })
-                if code == "overflow" && id.as_deref() == Some("s1"))
-        });
-        assert!(saw, "expected overflow error for s1 on the control channel");
-        let _ = rx1.try_drain();
+        assert!(matches!(
+            ctl_rx.next().now_or_never().flatten(),
+            Some(Outbound::Frame(ServerFrame::Error { code, id, .. }))
+                if code == "overflow" && id.as_deref() == Some("s1")
+        ));
+        assert!(rx1.is_retired());
     }
 
     #[test]
@@ -437,6 +374,9 @@ mod tests {
             assert_eq!(s.dropped_full, 0);
         }
         assert!(state.registry().matches("chat_messages", None).len() == 1);
-        assert_eq!(rx.try_drain().len(), 1000);
+        for _ in 0..1000 {
+            assert!(rx.try_recv().is_ok());
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

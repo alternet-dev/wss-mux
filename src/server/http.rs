@@ -15,9 +15,7 @@ use serde_json::Value;
 
 use crate::auth::{audience_admits, AuthError};
 use crate::config::Config;
-use crate::connection::{
-    event_channel, outbound_channel, ConnId, EventRx, Outbound, OutboundRx, SubscriptionItem,
-};
+use crate::connection::{control_channel, ConnId, ControlRx, Outbound, OutboundRx};
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{EnvelopePaths, EventEnvelope, ServerFrame};
 use crate::server::metrics::{RejectReason, RejectReasonLabel};
@@ -342,21 +340,19 @@ pub async fn sse_read(
     let conn_id = state.next_conn_id();
     let sub_id = "sse".to_string();
     let cap = stream_cfg.queue_depth.unwrap_or(state.config().queue_depth);
-    let (sub_tx, sub_rx) = event_channel(cap);
     // Control is unbounded; it carries the keep-open `overflow` error
     // from the dispatcher, which is what triggers the final SSE error
     // event before this stream ends.
-    let (ctl_tx, ctl_rx) = outbound_channel(0);
+    let (ctl_tx, ctl_rx) = control_channel(0, None);
 
     state.register_control(conn_id, ctl_tx);
-    state.register_event_sender(
+    let sub_rx = state.subscribe(
         &stream_name,
         crate::registry::Binding {
             conn_id,
             sub_id,
             key: query.key,
         },
-        sub_tx,
         cap,
     );
 
@@ -427,8 +423,8 @@ fn authenticate_read(
 pub struct SseSubscription {
     state: AppState,
     conn_id: ConnId,
-    sub_rx: EventRx,
-    ctl_rx: OutboundRx,
+    sub_rx: OutboundRx,
+    ctl_rx: ControlRx,
     /// Set after emitting the final overflow event so the next poll
     /// returns `None` and the response stream ends.
     closing: bool,
@@ -461,19 +457,11 @@ impl Stream for SseSubscription {
         }
 
         match event {
-            Poll::Ready(Some(SubscriptionItem::Event { envelope, .. })) => {
+            Poll::Ready(Some(event)) => {
                 // SSE has one subscription per response and uses an empty id.
-                let json = serde_json::to_string(&envelope.frame("")).unwrap_or_default();
+                let json = serde_json::to_string(&event.envelope().frame("")).unwrap_or_default();
                 Poll::Ready(Some(Ok(Event::default().data(json))))
             }
-            Poll::Ready(Some(SubscriptionItem::Frame(Outbound::Frame(mut frame)))) => {
-                if let ServerFrame::Event { id, .. } = &mut frame {
-                    id.clear();
-                }
-                let json = serde_json::to_string(&frame).unwrap_or_default();
-                Poll::Ready(Some(Ok(Event::default().data(json))))
-            }
-            Poll::Ready(Some(SubscriptionItem::Frame(Outbound::Close { .. }))) => Poll::Pending,
             Poll::Ready(None) => {
                 me.closing = true;
                 Poll::Ready(None)

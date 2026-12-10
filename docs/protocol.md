@@ -314,11 +314,9 @@ unsubscribing makes room for another subscription.
   immediate attempt to send `1009`.
 - The server sends a WebSocket Ping every `WSS_MUX_PING_INTERVAL_SECS`
   (default 30 seconds, `0` disables). It ends the connection after two
-  intervals without inbound activity. On the built-in `/stream` route,
-  any inbound bytes count, including fragments of an unfinished message.
-  With the exported Axum `ws_handler`, only complete messages and
-  control frames count toward the idle deadline. Clients can stay idle
-  by responding with WebSocket Pong frames.
+  intervals without inbound activity. Any inbound bytes count, including
+  fragments of an unfinished message. Clients can stay idle by
+  responding with WebSocket Pong frames.
 
 ## Token expiry behavior
 

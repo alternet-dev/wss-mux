@@ -7,9 +7,9 @@
 use serde_json::json;
 
 use wss_mux::config::{Config, HandshakeKeyConfig};
-use wss_mux::connection::{outbound_channel, OutboundRx};
+use wss_mux::connection::OutboundRx;
 use wss_mux::envelope::EventEnvelope;
-use wss_mux::registry::Registry;
+use wss_mux::registry::{Binding, Registry};
 use wss_mux::server::AppState;
 
 /// A minimal `Config` for benchmarks — `Config::new` defaults every
@@ -63,10 +63,16 @@ pub fn state_with_subs(
     for i in 0..n {
         let conn_id = i as u64;
         let sub_id = format!("s{i}");
-        let (tx, rx) = outbound_channel(cap);
-        state.register_sub_sender(conn_id, &sub_id, tx, cap);
         let key = keyed.then(|| format!("key-{i}"));
-        state.registry().subscribe(stream, conn_id, sub_id, key);
+        let rx = state.subscribe(
+            stream,
+            Binding {
+                conn_id,
+                sub_id,
+                key,
+            },
+            cap,
+        );
         handles.push(SubHandle(rx));
     }
     (state, handles)

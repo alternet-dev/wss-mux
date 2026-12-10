@@ -1,7 +1,7 @@
 pub mod http;
 pub mod metrics;
 pub mod relay;
-pub mod ws;
+mod ws;
 
 use self::metrics::Metrics;
 
@@ -21,7 +21,7 @@ use tokio::sync::{watch, Semaphore};
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
-use crate::connection::{event_channel, ConnId, EventRx, Outbound, OutboundTx};
+use crate::connection::{event_channel, ConnId, ControlTx, Outbound, OutboundRx, OutboundTx};
 use crate::manifest::{Manifest, ManifestError};
 use crate::peers::PeerUrl;
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
@@ -36,7 +36,7 @@ pub struct AppState {
 struct Subscription {
     tx: OutboundTx,
     cap: usize,
-    stream: Option<String>,
+    stream: String,
 }
 
 pub(crate) struct MatchedSubscription {
@@ -76,7 +76,7 @@ struct Inner {
     // closes, and the keep-open `overflow` error (sent here because the
     // overflowing subscription's own channel is the thing that's full).
     // WebSocket connections bound these ordinary replies.
-    control: DashMap<ConnId, OutboundTx>,
+    control: DashMap<ConnId, ControlTx>,
     // Each connection owns one entry per live subscription. The same
     // map serves sender lookups and WebSocket subscription admission.
     sub_senders: DashMap<ConnId, HashMap<String, Subscription>>,
@@ -312,53 +312,34 @@ impl AppState {
 
     /// Register the per-connection control sender (connection-level
     /// frames, typed closes, keep-open `overflow` errors).
-    pub fn register_control(&self, conn_id: ConnId, tx: OutboundTx) {
+    pub(crate) fn register_control(&self, conn_id: ConnId, tx: ControlTx) {
         self.inner.control.insert(conn_id, tx);
     }
 
     /// The control sender for a connection, if it is still registered.
-    /// A WebSocket sender exposes the same send API as other channels.
-    /// Its raw queue and saturation signal are private to the connection.
+    /// The raw queue and saturation signal are private to the connection.
     ///
     /// ```compile_fail
-    /// use wss_mux::{connection::OutboundTx, server::AppState};
+    /// use wss_mux::server::AppState;
     ///
     /// fn inspect_reply_queue(state: &AppState, conn_id: u64) {
-    ///     if let Some(OutboundTx::Control(control)) = state.control_sender(conn_id) {
-    ///         drop(control.tx);
+    ///     if let Some(control) = state.control_sender(conn_id) {
+    ///         drop(control.queue);
     ///     }
     /// }
     /// ```
     ///
     /// ```compile_fail
-    /// use wss_mux::{connection::OutboundTx, server::AppState};
+    /// use wss_mux::server::AppState;
     ///
     /// fn signal_reply_queue_full(state: &AppState, conn_id: u64) {
-    ///     if let Some(OutboundTx::Control(control)) = state.control_sender(conn_id) {
-    ///         control.full.notify_one();
+    ///     if let Some(control) = state.control_sender(conn_id) {
+    ///         drop(control.full);
     ///     }
     /// }
     /// ```
-    pub fn control_sender(&self, conn_id: ConnId) -> Option<OutboundTx> {
+    pub fn control_sender(&self, conn_id: ConnId) -> Option<ControlTx> {
         self.inner.control.get(&conn_id).map(|e| e.clone())
-    }
-
-    /// Register or replace a library subscriber's event sender.
-    pub fn register_sub_sender(&self, conn_id: ConnId, sub_id: &str, tx: OutboundTx, cap: usize) {
-        let mut subs = self.inner.sub_senders.entry(conn_id).or_default();
-        if let Some(sub) = subs.get_mut(sub_id) {
-            sub.tx = tx;
-            sub.cap = cap;
-        } else {
-            subs.insert(
-                sub_id.to_owned(),
-                Subscription {
-                    tx,
-                    cap,
-                    stream: None,
-                },
-            );
-        }
     }
 
     /// Look up a live subscription's event sender and configured queue depth.
@@ -368,13 +349,10 @@ impl AppState {
         Some((sub.tx.clone(), sub.cap))
     }
 
-    pub(crate) fn register_event_sender(
-        &self,
-        stream: &str,
-        binding: Binding,
-        tx: OutboundTx,
-        cap: usize,
-    ) {
+    /// Register a binding with a new event queue and return its receiver.
+    /// The caller supplies an unused subscription ID for the connection.
+    pub fn subscribe(&self, stream: &str, binding: Binding, cap: usize) -> OutboundRx {
+        let (tx, rx) = event_channel(cap);
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
         self.registry().subscribe_with(stream, binding, || {
@@ -383,11 +361,12 @@ impl AppState {
                 Subscription {
                     tx,
                     cap,
-                    stream: Some(stream.to_owned()),
+                    stream: stream.to_owned(),
                 },
             );
             self.metrics().subscriptions_active.inc();
         });
+        rx
     }
 
     pub(crate) fn matching_subscriptions(
@@ -412,7 +391,7 @@ impl AppState {
 
     fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
         let subs = self.inner.sub_senders.get(&conn_id)?;
-        subs.get(sub_id)?.stream.clone()
+        Some(subs.get(sub_id)?.stream.clone())
     }
 
     pub(crate) fn live_subscriptions(&self, conn_id: ConnId) -> Vec<(String, String, usize)> {
@@ -420,7 +399,7 @@ impl AppState {
             return Vec::new();
         };
         subs.iter()
-            .filter_map(|(id, sub)| Some((id.clone(), sub.stream.clone()?, sub.cap)))
+            .map(|(id, sub)| (id.clone(), sub.stream.clone(), sub.cap))
             .collect()
     }
 
@@ -429,10 +408,9 @@ impl AppState {
         conn_id: ConnId,
         sub_id: &str,
         cap: usize,
-    ) -> Option<EventRx> {
+    ) -> Option<OutboundRx> {
         let mut subs = self.inner.sub_senders.get_mut(&conn_id)?;
         let sub = subs.get_mut(sub_id)?;
-        sub.stream.as_ref()?;
         let (tx, rx) = event_channel(cap);
         sub.tx.retire();
         sub.tx = tx;
@@ -440,15 +418,10 @@ impl AppState {
         Some(rx)
     }
 
-    /// Drop a subscription's sender. Server subscriptions also release
-    /// their registry binding and active-subscription count.
+    /// Drop a subscription and release its registry binding and active count.
     pub fn remove_sub_sender(&self, conn_id: ConnId, sub_id: &str) {
         if let Some(stream) = self.subscription_stream(conn_id, sub_id) {
             self.discard_subscription(conn_id, sub_id, &stream, None, None);
-        } else if let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) {
-            if subs.get(sub_id).is_some_and(|sub| sub.stream.is_none()) {
-                subs.remove(sub_id);
-            }
         }
     }
 
@@ -470,10 +443,7 @@ impl AppState {
                 return false;
             };
             if sender.is_some_and(|sender| !current.tx.same_channel(sender))
-                || current
-                    .stream
-                    .as_deref()
-                    .is_some_and(|current| current != stream)
+                || current.stream != stream
             {
                 return false;
             }
@@ -486,10 +456,8 @@ impl AppState {
                     let _ = control.try_send(reply);
                 }
             }
-            if removed.stream.is_some() {
-                removed.tx.retire();
-                self.metrics().subscriptions_active.dec();
-            }
+            removed.tx.retire();
+            self.metrics().subscriptions_active.dec();
             true
         })
     }
@@ -558,22 +526,31 @@ mod tests {
 
     #[test]
     fn sub_senders_and_control_register_and_remove() {
-        use crate::connection::outbound_channel;
+        use crate::connection::control_channel;
         let state = AppState::new(cfg());
-        let (ctl, _ctl_rx) = outbound_channel(0);
+        let (ctl, _ctl_rx) = control_channel(0, None);
         state.register_control(1, ctl);
         assert!(state.control_sender(1).is_some());
 
-        let (tx, _rx) = outbound_channel(8);
-        state.register_sub_sender(1, "s1", tx, 8);
+        let subscribe = |id: &str, cap| {
+            state.subscribe(
+                "events",
+                Binding {
+                    conn_id: 1,
+                    sub_id: id.into(),
+                    key: None,
+                },
+                cap,
+            )
+        };
+        let _rx = subscribe("s1", 8);
         assert!(matches!(state.sub_sender(1, "s1"), Some((_, 8))));
 
         state.remove_sub_sender(1, "s1");
         assert!(state.sub_sender(1, "s1").is_none());
 
         // Connection teardown drops control + any remaining sub senders.
-        let (tx2, _rx2) = outbound_channel(0);
-        state.register_sub_sender(1, "s2", tx2, 0);
+        let _rx2 = subscribe("s2", 0);
         state.remove_connection(1);
         assert!(state.control_sender(1).is_none());
         assert!(state.sub_sender(1, "s2").is_none());

@@ -222,10 +222,7 @@ async fn sighup_queue_depth_change_resizes_an_existing_subscription() {
         .expect("resized subscription sender");
     assert_eq!(depth, 0);
     assert_eq!(resized.capacity(), None);
-    assert!(matches!(
-        initial.try_send(wss_mux::connection::Outbound::normal_close()),
-        Err(wss_mux::connection::SendError::Closed)
-    ));
+    assert!(initial.is_retired());
 
     // Dispatch in one burst before the writer can drain the queue.
     for i in 0..50 {

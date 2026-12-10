@@ -77,13 +77,11 @@ Also serves `/health` (200 if the process is alive) and `/ready`
 
 Receives validated events from the HTTP server. For each event, looks
 up the set of subscriptions matching the event's `stream` (and `key`,
-if narrowed) in the registry. Each subscription has its own bounded
-channel (sized at subscribe time from the stream's effective
+if narrowed) in the registry. Each subscription has its own event
+queue (sized at subscribe time from the stream's effective
 `queue_depth`). The dispatcher sends a reference to the shared event
-envelope over each server subscription channel and each channel built
-with `outbound_channel`. WebSocket and SSE writers serialize directly
-from the envelope. Rust library receivers materialize an owned frame
-when they hand the event to the caller.
+envelope over every subscription channel. WebSocket and SSE writers
+serialize directly from the envelope.
 
 The dispatcher does not block on slow consumers. A subscription that
 cannot reserve a slot is dropped, and its `overflow` error uses the

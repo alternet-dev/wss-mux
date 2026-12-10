@@ -2,9 +2,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use axum::extract::{ws::WebSocketUpgrade, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
 use axum::{routing::get, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -18,7 +15,7 @@ use wss_mux::connection::{Outbound, SendError};
 use wss_mux::dispatcher::{dispatch, EventOrigin};
 use wss_mux::envelope::{ClientFrame, EventEnvelope, ServerFrame};
 use wss_mux::manifest::Manifest;
-use wss_mux::server::AppState;
+use wss_mux::server::{build_app, AppState};
 
 use crate::common::{
     connect_ws, connect_ws_cbor, poll_until, recv_close_code, recv_error_frame, recv_event,
@@ -30,6 +27,16 @@ const STREAM: &str = "chat_messages";
 const FRAME_LIMIT: usize = 4 * 1024;
 const SUBSCRIPTION_LIMIT: usize = 256;
 
+async fn spawn_embedded(state: AppState) -> std::net::SocketAddr {
+    let app = Router::new()
+        .route("/", get(|| async { "embedder" }))
+        .merge(build_app(state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
 async fn start(cfg: Config) -> (AppState, std::net::SocketAddr) {
     let state = AppState::new(cfg);
     state.set_manifest(sample_manifest());
@@ -38,20 +45,11 @@ async fn start(cfg: Config) -> (AppState, std::net::SocketAddr) {
 }
 
 #[tokio::test]
-async fn embedded_axum_handler_keeps_the_public_signature_and_frame_limit() {
-    async fn stream(ws: WebSocketUpgrade, headers: HeaderMap, state: State<AppState>) -> Response {
-        wss_mux::server::ws::ws_handler(ws, headers, state).await
-    }
-
+async fn embedded_router_keeps_the_frame_limit() {
     let mut cfg = test_config();
     cfg.max_frame_bytes = FRAME_LIMIT;
     let state = AppState::new(cfg);
-    let app = Router::new()
-        .route("/stream", get(stream))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let addr = spawn_embedded(state).await;
 
     let mut ws = connect_ws_cbor(addr).await;
     ws.send(Message::Binary(padded_auth(FRAME_LIMIT + 1, true)))
@@ -409,6 +407,20 @@ async fn fragmented_message_counts_as_inbound_activity() {
     let mut cfg = test_config();
     cfg.ping_interval = Duration::from_millis(200);
     let (state, addr) = start(cfg).await;
+    assert_fragmented_activity(&state, addr).await;
+}
+
+#[tokio::test]
+async fn embedded_router_counts_fragmented_message_as_inbound_activity() {
+    let mut cfg = test_config();
+    cfg.ping_interval = Duration::from_millis(200);
+    let state = AppState::new(cfg);
+    state.set_manifest(sample_manifest());
+    let addr = spawn_embedded(state.clone()).await;
+    assert_fragmented_activity(&state, addr).await;
+}
+
+async fn assert_fragmented_activity(state: &AppState, addr: std::net::SocketAddr) {
     let mut ws = connect_ws(addr).await;
     auth(&mut ws).await;
     let subscribe = serde_json::to_vec(&ClientFrame::Subscribe {
@@ -431,7 +443,7 @@ async fn fragmented_message_counts_as_inbound_activity() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    assert_subscriptions(&state, 1).await;
+    assert_subscriptions(state, 1).await;
 }
 
 #[tokio::test]
