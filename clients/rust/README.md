@@ -86,10 +86,8 @@ waiting on that connection. Heartbeat timing starts after the auth write.
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
-all events on the stream. The client queues up to 1,024 subscribe and
-publish calls combined. Calls wait for space when the queue is full
-and for a connection during an outage. Dropping a queued call frees its
-slot immediately.
+all events on the stream. During an outage, the call waits for a
+connection. Dropping a queued call removes it from the queue.
 
 ### `client.publish(stream, key, payload) -> ()`
 
@@ -105,10 +103,16 @@ processed before settlement rejects the publish with the corresponding
 (`publish_settle`, default 250 ms) elapses. It gives a due settle timer a
 turn after 32 consecutive reads, even if more frames are buffered.
 
-Publishes share the same queue and wait for the next connection during an
-outage. Dropping a queued publish removes it. A write already in progress
-may still reach the server. A failed write or a disconnect before
-settlement rejects with `WssMuxError::ConnectionClosed`.
+A queued publish waits for the next connection during an outage. If its
+caller stops waiting while the client is `Ready`, it stays queued for
+sending, even after the last client handle is dropped. If its caller
+stops waiting during an outage, it is removed from the queue. A write
+already in progress may still reach the server.
+
+Once the SDK takes a publish from the queue to write it, a failed write
+or a disconnect before settlement rejects with
+`WssMuxError::ConnectionClosed`. A publish still in the queue when the
+connection drops, such as during subscription replay, waits for recovery.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
 
@@ -152,7 +156,7 @@ until `Ready`, etc.) off the transition stream:
 # async fn run(client: wss_mux_client::WssMuxClient) {
 let mut rx = client.state_changes();
 while rx.changed().await.is_ok() {
-    println!("state -> {:?}", *rx.borrow());
+    println!("state -> {:?}", *rx.borrow_and_update());
 }
 # }
 ```
@@ -180,8 +184,8 @@ frames and local subscription overflow. The `code` field is a typed
 `WssMuxError::ConnectionClosed { code, reason }` is surfaced when the
 server closes with code `4400` (`bad_frame`) — which indicates a
 protocol bug on the client side and where the SDK does not reconnect —
-or as the rejection reason for a pending `publish()` whose connection
-dropped before it could settle.
+or as the rejection reason for a `publish()` whose connection dropped
+after the SDK took it from the queue to write and before it could settle.
 
 `WssMuxError::ReconnectExhausted` reaches active subscriptions and
 calls waiting for a connection when the configured `max_attempts` cap
