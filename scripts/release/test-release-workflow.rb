@@ -134,29 +134,36 @@ Dir.mktmpdir("release-workflow.", File.join(ROOT, "target")) do |tmp|
   File.write(File.join(assets, "binary.tar.gz.sha256"), "checksum")
   mock(bin, "gh", <<~'SH')
     case "$2" in
-      view) printf 'binary.tar.gz\n' ;;
+      view) printf '%s\n' "$PUBLISHED_NAMES" ;;
       download)
         [[ "$4" == --pattern && "$6" == --dir ]]
-        printf '%s' "$PUBLISHED_BYTES" > "$7/$5"
+        if [[ "$5" == "${MISMATCH:-}" ]]; then
+          printf 'different bytes' > "$7/$5"
+        else
+          cp "$BINARIES_DIR/$5" "$7/$5"
+        fi
         ;;
       upload) printf '%s\n' "${@:4}" >> "$GITHUB_OUTPUT" ;;
       *) exit 2 ;;
     esac
   SH
-  {"archive" => true, "different bytes" => false}.each do |published_bytes, matches|
-    check(matches ? "upload only missing assets" : "fail on a differing published asset") do
+  archive = "binary.tar.gz"
+  checksum = "binary.tar.gz.sha256"
+  [
+    ["upload only missing assets", [archive], nil, [checksum]],
+    ["skip identical published assets", [archive, checksum], nil, []],
+    ["fail on a differing published asset", [checksum], checksum, []]
+  ].each do |description, published, mismatch, uploads|
+    check(description) do
       File.write(output, "")
       success, log = script("github-release", "Create or update GitHub Release", tmp,
                             local_env.merge("REF_NAME" => "v1.10.0", "BINARIES_DIR" => assets,
-                                            "PUBLISHED_BYTES" => published_bytes))
-      expect(success == matches, "unexpected upload result")
-      if matches
-        expect(File.readlines(output, chomp: true) == [File.join(assets, "binary.tar.gz.sha256")],
-               "expected to upload only the missing checksum")
-      else
-        expect(File.empty?(output) && log.include?("Published asset binary.tar.gz differs"),
-               "expected a mismatch to stop all uploads")
-      end
+                                            "PUBLISHED_NAMES" => published.join("\n"), "MISMATCH" => mismatch))
+      expect(success == mismatch.nil?, "unexpected upload result: #{log}")
+      uploaded = File.readlines(output, chomp: true)
+      expect(uploaded == uploads.map { |file| File.join(assets, file) },
+             "unexpected uploads: #{uploaded.inspect}")
+      expect(!mismatch || log.include?("Published asset #{mismatch} differs"), "missing mismatch error")
     end
   end
 end

@@ -10,17 +10,36 @@ permissions:
   packages: write
 
 env:
-  # Force JS actions to Node 24 ahead of GHA's June 2026 default flip. The
-  # pinned action majors below haven't published Node-24 tags yet; this env
-  # var opts each one in without us tracking version bumps.
+  # Run pinned JavaScript actions on Node 24.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   REGISTRY_IMAGE: ghcr.io/alternet-dev/wss-mux
 
 jobs:
+  validate-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag is on trunk
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/trunk; then
+            echo "Release tag $REF_NAME is not on trunk. Tag a commit reachable from trunk." >&2
+            exit 1
+          fi
+
   # ---------- Docker images (existing) ----------
 
   build:
     name: build (${{ matrix.arch }})
+    needs: validate-release
     strategy:
       fail-fast: true
       matrix:
@@ -33,18 +52,18 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -62,7 +81,7 @@ jobs:
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -73,40 +92,71 @@ jobs:
     name: manifest
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: wss-mux-image-manifest
+      queue: max
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check latest stable tag
+        id: image-tags
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          newest_stable="$(git tag --merged refs/remotes/origin/trunk --sort=-version:refname --list 'v*' |
+            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found = 1 }')"
+          if [[ "$REF_NAME" == "$newest_stable" ]]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
+          flavor: latest=false
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+            type=raw,value=latest,enable=${{ steps.image-tags.outputs.latest }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf "$REGISTRY_IMAGE@sha256:%s " *)
+          set -euo pipefail
+          tags="$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          args=()
+          while IFS= read -r tag; do
+            args+=(-t "$tag")
+          done <<< "$tags"
+          for digest in *; do
+            args+=("$REGISTRY_IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create "${args[@]}"
 
   # ---------- Server binaries for GitHub Release + Homebrew ----------
 
   build-binaries:
     name: build-binary (${{ matrix.target }})
+    needs: validate-release
     strategy:
       fail-fast: true
       matrix:
@@ -117,13 +167,14 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
@@ -142,12 +193,15 @@ jobs:
           mkdir -p "dist/${STAGE}"
           cp "target/${TARGET}/release/wss-mux" "dist/${STAGE}/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          # Preserve archive bytes across retries when the build inputs match.
+          commit_time="$(git show -s --format=%ct HEAD)"
+          tar --sort=name --mtime="@$commit_time" \
+            --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           cd dist
           shasum -a 256 "${STAGE}.tar.gz" | tee "${STAGE}.tar.gz.sha256"
           shasum -a 256 -c "${STAGE}.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binary-${{ matrix.target }}
           path: |
@@ -160,8 +214,8 @@ jobs:
   #
   # The body combines the macOS source build link with the tag annotation.
   # Tags containing `-` are marked prerelease. Re-running after
-  # a partial release uploads any missing binaries to the existing
-  # release entry rather than failing.
+  # a partial release verifies the published assets before uploading
+  # any missing files.
 
   github-release:
     name: github-release
@@ -170,13 +224,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: /tmp/binaries
+          path: ${{ runner.temp }}/binaries
           pattern: binary-*
           merge-multiple: true
 
@@ -184,13 +238,29 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
+          BINARIES_DIR: ${{ runner.temp }}/binaries
         run: |
           set -euo pipefail
-          if gh release view "$REF_NAME" >/dev/null 2>&1; then
-            echo "release $REF_NAME already exists; uploading binaries (--clobber)"
-            gh release upload "$REF_NAME" \
-              /tmp/binaries/*.tar.gz /tmp/binaries/*.sha256 \
-              --clobber
+          files=("$BINARIES_DIR"/*.tar.gz "$BINARIES_DIR"/*.sha256)
+          if published="$(gh release view "$REF_NAME" --json assets --jq '.assets[].name')"; then
+            downloads="$(mktemp -d "$BINARIES_DIR/published.XXXXXX")"
+            trap 'rm -rf "$downloads"' EXIT
+            missing=()
+            for file in "${files[@]}"; do
+              name="${file##*/}"
+              if grep -Fxq -- "$name" <<< "$published"; then
+                gh release download "$REF_NAME" --pattern "$name" --dir "$downloads"
+                if ! cmp -s -- "$file" "$downloads/$name"; then
+                  echo "Published asset $name differs from the new build for $REF_NAME." >&2
+                  exit 1
+                fi
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$REF_NAME" "${missing[@]}"
+            fi
             exit 0
           fi
           flags=(--verify-tag)
@@ -201,13 +271,13 @@ jobs:
             --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n' \
             --notes-from-tag \
             "${flags[@]}" \
-            /tmp/binaries/*.tar.gz \
-            /tmp/binaries/*.sha256
+            "${files[@]}"
 
   # ---------- npm publish for @alternet/wss-mux-client ----------
 
   npm-publish:
     name: npm-publish
+    needs: validate-release
     runs-on: ubuntu-latest
     # OIDC for npm Trusted Publishing — the runner mints a short-lived
     # token that npm exchanges for publish capability via the trusted
@@ -220,9 +290,9 @@ jobs:
       run:
         working-directory: clients/typescript
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
@@ -254,27 +324,41 @@ jobs:
         # than fail. Matches the github-release job's same posture, so a
         # retag re-runs binaries + Homebrew + GH Release without erroring
         # on the one job that can't republish.
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${REF_NAME#v}"
+          if [[ "$VERSION" != "$TAG_VERSION" ]]; then
+            echo "Tag ($TAG_VERSION) does not match package.json version ($VERSION)." >&2
+            exit 1
+          fi
+          dist_tag=latest
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            dist_tag=next
+          fi
           if npm view "@alternet/wss-mux-client@${VERSION}" version >/dev/null 2>&1; then
             echo "@alternet/wss-mux-client@${VERSION} already published; skipping."
             exit 0
           fi
-          npm publish --provenance --access public
+          npm publish --provenance --access public --tag "$dist_tag"
 
   # ---------- crates.io publish for wss-mux-client ----------
 
   cargo-publish:
     name: cargo-publish
+    needs: validate-release
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: clients/rust
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: clients/rust
 
@@ -344,14 +428,14 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: Checkout tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: alternet-dev/homebrew-tap
           path: tap
           persist-credentials: false
 
       - name: Checkout release source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           path: source
@@ -373,7 +457,7 @@ jobs:
       - name: Mint tap-write token
         if: steps.formula-version.outputs.update == 'true'
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
