@@ -14,7 +14,7 @@
 //! `ClientBuilder::build` starts the drive task and waits for it to open
 //! the initial WebSocket and write auth.
 
-use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashMap};
+use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::hash::BuildHasher;
 use std::pin::Pin;
@@ -40,9 +40,9 @@ use crate::types::{
 };
 use crate::EventFrame;
 
-use futures_util::stream::FuturesUnordered;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 /// Lifecycle phase of a client's connection. Observe transitions via
@@ -127,6 +127,7 @@ impl Default for ClientOptions {
 
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
 const MAX_READ_BURST: usize = 32;
+const PUBLISH_DRAIN_LIMIT: Duration = Duration::from_millis(50);
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
 const PEER_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
@@ -230,7 +231,7 @@ impl ClientBuilder {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>> + Send,
     {
-        let (client, mut drive, observed_state_tx) = self.into_drive()?;
+        let (client, mut drive) = self.into_drive()?;
         let shutdown = client.inner.shutdown.clone();
         let (mut ready_tx, ready_rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -242,9 +243,7 @@ impl ClientBuilder {
             match result {
                 Ok(conn) => {
                     drive.set_state(ConnectionState::Ready);
-                    let states = drive.state_tx.subscribe();
                     if ready_tx.send(Ok(())).is_ok() {
-                        tokio::spawn(publish_states(states, observed_state_tx));
                         drive.run(conn, shutdown, upgrade).await;
                     }
                 }
@@ -259,9 +258,7 @@ impl ClientBuilder {
         Ok(client)
     }
 
-    fn into_drive(
-        self,
-    ) -> Result<(WssMuxClient, Drive, watch::Sender<ConnectionState>), WssMuxError> {
+    fn into_drive(self) -> Result<(WssMuxClient, Drive), WssMuxError> {
         let url = self
             .url
             .ok_or_else(|| WssMuxError::Usage("url is required".into()))?;
@@ -283,14 +280,12 @@ impl ClientBuilder {
         }
 
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
-        // The public handle becomes available after the initial auth write.
-        let (observed_state_tx, observed_state_rx) = watch::channel(ConnectionState::Ready);
         let inner = Arc::new(ClientInner {
             commands: Arc::new(CommandQueue::default()),
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
             state_rx,
-            observed_state_rx,
+            runtime: Handle::current(),
         });
 
         let drive = Drive {
@@ -309,7 +304,7 @@ impl ClientBuilder {
             next_pub_counter: 1,
             state_tx,
         };
-        Ok((WssMuxClient { inner }, drive, observed_state_tx))
+        Ok((WssMuxClient { inner }, drive))
     }
 }
 
@@ -324,7 +319,7 @@ struct ClientInner {
     shutdown: Arc<Notify>,
     subscription_dropped: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
-    observed_state_rx: watch::Receiver<ConnectionState>,
+    runtime: Handle,
 }
 
 impl Drop for ClientInner {
@@ -350,8 +345,8 @@ impl WssMuxClient {
         *self.inner.state_rx.borrow()
     }
 
-    /// Returns a [`watch::Receiver`] with its latest state marked as
-    /// seen. Await `changed()` for a newer state, then read it
+    /// Returns a [`watch::Receiver`] with the current connection state
+    /// marked as seen. Await `changed()` for a newer state, then read it
     /// with `borrow_and_update()`, which marks the state it returns as
     /// seen. Rapid transitions may coalesce, so the receiver can skip
     /// intermediate states.
@@ -366,9 +361,15 @@ impl WssMuxClient {
     /// # }
     /// ```
     pub fn state_changes(&self) -> watch::Receiver<ConnectionState> {
-        let mut rx = self.inner.observed_state_rx.clone();
-        rx.borrow_and_update();
-        rx
+        let mut states = self.inner.state_rx.clone();
+        let current = *states.borrow_and_update();
+        // Give this observer the drive's snapshot even if an older
+        // observer is holding a borrow and has yet to see it.
+        let (observed_tx, observed_rx) = watch::channel(current);
+        self.inner
+            .runtime
+            .spawn(publish_states(states, observed_tx));
+        observed_rx
     }
 
     /// Subscribe to events on `stream`, optionally narrowed by `key`.
@@ -405,9 +406,10 @@ impl WssMuxClient {
     /// The server acknowledges publishes by absence. A matching error
     /// frame received within the settle window rejects the publish with
     /// the corresponding `Protocol` error. After the window elapses,
-    /// the drive checks readable frames before settling. Once the drive
-    /// takes the publish from the queue to write it, a failed write or
-    /// a disconnect before settlement rejects it with
+    /// the drive checks readable frames for up to 50 more milliseconds
+    /// before settling. Once the drive takes the publish from the queue
+    /// to write it, a failed write or a disconnect before settlement
+    /// rejects it with
     /// [`WssMuxError::ConnectionClosed`].
     ///
     /// A queued publish waits for a connection during an outage, even
@@ -702,14 +704,23 @@ impl Drop for Drive {
     }
 }
 
-type IdTimers = FuturesUnordered<Pin<Box<dyn Future<Output = String> + Send>>>;
+type PublishSettles = VecDeque<(Pin<Box<time::Sleep>>, PublishId)>;
 type RetryTimers = BTreeSet<(Instant, SubscriptionId)>;
 
 async fn publish_states(
     mut states: watch::Receiver<ConnectionState>,
     mut observed_states: watch::Sender<ConnectionState>,
 ) {
-    while states.changed().await.is_ok() {
+    loop {
+        tokio::select! {
+            biased;
+            _ = observed_states.closed() => break,
+            result = states.changed() => {
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
         let state = *states.borrow_and_update();
         // A caller can hold a public watch borrow across shutdown. Keep
         // watch writes off the async runtime and independent of the drive.
@@ -865,7 +876,7 @@ impl Drive {
 
         let mut outgoing: Option<Outgoing> = None;
         let mut unsubscribes = Vec::new();
-        let mut settles = IdTimers::new();
+        let mut settles = PublishSettles::new();
         let mut retries = RetryTimers::new();
         let interval = self.options.ping_interval;
         let mut pings = time::interval_at(conn.last_received + interval, interval);
@@ -886,7 +897,7 @@ impl Drive {
                 // Prefer readable replies and close frames. After a burst,
                 // give writes, timers, and queued commands a turn.
                 biased;
-                activity = conn.next_activity(&mut outgoing, &mut read_burst, &mut settles), if !pause_reads || !can_write => match activity {
+                activity = conn.next_activity(&mut outgoing, &mut read_burst, &mut settles) => match activity {
                     SocketActivity::Read(Ok(Message::Text(text))) => {
                         // Ignore malformed text and binary frames on the JSON subprotocol.
                         if let Ok(frame) = serde_json::from_str(&text) {
@@ -899,12 +910,15 @@ impl Drive {
                         // Tungstenite queues Pongs on read and flushes them on the next read or write.
                     }
                     SocketActivity::Read(Err(error)) => return Err(error),
-                    SocketActivity::Settled(id) => {
+                    SocketActivity::SettleThrough(cutoff) => {
                         if Instant::now() >= silence_deadline {
                             return Err(silent_connection());
                         }
-                        if let Some(resp) = self.pending_pubs.remove(&id) {
-                            let _ = resp.send(Ok(()));
+                        while settles.front().is_some_and(|(timer, _)| timer.deadline() <= cutoff) {
+                            let (_, id) = settles.pop_front().expect("ready publish settle timer");
+                            if let Some(resp) = self.pending_pubs.remove(&id) {
+                                let _ = resp.send(Ok(()));
+                            }
                         }
                     }
                     SocketActivity::Written(Err(error)) => return Err(conn.peer_close_or(error).await),
@@ -915,7 +929,9 @@ impl Drive {
                                     sub.complete_subscribe(&id, &self.client);
                                 }
                             }
-                            WriteKind::Publish(id) => schedule(&settles, id, self.publish_settle),
+                            WriteKind::Publish(id) => {
+                                settles.push_back((Box::pin(time::sleep(self.publish_settle)), id));
+                            }
                             WriteKind::Control => {}
                         }
                     }
@@ -1178,7 +1194,7 @@ impl Outgoing {
 
 enum SocketActivity {
     Read(Result<Message, WssMuxError>),
-    Settled(PublishId),
+    SettleThrough(Instant),
     Written(Result<(), WssMuxError>),
 }
 
@@ -1210,19 +1226,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         &mut self,
         outgoing: &mut Option<Outgoing>,
         read_burst: &mut usize,
-        settles: &mut IdTimers,
+        settles: &mut PublishSettles,
     ) -> SocketActivity {
         poll_fn(|cx| {
-            if *read_burst < MAX_READ_BURST {
+            let pause_reads = *read_burst == MAX_READ_BURST;
+            if !pause_reads {
                 if let Poll::Ready(message) = Pin::new(&mut self.ws).poll_next(cx) {
                     *read_burst += 1;
                     return Poll::Ready(SocketActivity::Read(self.received(message)));
                 }
                 *read_burst = 0;
-                // A due timer can settle only after the read yields. The
-                // burst limit gives writes a turn without skipping replies.
-                if let Poll::Ready(Some(id)) = Pin::new(&mut *settles).poll_next(cx) {
-                    return Poll::Ready(SocketActivity::Settled(id));
+            }
+            // All publishes have the same settle window, so the earliest
+            // deadline is at the front. Prefer readable replies until a
+            // read yields or continuous traffic uses up the drain time.
+            if let Some((timer, _)) = settles.front_mut() {
+                let cutoff = if pause_reads {
+                    Instant::now().checked_sub(PUBLISH_DRAIN_LIMIT)
+                } else {
+                    timer.as_mut().poll(cx).is_ready().then(Instant::now)
+                };
+                if let Some(cutoff) = cutoff.filter(|cutoff| timer.deadline() <= *cutoff) {
+                    return Poll::Ready(SocketActivity::SettleThrough(cutoff));
                 }
             }
             let Some(outgoing) = outgoing else {
@@ -1318,14 +1343,6 @@ fn encode_frame(frame: &ClientFrame) -> Result<Message, WssMuxError> {
         .map_err(|e| WssMuxError::Transport(e.to_string()))
 }
 
-fn schedule(timers: &IdTimers, id: String, delay: Duration) {
-    let sleep = time::sleep(delay);
-    timers.push(Box::pin(async move {
-        sleep.await;
-        id
-    }));
-}
-
 fn backoff(attempt: u32, opts: &ReconnectOptions) -> Duration {
     // RandomState supplies a fresh keyed hash for each draw.
     backoff_at(attempt, opts, RandomState::new().hash_one(0u8))
@@ -1404,7 +1421,7 @@ mod tests {
     }
 
     fn test_drive(address: std::net::SocketAddr) -> (WssMuxClient, Drive) {
-        let (client, drive, _) = WssMuxClient::builder()
+        let (client, drive) = WssMuxClient::builder()
             .url(format!("ws://{address}"))
             .get_token(|| async { Ok("test-token".into()) })
             .reconnect(ReconnectOptions {
@@ -1797,8 +1814,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dropping_a_queued_publish_does_not_read_the_state_channel() {
+    #[tokio::test]
+    async fn dropping_a_queued_publish_does_not_read_the_state_channel() {
         let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
         drive.set_state(ConnectionState::Ready);
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -2174,7 +2191,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (conn, _peer) = with_failed_writes(&listener).await;
-        let (client, drive, _) = WssMuxClient::builder()
+        let (client, drive) = WssMuxClient::builder()
             .url(format!("ws://{address}"))
             .get_token(|| async { Ok("test-token".into()) })
             .reconnect(ReconnectOptions {

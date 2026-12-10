@@ -100,8 +100,8 @@ peer fanout. The connection's principals must intersect the stream's
 The server acknowledges publishes by absence. A matching error frame
 received within the settle window rejects the publish with the corresponding
 `Protocol` error. Once the window (`publish_settle`, default 250 ms)
-elapses, the client checks readable frames before returning `Ok(())`.
-This can extend the wait while incoming frames are buffered.
+elapses, the client checks readable frames for up to 50 more milliseconds
+before returning `Ok(())`.
 
 A queued publish waits for the next connection during an outage, even
 if its caller stops waiting. After the last client handle is dropped,
@@ -166,6 +166,7 @@ Variants — `Idle`, `Connecting`, `Authenticating`, `Ready`,
 `Reconnecting`, `Closing`, `Closed` — match the TypeScript SDK's
 `onStateChange` callback vocabulary for parity across transports.
 
+Each new receiver starts with the current connection state marked as seen.
 `watch::Receiver` coalesces rapid transitions: a consumer parked on
 `changed().await` reads the *latest* state when it wakes. If the
 drive task crosses two phases between two polls (e.g. the brief
