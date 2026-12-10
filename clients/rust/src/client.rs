@@ -1653,6 +1653,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_due_publish_settles_on_the_next_turn_after_a_read_burst() {
+        let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+        ws.send(Message::Pong(Vec::new())).await.unwrap();
+        let deadline = Instant::now();
+        let mut settles =
+            PublishSettles::from([(Box::pin(time::sleep_until(deadline)), "pub-1".into())]);
+        let mut read_burst = MAX_READ_BURST;
+
+        let activity = conn
+            .next_activity(&mut None, &mut read_burst, &mut settles)
+            .now_or_never();
+
+        assert!(matches!(
+            activity,
+            Some(SocketActivity::SettleThrough(cutoff)) if cutoff >= deadline
+        ));
+    }
+
+    #[tokio::test]
     async fn a_publish_settles_during_continuously_readable_events() {
         use tokio_tungstenite::tungstenite::protocol::frame::{
             coding::Data, coding::OpCode, Frame,
