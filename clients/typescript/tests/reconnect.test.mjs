@@ -438,7 +438,7 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
   sockets[3].close(CLOSE_UNAUTHENTICATED);
   assert.equal(client.connectionState, "closed");
   assert.deepEqual(closedCounts, [1]);
-  assert.equal(client.subscriptionCount, 1);
+  assert.equal(client.subscriptionCount, 0);
   t.mock.timers.tick(1000);
   assert.equal(sockets.length, 4);
 });
