@@ -91,7 +91,10 @@ the safety net for when that pre-emptive refresh missed.
 
 Each reconnect waits a random delay between zero and the current
 exponential backoff limit. The attempt count resets when an event
-arrives or the socket has been open for five seconds.
+arrives or the socket has been open for five seconds. If the client
+exhausts `reconnect.maxAttempts`, it releases all subscriptions and
+enters `closed`. Waiting calls reject, and `subscriptionCount` is zero
+when the `closed` state callback runs.
 
 ### `client.subscribe(stream, [key], callback) → Promise<SubscriptionId>`
 

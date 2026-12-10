@@ -515,6 +515,7 @@ export class WssMuxClient {
 
   private scheduleReconnect(refreshToken: boolean): void {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
+      this.subscriptions.clear();
       this.state = "closed";
       this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
       this.emitState();
