@@ -410,11 +410,22 @@ impl WssMuxClient {
         if self.inner.cmd_tx.is_closed() {
             return Err(WssMuxError::Closed);
         }
-        self.inner
+        let permit = self
+            .inner
             .cmd_tx
-            .send(command)
+            .reserve()
             .await
-            .map_err(|_| self.terminal_error())
+            .map_err(|_| self.terminal_error())?;
+        self.send_reserved(permit, command)
+    }
+
+    fn send_reserved(
+        &self,
+        permit: mpsc::Permit<'_, Command>,
+        command: Command,
+    ) -> Result<(), WssMuxError> {
+        permit.send(command);
+        Ok(())
     }
 
     fn terminal_error(&self) -> WssMuxError {
@@ -1471,6 +1482,30 @@ mod tests {
             publish.now_or_never(),
             Some(Err(WssMuxError::Closed))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_reserved_command_cannot_enter_the_queue_after_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (conn, _peer) = with_failed_writes(&listener).await;
+        let (client, drive) = test_drive(listener.local_addr().unwrap());
+        let permit = client.inner.cmd_tx.try_reserve().unwrap();
+
+        client.inner.shutdown.notify_one();
+        drive.run(conn, client.inner.shutdown.clone()).await;
+
+        let (resp, reply) = oneshot::channel();
+        let result = client.send_reserved(
+            permit,
+            Command::Publish {
+                stream: "chat".into(),
+                key: None,
+                payload: Value::Null,
+                resp,
+            },
+        );
+        assert!(matches!(result, Err(WssMuxError::Closed)));
+        assert!(matches!(reply.now_or_never(), Some(Err(_))));
     }
 
     #[tokio::test]
