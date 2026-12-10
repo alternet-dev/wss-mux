@@ -1458,6 +1458,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_state_receiver_starts_at_the_drive_state() {
+        let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Ready);
+        let mut previous = client.state_changes();
+
+        drive.set_state(ConnectionState::Reconnecting);
+        let mut fresh = client.state_changes();
+        assert_eq!(*fresh.borrow(), ConnectionState::Reconnecting);
+        assert!(is_pending(std::pin::pin!(fresh.changed())).await);
+
+        time::timeout(Duration::from_secs(2), previous.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*previous.borrow_and_update(), ConnectionState::Reconnecting);
+
+        drive.set_state(ConnectionState::Closed);
+        time::timeout(Duration::from_secs(2), fresh.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*fresh.borrow_and_update(), ConnectionState::Closed);
+    }
+
+    #[tokio::test]
     async fn replay_reads_frames_while_a_subscription_write_is_backpressured() {
         let interval = Duration::from_millis(100);
         let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
@@ -1559,6 +1584,99 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    // Serves a continuous event stream as soon as the publish is written.
+    // Polling the transport's read side never returns Pending after that write.
+    struct ContinuousEvents {
+        frame: Vec<u8>,
+        offset: usize,
+        published: bool,
+    }
+
+    impl AsyncRead for ContinuousEvents {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.published {
+                return Poll::Pending;
+            }
+            let end = (self.offset + buffer.remaining()).min(self.frame.len());
+            buffer.put_slice(&self.frame[self.offset..end]);
+            self.offset = end % self.frame.len();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ContinuousEvents {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.published = true;
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publish_settles_during_continuously_readable_events() {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::Data, coding::OpCode, Frame,
+        };
+
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        let settle = Duration::from_millis(10);
+        drive.publish_settle = settle;
+        let mut frame = Vec::new();
+        Frame::message(
+            br#"{"type":"event","id":"sub-1","stream":"chat","payload":42}"#.to_vec(),
+            OpCode::Data(Data::Text),
+            true,
+        )
+        .format(&mut frame)
+        .unwrap();
+        let stream = ContinuousEvents {
+            frame,
+            offset: 0,
+            published: false,
+        };
+        let now = Instant::now();
+        let mut conn = Connection {
+            ws: WebSocketStream::from_raw_socket(stream, Role::Client, None).await,
+            opened_at: now,
+            last_received: now,
+            silence_limit: Duration::from_secs(60),
+            received_event: false,
+        };
+        let result = time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                result = client.publish("chat", None, json!(42)) => result,
+                result = drive.run_one_connection(&mut conn, false) => panic!("connection ended: {result:?}"),
+            }
+        })
+        .await;
+        assert!(conn.received_event);
+        assert!(now.elapsed() >= settle);
+        result
+            .expect("publish settles while events keep arriving")
+            .unwrap();
     }
 
     #[tokio::test]
