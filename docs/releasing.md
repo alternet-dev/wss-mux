@@ -55,7 +55,8 @@ requesting tap write access if the formula path or directory is a symlink,
 the formula has invalid Ruby syntax or an unrecognized statement, or the
 release URLs are missing or disagree on the tag. The job uses the checker
 and renderer from the release workflow's commit. The rendered formula must
-declare the pinned macOS source and a matching archive in each Linux
-architecture block. All three URLs must specify the requested tag.
+pin the macOS source to that commit and declare an archive for each platform
+in `scripts/release/homebrew-linux-targets.txt`. Every URL must specify the
+requested tag.
 [Source and Linux archive URL templates](https://github.com/alternet-dev/wss-mux/blob/d47c63c2709a6625971a288651123fbeef8f4470/scripts/release/render-homebrew-formula.sh#L45-L59).
 [Legacy macOS archive URL template](https://github.com/alternet-dev/wss-mux/blob/726aeacb09810fa94a820b156c1a7e55c49210d7/scripts/release/render-homebrew-formula.sh#L38-L54).

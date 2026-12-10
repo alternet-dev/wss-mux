@@ -1,15 +1,14 @@
 # Check whether a release can update the tap, or validate a freshly rendered formula.
+#
+# Usage: check-homebrew-formula.rb <formula> [--rendered <source-commit>]
 
 require "ripper"
 
 NUMBER = /0|[1-9][0-9]*/
 TAG = /\Av(#{NUMBER})\.(#{NUMBER})\.(#{NUMBER})(-[0-9A-Za-z.-]+)?\z/
 FORMULA_CLASS = "class WssMux < Formula"
-RENDERED_URLS = [
-  ["on_macos do", "source"],
-  ["on_linux do", "on_intel do", "x86_64-unknown-linux-gnu"],
-  ["on_linux do", "on_arm do", "aarch64-unknown-linux-gnu"]
-].sort.freeze
+# The renderer reads the same list.
+LINUX_TARGETS = File.join(__dir__, "homebrew-linux-targets.txt")
 
 # Recognize non-URL statements from generated formulas, including legacy version reads.
 FORMULA_LINES = [
@@ -21,14 +20,23 @@ FORMULA_LINES = [
   'expected_version = version', 'assert_match expected_version.to_s, shell_output("#{bin}/wss-mux --version")'
 ].freeze
 
-def formula_tag(path, rendered: false)
+# The blocks and downloads of a formula rendered from source_commit.
+def rendered_urls(source_commit)
+  linux = File.readlines(LINUX_TARGETS, chomp: true).map do |line|
+    block, target = line.split
+    ["on_linux do", "#{block} do", target]
+  end
+  [["on_macos do", "git #{source_commit}"], *linux].sort
+end
+
+def formula_tag(path, expected_urls: nil)
   error = "Cannot determine the current version in #{path}."
   abort error unless File.file?(path) && !File.symlink?(path)
   formula = File.read(path)
   abort error unless Ripper.sexp(formula)
 
   repo = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
-  source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
+  source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "([0-9a-f]{40})"\z}
   archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-([a-zA-Z0-9_.-]+)\.tar\.gz"\z}
   homepage = %r{\Ahomepage "#{repo}"\z}
 
@@ -42,8 +50,11 @@ def formula_tag(path, rendered: false)
       blocks.pop
     when source, archive
       abort error unless blocks.first == FORMULA_CLASS
-      tags << Regexp.last_match(1)
-      urls << blocks.drop(1) + [Regexp.last_match(2) || "source"]
+      tag, download = Regexp.last_match.captures
+      # The space keeps a Git revision apart from every archive target.
+      download = "git #{download}" if source.match?(line)
+      tags << tag
+      urls << blocks.drop(1) + [download]
     when homepage, *FORMULA_LINES
       next
     else
@@ -52,14 +63,15 @@ def formula_tag(path, rendered: false)
   end
   tags.uniq!
   abort error unless tags.one? && TAG.match?(tags.first)
-  abort error if rendered && urls.sort != RENDERED_URLS
+  abort error if expected_urls && urls.sort != expected_urls
   tags.first
 end
 
 path = ARGV.fetch(0)
 tag = ENV.fetch("REF_NAME")
 if ARGV[1] == "--rendered"
-  abort "Expected #{path} to declare release #{tag}." unless formula_tag(path, rendered: true) == tag
+  declared = formula_tag(path, expected_urls: rendered_urls(ARGV.fetch(2)))
+  abort "Expected #{path} to declare release #{tag}." unless declared == tag
   exit
 end
 

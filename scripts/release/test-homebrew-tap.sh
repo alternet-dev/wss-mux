@@ -90,7 +90,8 @@ cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
 mkdir -p bin source/scripts/release tap
 # Run the working-tree release scripts from a fixture checkout with its own commit SHA.
-cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh} source/scripts/release/
+cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh,homebrew-linux-targets.txt} \
+  source/scripts/release/
 git init -q source
 git -C source add scripts/release
 git -C source -c user.name=Fixture -c user.email=fixture@example.invalid \
@@ -354,5 +355,16 @@ expect_invalid_render() {
 
 expect_invalid_render '/url .*aarch64-unknown-linux-gnu\.tar\.gz/d' 'a missing ARM Linux URL'
 expect_invalid_render 's/on_arm do/on_intel do/' 'an ARM Linux URL in an Intel block'
+expect_invalid_render "s/$source_commit/$(printf '%040d' 0)/" 'a macOS source at another commit'
+expect_invalid_render "s|url .*\\.git\".*|url \"https://github.com/$REPO/releases/download/v1.11.0/wss-mux-v1.11.0-source.tar.gz\"|" \
+  'a macOS archive named source'
 expect_invalid_render '$d' 'a formula missing its final end'
 expect_invalid_render 's/on_linux do/on_linx do/' 'an unknown platform block'
+
+# The renderer and the checker take the Linux platforms from the same file.
+sed -i.bak '/aarch64/d' source/scripts/release/homebrew-linux-targets.txt
+RENDER_EDIT='' bash "$tmp/render.sh"
+if grep -Fq aarch64 "$tmp/wss-mux.rb"; then
+  echo 'Expected the formula to leave out a platform removed from the target list' >&2
+  exit 1
+fi
