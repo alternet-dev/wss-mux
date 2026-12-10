@@ -450,6 +450,16 @@ impl AppState {
         self.inner.interest_client.as_ref()
     }
 
+    fn build_pinned_interest_client(
+        &self,
+        host: &str,
+        address: SocketAddr,
+    ) -> anyhow::Result<reqwest::Client> {
+        self.inner
+            .peer_client_settings
+            .build_interest_client(Some((host, address)))
+    }
+
     /// Relay-coalescing sender (clone per enqueue). `None` means direct
     /// relay when enabled, or no relay when disabled.
     pub fn relay_tx(&self) -> Option<tokio::sync::mpsc::Sender<RelayBatch>> {

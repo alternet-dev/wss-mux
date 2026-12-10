@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::http::header;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
@@ -417,10 +417,7 @@ where
     };
     let client = match cached_client {
         Some(client) => client,
-        None => state
-            .inner
-            .peer_client_settings
-            .build_interest_client(Some((host, address)))?,
+        None => state.build_pinned_interest_client(host, address)?,
     };
     Ok(Some((address, client)))
 }
@@ -518,37 +515,22 @@ async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events
     if routing.peers.is_empty() {
         return;
     }
-    let mut interruptions = HashMap::new();
-    let mut remaining = events.as_slice();
+    let mut interrupted_peers = HashSet::new();
     for chunk_events in events.chunks(max_events) {
-        remaining = &remaining[chunk_events.len()..];
         let chunk = RelayChunk::new(state, chunk_events, &routing);
-        let deliveries = routing.peers.iter().filter_map(|peer| {
-            let earlier = interruptions.get(peer);
-            if earlier == Some(&InterruptedRelay::Selective) {
-                return None;
-            }
-            let ordinary_uncertain = earlier == Some(&InterruptedRelay::Ordinary);
+        let deliveries = routing.peers.iter().map(|peer| {
+            let skip_pinned = interrupted_peers.contains(peer);
             let chunk = &chunk;
-            Some(async move { (peer, chunk.send_to(peer, ordinary_uncertain).await) })
+            async move { (peer, chunk.send_to(peer, skip_pinned).await) }
         });
         for (peer, result) in join_all(deliveries).await {
-            if let ControlFlow::Break(mut interruption) = result {
-                if peer.scheme != Scheme::Https
-                    || routing.selective_streams.is_empty()
-                    || remaining.is_empty()
-                {
-                    continue;
-                }
-                // Preserve the peer's ordinary delivery path unless a run
-                // uses the pin. Keep track of uncertainty in case refresh
-                // introduces a pinned run while this flush is in flight.
-                if interruption == InterruptedRelay::Ordinary
-                    && chunk.has_pinned_delivery(peer, remaining)
-                {
-                    interruption = InterruptedRelay::Selective;
-                }
-                interruptions.insert(peer, interruption);
+            if result.is_break()
+                && peer.scheme == Scheme::Https
+                && !routing.selective_streams.is_empty()
+            {
+                // Suppress later pinned runs, including pins introduced by a
+                // refresh during this flush. Ordinary runs still get attempted.
+                interrupted_peers.insert(peer);
             }
         }
     }
@@ -557,8 +539,6 @@ async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events
 /// Full deliveries share one encoding. Partial deliveries encode only the
 /// matching events in this chunk and release their body after the POST.
 /// Chunks without selective events skip peer interest lookups during delivery.
-/// After an uncertain ordinary HTTPS POST, the flush can still check interest
-/// to determine whether remaining events would use pinned delivery.
 struct RelayChunk<'a> {
     state: &'a AppState,
     events: &'a [EventEnvelope],
@@ -575,12 +555,6 @@ struct RelayRun<'a> {
 struct FilteredDelivery<'a> {
     runs: Vec<RelayRun<'a>>,
     interest: Arc<CachedPeerInterest>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InterruptedRelay {
-    Ordinary,
-    Selective,
 }
 
 impl<'a> RelayChunk<'a> {
@@ -613,17 +587,6 @@ impl<'a> RelayChunk<'a> {
         self.state
             .peer_interest(peer)
             .filter(|interest| self.routing.accepts_interest(peer, interest.address))
-    }
-
-    fn has_pinned_delivery(&self, peer: &PeerUrl, events: &[EventEnvelope]) -> bool {
-        !events.is_empty()
-            && !self.routing.selective_streams.is_empty()
-            && self.peer_interest(peer).is_some_and(|interest| {
-                events.iter().any(|event| {
-                    self.routing.selective_streams.contains(&event.stream)
-                        && interest.wants(event) == Some(true)
-                })
-            })
     }
 
     fn filtered_delivery(&self, peer: &PeerUrl) -> Option<FilteredDelivery<'a>> {
@@ -663,31 +626,21 @@ impl<'a> RelayChunk<'a> {
         Some(FilteredDelivery { runs, interest })
     }
 
-    async fn send_to(
-        &self,
-        peer: &PeerUrl,
-        ordinary_uncertain: bool,
-    ) -> ControlFlow<InterruptedRelay> {
+    async fn send_to(&self, peer: &PeerUrl, skip_pinned: bool) -> ControlFlow<()> {
         if self.events.is_empty() {
             return ControlFlow::Continue(());
         }
         let ordinary = self.state.relay_client();
         let Some(delivery) = self.filtered_delivery(peer) else {
             if let Some(body) = self.broadcast_body() {
-                self.post(peer, ordinary, body, InterruptedRelay::Ordinary)
-                    .await?;
+                return self.post(peer, ordinary, body).await;
             }
             return ControlFlow::Continue(());
         };
-        let interruption = if delivery.runs.iter().any(|run| run.pinned) {
-            if ordinary_uncertain {
-                return ControlFlow::Break(InterruptedRelay::Selective);
-            }
-            InterruptedRelay::Selective
-        } else {
-            InterruptedRelay::Ordinary
-        };
         for run in delivery.runs {
+            if skip_pinned && run.pinned {
+                continue;
+            }
             let client = if run.pinned {
                 &delivery.interest.client
             } else {
@@ -699,19 +652,13 @@ impl<'a> RelayChunk<'a> {
                 encode_batch(self.state, &run.events)
             };
             if let Some(body) = body {
-                self.post(peer, client, body, interruption).await?;
+                self.post(peer, client, body).await?;
             }
         }
         ControlFlow::Continue(())
     }
 
-    async fn post(
-        &self,
-        peer: &PeerUrl,
-        client: &reqwest::Client,
-        body: Bytes,
-        interruption: InterruptedRelay,
-    ) -> ControlFlow<InterruptedRelay> {
+    async fn post(&self, peer: &PeerUrl, client: &reqwest::Client, body: Bytes) -> ControlFlow<()> {
         let state = self.state;
         let token = &state.config().push_auth_token;
         let result = client
@@ -749,9 +696,9 @@ impl<'a> RelayChunk<'a> {
                     .get_or_create(&RelayFailureLabel { reason })
                     .inc();
                 if delivery_uncertain {
-                    // The peer may still dispatch this POST. Stop this batch
-                    // for that peer so later events cannot overtake it.
-                    return ControlFlow::Break(interruption);
+                    // The peer may still dispatch this POST. Stop the rest of
+                    // this chunk for that peer to avoid overtaking it.
+                    return ControlFlow::Break(());
                 }
             }
         }
