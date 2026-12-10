@@ -142,11 +142,12 @@ subscription from its local map; for publish errors the awaited
 `publish()` promise rejects (and `onError` still fires for parity).
 
 When `rate_limited` names an active subscription, the SDK retries it
-with the same jittered backoff as reconnects, up to eight times. If
-the eighth retry is throttled, the SDK removes the subscription.
+with the same jittered backoff as reconnects. Each subscription gets
+up to eight retries per connection. If the eighth retry is throttled,
+the SDK removes the subscription.
 `onError` fires for every error frame. Unsubscribing or closing cancels
-the pending retry. Reconnect cancels pending retries and replays
-subscriptions on the new socket.
+the pending retry. Disconnecting cancels pending retries. On the new
+connection, replayed subscriptions each get a fresh retry budget.
 
 `ConnectionClosedError` is surfaced when the server closes with code
 `4400` (`bad_frame`), which indicates a protocol bug — the SDK does not
