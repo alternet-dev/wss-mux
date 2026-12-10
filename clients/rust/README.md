@@ -80,6 +80,10 @@ Authentication is acknowledged by absence. The drive task writes auth
 and enters `Ready`, then replays subscriptions and processes calls
 waiting on that connection. Heartbeat timing starts after the auth write.
 
+Subscribe and publish share a queue of 1,024 commands per client.
+When it fills, calls wait for space. Dropping a call while it waits
+for space cancels it.
+
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive

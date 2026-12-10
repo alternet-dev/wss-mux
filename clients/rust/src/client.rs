@@ -1,7 +1,7 @@
 //! Public client surface plus the drive task that owns the WebSocket.
 //!
 //! Design:
-//! - `WssMuxClient` is a cheap handle. It holds an `mpsc::UnboundedSender<Command>`
+//! - `WssMuxClient` is a cheap handle. It holds a bounded `mpsc::Sender<Command>`
 //!   into a single drive task that owns the WebSocket. The drive task
 //!   reads incoming frames and processes outgoing commands in a single
 //!   `tokio::select!`.
@@ -19,7 +19,7 @@ use std::collections::{hash_map::RandomState, BTreeSet, HashMap};
 use std::future::{poll_fn, Future};
 use std::hash::BuildHasher;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -128,6 +128,8 @@ impl Default for ClientOptions {
 }
 
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
+const COMMAND_CAPACITY: usize = 1024;
+const MAX_READ_BURST: usize = 32;
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
 const PEER_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
@@ -268,13 +270,14 @@ impl ClientBuilder {
             return Err(WssMuxError::Usage("invalid ping interval".into()));
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
         let inner = Arc::new(ClientInner {
             cmd_tx,
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
             state_rx,
+            terminal_error: OnceLock::new(),
         });
 
         let drive = Drive {
@@ -304,10 +307,11 @@ pub struct WssMuxClient {
 }
 
 struct ClientInner {
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    cmd_tx: mpsc::Sender<Command>,
     shutdown: Arc<Notify>,
     subscription_dropped: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
+    terminal_error: OnceLock<WssMuxError>,
 }
 
 impl Drop for ClientInner {
@@ -355,6 +359,7 @@ impl WssMuxClient {
     /// Returns a [`Subscription`] whose `recv()` yields incoming events
     /// (or per-sub errors). Dropping the subscription unsubscribes on
     /// the server side. During an outage, calls wait for a connection.
+    /// If the command queue is full, the call waits for space.
     pub async fn subscribe(
         &self,
         stream: impl Into<String>,
@@ -365,8 +370,9 @@ impl WssMuxClient {
             stream: stream.into(),
             key: key.map(str::to_owned),
             resp: resp_tx,
-        })?;
-        resp_rx.await.map_err(|_| WssMuxError::Closed)?
+        })
+        .await?;
+        resp_rx.await.map_err(|_| self.terminal_error())?
     }
 
     /// Emit an event on `stream`. Identical downstream semantics to
@@ -381,6 +387,7 @@ impl WssMuxClient {
     /// id. If an error arrives in the window the future rejects with
     /// the matching `Protocol` error. If the connection drops while
     /// pending, it rejects with [`WssMuxError::ConnectionClosed`].
+    /// If the command queue is full, the call waits for space.
     /// Once queued, a publish is sent even if its caller stops waiting.
     pub async fn publish(
         &self,
@@ -394,15 +401,28 @@ impl WssMuxClient {
             key: key.map(str::to_owned),
             payload,
             resp: resp_tx,
-        })?;
-        resp_rx.await.map_err(|_| WssMuxError::Closed)?
+        })
+        .await?;
+        resp_rx.await.map_err(|_| self.terminal_error())?
     }
 
-    fn send_command(&self, command: Command) -> Result<(), WssMuxError> {
+    async fn send_command(&self, command: Command) -> Result<(), WssMuxError> {
+        if self.inner.cmd_tx.is_closed() {
+            return Err(WssMuxError::Closed);
+        }
         self.inner
             .cmd_tx
             .send(command)
-            .map_err(|_| WssMuxError::Closed)
+            .await
+            .map_err(|_| self.terminal_error())
+    }
+
+    fn terminal_error(&self) -> WssMuxError {
+        self.inner
+            .terminal_error
+            .get()
+            .cloned()
+            .unwrap_or(WssMuxError::Closed)
     }
 
     /// Graceful close. After this call no more operations are accepted.
@@ -556,7 +576,7 @@ struct Drive {
     reconnect: ReconnectOptions,
     publish_settle: Duration,
     options: ClientOptions,
-    cmd_rx: mpsc::UnboundedReceiver<Command>,
+    cmd_rx: mpsc::Receiver<Command>,
     client: Weak<ClientInner>,
     subscription_dropped: Arc<Notify>,
     cached_token: Option<String>,
@@ -594,6 +614,9 @@ impl Drive {
         };
 
         let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
+        if let (Err(error), Some(client)) = (&result, self.client.upgrade()) {
+            let _ = client.terminal_error.set(error.clone());
+        }
         self.cmd_rx.close();
         if result.is_ok() {
             self.set_state(ConnectionState::Closing);
@@ -612,19 +635,10 @@ impl Drive {
                 sub.end(error.clone());
             }
         }
-        // Calls queued during an outage receive the terminal error even
-        // though they never reached a socket.
-        while let Some(cmd) = self.cmd_rx.recv().await {
-            match cmd {
-                Command::Subscribe { resp, .. } => {
-                    let _ = resp.send(Err(error.clone()));
-                }
-                Command::Publish { resp, .. } => {
-                    let _ = resp.send(Err(error.clone()));
-                }
-            }
-        }
-        self.set_state(ConnectionState::Closed);
+        // Queued callers get the terminal error when their reply senders
+        // drop. Shutdown can finish even if a capacity waiter stops polling.
+        drop(self.cmd_rx);
+        self.state_tx.send_replace(ConnectionState::Closed);
     }
 
     async fn run_connections(
@@ -708,14 +722,16 @@ impl Drive {
         let interval = self.options.ping_interval;
         let mut pings = time::interval_at(conn.last_received + interval, interval);
         pings.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut read_burst = 0;
         loop {
             let can_write = outgoing.is_none();
+            let pause_reads = read_burst == MAX_READ_BURST;
             let silence_deadline = conn.silence_deadline();
             tokio::select! {
-                // Consume ready inbound frames before treating silence or
-                // publish settlement as evidence of the peer's behavior.
+                // Prefer readable replies and close frames. After a burst,
+                // give writes, timers, and queued commands a turn.
                 biased;
-                activity = conn.next_activity(&mut outgoing) => match activity {
+                activity = conn.next_activity(&mut outgoing, &mut read_burst), if !pause_reads || !can_write => match activity {
                     SocketActivity::Read(Ok(Message::Text(text))) => {
                         // Ignore malformed text and binary frames on the JSON subprotocol.
                         if let Ok(frame) = serde_json::from_str(&text) {
@@ -813,6 +829,10 @@ impl Drive {
                     Some(_) => {}
                     None => return Ok(()),
                 },
+                _ = std::future::ready(()), if pause_reads => {},
+            }
+            if pause_reads {
+                read_burst = 0;
             }
         }
     }
@@ -962,7 +982,7 @@ impl Drive {
 
 struct Outgoing {
     // Kept until the sink accepts the message. The write then stays in
-    // flight until flushed, with the read side still polled on every wake.
+    // flight until flushed, with reads interleaved while it is pending.
     message: Option<Message>,
     kind: WriteKind,
 }
@@ -1007,10 +1027,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.last_received + self.silence_limit
     }
 
-    async fn next_activity(&mut self, outgoing: &mut Option<Outgoing>) -> SocketActivity {
+    async fn next_activity(
+        &mut self,
+        outgoing: &mut Option<Outgoing>,
+        read_burst: &mut usize,
+    ) -> SocketActivity {
         poll_fn(|cx| {
-            if let Poll::Ready(message) = Pin::new(&mut self.ws).poll_next(cx) {
-                return Poll::Ready(SocketActivity::Read(self.received(message)));
+            if *read_burst < MAX_READ_BURST {
+                if let Poll::Ready(message) = Pin::new(&mut self.ws).poll_next(cx) {
+                    *read_burst += 1;
+                    return Poll::Ready(SocketActivity::Read(self.received(message)));
+                }
+                *read_burst = 0;
             }
             let Some(outgoing) = outgoing else {
                 return Poll::Pending;
