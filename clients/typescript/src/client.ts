@@ -5,13 +5,11 @@
 // Design notes:
 // - No runtime dependencies. Uses globalThis.WebSocket by default; the
 //   constructor accepts a custom WebSocket ctor for tests / non-browser use.
-// - Reconnects automatically with exponential backoff. Token refresh is
-//   triggered on the initial connect and on close code 4401, per the
-//   issue scope (#54).
+// - Reconnects automatically with jittered exponential backoff. Tokens are
+//   fetched on the initial connect and refreshed on close code 4401.
 // - Subscriptions are tracked locally and replayed on reconnect. The wire
-//   protocol acks subscribe by absence: we add to the local map and send;
-//   any error frame for that subscription id removes it from the map and
-//   is reported via opts.onError.
+//   protocol acks subscribe by absence. Fatal errors remove a subscription
+//   and rate-limit errors trigger bounded retries.
 
 import {
   CLOSE_BAD_FRAME,
@@ -69,7 +67,7 @@ export interface ClientOptions {
   getToken: () => string | Promise<string>;
   /** WebSocket constructor; defaults to `globalThis.WebSocket`. */
   WebSocket?: typeof WebSocket;
-  /** Reconnect behaviour. Defaults below. */
+  /** Reconnect behavior. Defaults below. */
   reconnect?: ReconnectOptions;
   /** Called when the server sends an `error` frame. */
   onError?: ErrorCallback;
@@ -91,10 +89,15 @@ const DEFAULT_RECONNECT: Required<ReconnectOptions> = {
   backoffMultiplier: 2,
 };
 
+const STABLE_CONNECTION_MS = 5000;
+const MAX_SUBSCRIPTION_RETRIES = 8;
+
 interface ActiveSubscription {
   stream: string;
   key?: string;
   callback: SubscriptionCallback;
+  retryAttempt: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** Per-subscription fatal codes that remove the sub from the server side. */
@@ -115,6 +118,7 @@ export class WssMuxClient {
 
   private readonly subscriptions: Map<SubscriptionId, ActiveSubscription> =
     new Map();
+  private readonly waitingSubscriptions = new Set<SubscriptionId>();
   private nextSubCounter = 1;
 
   /**
@@ -127,8 +131,9 @@ export class WssMuxClient {
 
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private socketOpenedAt: number | undefined;
 
-  /** Resolves on the next "ready"; rejects if reconnects are exhausted. */
+  /** Resolves on the next "ready" and rejects when the client stops trying. */
   private readyDeferred: Deferred<void> | null = null;
 
   /** Cached token; reused on non-4401 reconnects, refreshed on 4401. */
@@ -201,12 +206,19 @@ export class WssMuxClient {
     }
 
     const id = this.nextId();
-    this.subscriptions.set(id, { stream, key, callback });
+    this.subscriptions.set(id, { stream, key, callback, retryAttempt: 0 });
 
     if (this.state === "ready") {
-      this.send(this.subscribeFrame(id, stream, key));
+      try {
+        this.send(this.subscribeFrame(id, stream, key));
+      } catch (error) {
+        // The caller gets no id to unsubscribe with.
+        this.removeSubscription(id);
+        throw error;
+      }
     } else {
-      // ensureReady triggers replay on connect; nothing to send here.
+      // Opening the socket sends this subscription with the replay batch.
+      this.waitingSubscriptions.add(id);
       await this.ensureReady();
     }
     return id;
@@ -261,8 +273,7 @@ export class WssMuxClient {
   }
 
   async unsubscribe(id: SubscriptionId): Promise<void> {
-    if (!this.subscriptions.has(id)) return; // idempotent
-    this.subscriptions.delete(id);
+    if (!this.removeSubscription(id)) return;
     if (this.state === "ready") {
       this.send({ type: "unsubscribe", id });
     }
@@ -272,7 +283,7 @@ export class WssMuxClient {
 
   /** Graceful close. After this call, no more subscribes accepted. */
   async close(): Promise<void> {
-    if (this.state === "closed") return;
+    if (this.isClosingOrClosed()) return;
     this.state = "closing";
     this.emitState();
 
@@ -280,23 +291,23 @@ export class WssMuxClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.ws) {
+    const ws = this.ws;
+    this.ws = null;
+    this.socketOpenedAt = undefined;
+    this.clearSubscriptionRetries();
+    if (ws) {
       try {
-        this.ws.close(1000, "client close");
+        ws.close(1000, "client close");
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.subscriptions.clear();
     this.rejectPendingPublishes(
       new ConnectionClosedError(1000, "client close"),
     );
 
-    if (this.readyDeferred) {
-      this.readyDeferred.reject(new WssMuxError("client closed"));
-      this.readyDeferred = null;
-    }
+    this.rejectReady(new WssMuxError("client closed"));
 
     this.state = "closed";
     this.emitState();
@@ -335,32 +346,60 @@ export class WssMuxClient {
 
   private async ensureReady(): Promise<void> {
     if (this.state === "ready") return;
+    const ready = this.getReadyDeferred();
     if (this.state === "idle") {
-      return this.connect(/* refreshToken */ true);
+      void this.connect(true).catch((error) => this.rejectReady(error));
     }
-    // connecting / authenticating / reconnecting — wait on the deferred.
+    return ready.promise;
+  }
+
+  private getReadyDeferred(): Deferred<void> {
     if (!this.readyDeferred) {
       this.readyDeferred = deferred<void>();
+      // Reconnect can run without callers. Mark the shared promise handled
+      // while preserving its rejection for callers that do await it.
+      void this.readyDeferred.promise.catch(() => {});
     }
-    return this.readyDeferred.promise;
+    return this.readyDeferred;
+  }
+
+  private rejectReady(error: unknown): void {
+    const ready = this.readyDeferred;
+    this.readyDeferred = null;
+    for (const id of this.waitingSubscriptions) {
+      this.removeSubscription(id);
+    }
+    this.waitingSubscriptions.clear();
+    ready?.reject(error);
+  }
+
+  private isClosingOrClosed(): boolean {
+    return this.state === "closing" || this.state === "closed";
   }
 
   private async connect(refreshToken: boolean): Promise<void> {
-    // Establish the "connecting" gate synchronously so concurrent
-    // ensureReady() callers coalesce onto a single in-flight attempt.
-    // Without this, anything awaiting getToken() would leave the state
-    // at "idle" and additional callers would each kick off their own
-    // connect() — racing WebSockets and dropping frames.
+    const reconnecting = this.state === "reconnecting";
     this.state = "connecting";
     this.emitState();
-
-    if (!this.readyDeferred) {
-      this.readyDeferred = deferred<void>();
-    }
-    const deferredAtConnect = this.readyDeferred;
+    if (this.isClosingOrClosed()) return;
 
     if (refreshToken || this.cachedToken === null) {
-      this.cachedToken = await this.opts.getToken();
+      let token: string;
+      try {
+        token = await this.opts.getToken();
+      } catch (error) {
+        if (this.isClosingOrClosed()) return;
+        if (reconnecting) {
+          this.scheduleReconnect(true);
+        } else {
+          this.rejectReady(error);
+          this.state = "idle";
+          this.emitState();
+        }
+        return;
+      }
+      if (this.isClosingOrClosed()) return;
+      this.cachedToken = token;
     }
 
     let ws: WebSocket;
@@ -369,40 +408,51 @@ export class WssMuxClient {
     } catch {
       // Synchronous ctor failure — schedule reconnect.
       this.scheduleReconnect(false);
-      return deferredAtConnect.promise;
+      return;
     }
 
     this.ws = ws;
 
-    ws.addEventListener("open", () => this.onOpen());
-    ws.addEventListener("message", (e) =>
-      this.onMessage(e as MessageEvent<string>),
-    );
-    ws.addEventListener("close", (e) => this.onClose(e as CloseEvent));
+    ws.addEventListener("open", () => this.onOpen(ws));
+    ws.addEventListener("message", (e) => {
+      if (this.ws === ws) this.onMessage(e as MessageEvent<string>);
+    });
+    ws.addEventListener("close", (e) => {
+      if (this.ws === ws) this.onClose(e as CloseEvent);
+    });
     ws.addEventListener("error", () => {
       // Error events precede a close event; close handler does the work.
     });
-
-    return deferredAtConnect.promise;
   }
 
-  private onOpen(): void {
+  private onOpen(ws: WebSocket): void {
+    if (this.ws !== ws || this.isClosingOrClosed()) {
+      ws.close(1000, "client close");
+      return;
+    }
+    this.socketOpenedAt = performance.now();
     this.state = "authenticating";
     this.emitState();
+    if (this.ws !== ws) return;
 
     this.send({ type: "auth", token: this.cachedToken ?? "" });
+    if (this.ws !== ws) return;
 
+    // Subscriptions added by the ready callback send their own frames.
+    const replayIds = [...this.subscriptions.keys()];
     // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
     this.state = "ready";
     this.emitState();
-    this.reconnectAttempt = 0;
+    if (this.ws !== ws) return;
 
-    // Replay subscriptions over the new connection.
-    for (const [id, sub] of this.subscriptions) {
-      this.send(this.subscribeFrame(id, sub.stream, sub.key));
+    for (const id of replayIds) {
+      const sub = this.subscriptions.get(id);
+      if (sub) this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }
+    if (this.ws !== ws) return;
 
     if (this.readyDeferred) {
+      this.waitingSubscriptions.clear();
       this.readyDeferred.resolve();
       this.readyDeferred = null;
     }
@@ -418,6 +468,7 @@ export class WssMuxClient {
     }
 
     if (frame.type === "event") {
+      this.reconnectAttempt = 0;
       const sub = this.subscriptions.get(frame.id);
       if (sub) sub.callback(frame);
       return;
@@ -434,7 +485,9 @@ export class WssMuxClient {
           this.pendingPublishes.delete(frame.id);
           pending.reject(err);
         } else if (SUB_FATAL_CODES.has(frame.code)) {
-          this.subscriptions.delete(frame.id);
+          this.removeSubscription(frame.id);
+        } else if (frame.code === "rate_limited") {
+          this.retrySubscription(frame.id);
         }
       }
       this.opts.onError?.(err);
@@ -443,6 +496,15 @@ export class WssMuxClient {
 
   private onClose(event: CloseEvent): void {
     this.ws = null;
+    // Check elapsed time here so a delayed timer cannot affect the budget.
+    if (
+      this.socketOpenedAt !== undefined &&
+      performance.now() - this.socketOpenedAt >= STABLE_CONNECTION_MS
+    ) {
+      this.reconnectAttempt = 0;
+    }
+    this.socketOpenedAt = undefined;
+    this.clearSubscriptionRetries();
 
     // Pending publishes lose their server-side fate when the WS drops;
     // the next connection won't see any error frame for them. Reject
@@ -451,18 +513,13 @@ export class WssMuxClient {
       new ConnectionClosedError(event.code, event.reason),
     );
 
-    if (this.state === "closing" || this.state === "closed") return;
+    if (this.isClosingOrClosed()) return;
 
     // 4400 is a protocol bug on our side; don't loop reconnects.
     if (event.code === CLOSE_BAD_FRAME) {
       this.state = "closed";
+      this.rejectReady(new ConnectionClosedError(event.code, event.reason));
       this.emitState();
-      if (this.readyDeferred) {
-        this.readyDeferred.reject(
-          new ConnectionClosedError(event.code, event.reason),
-        );
-        this.readyDeferred = null;
-      }
       return;
     }
 
@@ -473,39 +530,65 @@ export class WssMuxClient {
   private scheduleReconnect(refreshToken: boolean): void {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
       this.state = "closed";
+      this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
       this.emitState();
-      if (this.readyDeferred) {
-        this.readyDeferred.reject(
-          new WssMuxError("reconnect attempts exhausted"),
-        );
-        this.readyDeferred = null;
-      }
       return;
     }
 
     this.state = "reconnecting";
-    this.emitState();
-
-    const delayMs = Math.min(
-      this.reconnectOpts.initialBackoffMs *
-        Math.pow(
-          this.reconnectOpts.backoffMultiplier,
-          this.reconnectAttempt,
-        ),
-      this.reconnectOpts.maxBackoffMs,
-    );
+    const delayMs = this.backoffDelay(this.reconnectAttempt);
     this.reconnectAttempt += 1;
-
-    if (!this.readyDeferred) {
-      this.readyDeferred = deferred<void>();
-    }
-
+    this.getReadyDeferred();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      void this.connect(refreshToken).catch(() => {
-        // Errors surface via onClose → scheduleReconnect.
-      });
+      void this.connect(refreshToken).catch((error) => this.rejectReady(error));
     }, delayMs);
+    this.emitState();
+  }
+
+  private backoffDelay(attempt: number): number {
+    const limit = Math.min(
+      this.reconnectOpts.initialBackoffMs *
+        Math.pow(this.reconnectOpts.backoffMultiplier, attempt),
+      this.reconnectOpts.maxBackoffMs,
+    );
+    return Math.random() * limit;
+  }
+
+  private retrySubscription(id: SubscriptionId): void {
+    const sub = this.subscriptions.get(id);
+    if (!sub || sub.retryTimer !== undefined) return;
+    if (sub.retryAttempt >= MAX_SUBSCRIPTION_RETRIES) {
+      this.removeSubscription(id);
+      return;
+    }
+    const delayMs = this.backoffDelay(sub.retryAttempt);
+    sub.retryAttempt += 1;
+    sub.retryTimer = setTimeout(() => {
+      sub.retryTimer = undefined;
+      const ws = this.ws;
+      try {
+        this.send(this.subscribeFrame(id, sub.stream, sub.key));
+      } catch {
+        // A disconnect cancels retries and replay handles the next socket.
+        if (this.ws === ws) this.retrySubscription(id);
+      }
+    }, delayMs);
+  }
+
+  private removeSubscription(id: SubscriptionId): boolean {
+    const sub = this.subscriptions.get(id);
+    if (!sub) return false;
+    clearTimeout(sub.retryTimer);
+    return this.subscriptions.delete(id);
+  }
+
+  private clearSubscriptionRetries(): void {
+    for (const sub of this.subscriptions.values()) {
+      clearTimeout(sub.retryTimer);
+      sub.retryTimer = undefined;
+      sub.retryAttempt = 0;
+    }
   }
 
   private send(
