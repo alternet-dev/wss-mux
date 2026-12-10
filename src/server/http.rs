@@ -385,7 +385,6 @@ pub async fn sse_read(
     // Register as a one-shot subscription. Sub id is a constant — there
     // is one subscription per SSE connection (the path selects the
     // stream; the optional query parameter narrows by key).
-    let conn_id = state.next_conn_id();
     let sub_id = "sse".to_string();
     let cap = stream_cfg.queue_depth.unwrap_or(state.config().queue_depth);
     // Control is unbounded; it carries the keep-open `overflow` error
@@ -393,7 +392,7 @@ pub async fn sse_read(
     // event before this stream ends.
     let (ctl_tx, ctl_rx) = control_channel(0, None);
 
-    state.register_control(conn_id, ctl_tx);
+    let conn_id = state.open_connection_with_control(Some(ctl_tx));
     let sub_rx = state
         .subscribe(
             &stream_name,

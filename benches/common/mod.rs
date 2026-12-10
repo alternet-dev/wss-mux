@@ -61,7 +61,7 @@ pub fn state_with_subs(
     let state = AppState::new(bench_config(cap));
     let mut handles = Vec::with_capacity(n);
     for i in 0..n {
-        let conn_id = i as u64;
+        let conn_id = state.open_connection();
         let sub_id = format!("s{i}");
         let key = keyed.then(|| format!("key-{i}"));
         let rx = state

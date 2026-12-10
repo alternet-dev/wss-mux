@@ -45,18 +45,15 @@ impl From<ErrorReply> for ServerFrame {
 /// Non-blocking sender for a subscription's event queue.
 ///
 /// ```compile_fail
-/// use wss_mux::connection::{OutboundTx, QueuedEvent};
+/// use wss_mux::connection::OutboundTx;
 ///
-/// let (raw, _) = tokio::sync::mpsc::channel::<QueuedEvent>(1);
-/// let _sender = OutboundTx::Bounded(raw);
+/// let _ = std::mem::offset_of!(OutboundTx, queue);
 /// ```
 ///
 /// ```compile_fail
 /// use wss_mux::connection::OutboundTx;
 ///
-/// fn inspect_sender(sender: OutboundTx) {
-///     if let OutboundTx::Control(_) = sender {}
-/// }
+/// let _ = std::mem::offset_of!(OutboundTx, retirement);
 /// ```
 #[derive(Clone)]
 pub struct OutboundTx {
@@ -69,9 +66,13 @@ pub struct OutboundTx {
 /// ```compile_fail
 /// use wss_mux::connection::OutboundRx;
 ///
-/// fn inspect_receiver(receiver: OutboundRx) {
-///     if let OutboundRx::Shared(_) = receiver {}
-/// }
+/// let _ = std::mem::offset_of!(OutboundRx, queue);
+/// ```
+///
+/// ```compile_fail
+/// use wss_mux::connection::OutboundRx;
+///
+/// let _ = std::mem::offset_of!(OutboundRx, retirement);
 /// ```
 pub struct OutboundRx {
     queue: QueueRx<QueuedEvent>,

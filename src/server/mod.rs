@@ -106,6 +106,15 @@ pub enum SubscribeError {
     DuplicateId,
     #[error("connection has reached its subscription limit")]
     LimitReached,
+    #[error("connection is closed")]
+    ConnectionClosed,
+}
+
+#[derive(Default)]
+struct Connection {
+    closing: bool,
+    control: Option<ControlTx>,
+    subscriptions: HashMap<String, Subscription>,
 }
 
 struct Subscription {
@@ -154,14 +163,8 @@ struct Inner {
     // Bound the amount of WebSocket verification submitted to the blocking pool.
     ws_auth_slots: Arc<Semaphore>,
     registry: Registry,
-    // Per-connection control channel: connection-level frames, typed
-    // closes, and the keep-open `overflow` error (sent here because the
-    // overflowing subscription's own channel is the thing that's full).
-    // WebSocket connections bound these ordinary replies.
-    control: DashMap<ConnId, ControlTx>,
-    // Each connection owns one entry per live subscription. The same
-    // map serves sender lookups and WebSocket subscription admission.
-    sub_senders: DashMap<ConnId, HashMap<String, Subscription>>,
+    // Admission and teardown share the connection's map guard.
+    connections: DashMap<ConnId, Connection>,
     next_conn_id: AtomicU64,
     metrics: Metrics,
     // Relay coalescing queue. `Some` only when peer-relay is enabled
@@ -258,8 +261,7 @@ impl AppState {
                     std::thread::available_parallelism().map_or(1, |count| count.get()),
                 )),
                 registry: Registry::new(),
-                control: DashMap::new(),
-                sub_senders: DashMap::new(),
+                connections: DashMap::new(),
                 next_conn_id: AtomicU64::new(1),
                 metrics: Metrics::default(),
                 relay_tx,
@@ -553,28 +555,36 @@ impl AppState {
         self.inner.oidc_verifier.as_ref()
     }
 
-    pub fn next_conn_id(&self) -> ConnId {
-        self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    /// Register a connection and return its ID for subscription admission.
+    pub fn open_connection(&self) -> ConnId {
+        self.open_connection_with_control(None)
     }
 
-    /// Register the per-connection control sender (connection-level
-    /// frames, typed closes, keep-open `overflow` errors).
-    pub(crate) fn register_control(&self, conn_id: ConnId, tx: ControlTx) {
-        self.inner.control.insert(conn_id, tx);
+    pub(crate) fn open_connection_with_control(&self, control: Option<ControlTx>) -> ConnId {
+        let conn_id = self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.connections.insert(
+            conn_id,
+            Connection {
+                control,
+                ..Connection::default()
+            },
+        );
+        conn_id
     }
 
+    #[cfg(test)]
     fn control_sender(&self, conn_id: ConnId) -> Option<ControlTx> {
-        self.inner.control.get(&conn_id).map(|e| e.clone())
+        self.inner.connections.get(&conn_id)?.control.clone()
     }
 
     /// Look up a live subscription's event sender and configured queue depth.
     pub fn sub_sender(&self, conn_id: ConnId, sub_id: &str) -> Option<(OutboundTx, usize)> {
-        let subs = self.inner.sub_senders.get(&conn_id)?;
-        let sub = subs.get(sub_id)?;
+        let connection = self.inner.connections.get(&conn_id)?;
+        let sub = connection.subscriptions.get(sub_id)?;
         Some((sub.tx.clone(), sub.cap))
     }
 
-    /// Register a binding with a new event queue and return its receiver.
+    /// Register a binding on an open connection and return its event receiver.
     /// Refuses IDs already in use on the connection and enforces its
     /// subscription limit before allocating a queue.
     pub fn subscribe(
@@ -587,8 +597,14 @@ impl AppState {
         let id = binding.sub_id.clone();
         self.inner.registry.subscribe_if(stream, binding, || {
             // Callers on different streams hold different registry locks, so
-            // enforce both limits under the connection's map guard.
-            let mut subs = self.inner.sub_senders.entry(conn_id).or_default();
+            // enforce teardown, the ID check, and the limit under one guard.
+            let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
+                return Err(SubscribeError::ConnectionClosed);
+            };
+            if connection.closing {
+                return Err(SubscribeError::ConnectionClosed);
+            }
+            let subs = &mut connection.subscriptions;
             let at_limit = subs.len() >= self.config().max_subscriptions;
             let Entry::Vacant(slot) = subs.entry(id) else {
                 return Err(SubscribeError::DuplicateId);
@@ -622,15 +638,17 @@ impl AppState {
     }
 
     fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
-        let subs = self.inner.sub_senders.get(&conn_id)?;
-        Some(subs.get(sub_id)?.stream.clone())
+        let connection = self.inner.connections.get(&conn_id)?;
+        Some(connection.subscriptions.get(sub_id)?.stream.clone())
     }
 
     pub(crate) fn live_subscriptions(&self, conn_id: ConnId) -> Vec<(String, String, usize)> {
-        let Some(subs) = self.inner.sub_senders.get(&conn_id) else {
+        let Some(connection) = self.inner.connections.get(&conn_id) else {
             return Vec::new();
         };
-        subs.iter()
+        connection
+            .subscriptions
+            .iter()
             .map(|(id, sub)| (id.clone(), sub.stream.clone(), sub.cap))
             .collect()
     }
@@ -641,8 +659,11 @@ impl AppState {
         sub_id: &str,
         cap: usize,
     ) -> Option<OutboundRx> {
-        let mut subs = self.inner.sub_senders.get_mut(&conn_id)?;
-        let sub = subs.get_mut(sub_id)?;
+        let mut connection = self.inner.connections.get_mut(&conn_id)?;
+        if connection.closing {
+            return None;
+        }
+        let sub = connection.subscriptions.get_mut(sub_id)?;
         let (tx, rx) = event_channel(cap);
         sub.tx.retire();
         sub.tx = tx;
@@ -670,10 +691,10 @@ impl AppState {
         self.inner
             .registry
             .unsubscribe_if(stream, conn_id, sub_id, || {
-                let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
+                let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
                     return false;
                 };
-                let Some(current) = subs.get(sub_id) else {
+                let Some(current) = connection.subscriptions.get(sub_id) else {
                     return false;
                 };
                 if sender.is_some_and(|sender| !current.tx.same_channel(sender))
@@ -681,14 +702,13 @@ impl AppState {
                 {
                     return false;
                 }
-                let removed = subs
+                let removed = connection
+                    .subscriptions
                     .remove(sub_id)
                     .expect("subscription checked under the same guard");
                 // Keep the overflow reply ordered before a new binding with this ID.
-                if let Some(reply) = reply {
-                    if let Some(control) = self.control_sender(conn_id) {
-                        let _ = control.try_send(reply);
-                    }
+                if let (Some(reply), Some(control)) = (reply, &connection.control) {
+                    let _ = control.try_send(reply);
                 }
                 removed.tx.retire();
                 self.metrics().subscriptions_active.dec();
@@ -698,11 +718,21 @@ impl AppState {
 
     /// Drop a connection's control sender and all of its subscription senders.
     pub fn remove_connection(&self, conn_id: ConnId) {
-        self.inner.control.remove(&conn_id);
+        {
+            let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
+                return;
+            };
+            if connection.closing {
+                return;
+            }
+            connection.closing = true;
+            connection.control = None;
+        }
+        // Release the connection guard before taking any registry lock.
         for (id, stream, _) in self.live_subscriptions(conn_id) {
             self.discard_subscription(conn_id, &id, &stream, None, None);
         }
-        self.inner.sub_senders.remove(&conn_id);
+        self.inner.connections.remove(&conn_id);
     }
 }
 
@@ -804,15 +834,15 @@ mod tests {
         use crate::connection::control_channel;
         let state = AppState::new(cfg());
         let (ctl, _ctl_rx) = control_channel(0, None);
-        state.register_control(1, ctl);
-        assert!(state.control_sender(1).is_some());
+        let conn_id = state.open_connection_with_control(Some(ctl));
+        assert!(state.control_sender(conn_id).is_some());
 
         let subscribe = |id: &str, cap| {
             state
                 .subscribe(
                     "events",
                     Binding {
-                        conn_id: 1,
+                        conn_id,
                         sub_id: id.into(),
                         key: None,
                     },
@@ -821,16 +851,59 @@ mod tests {
                 .unwrap()
         };
         let _rx = subscribe("s1", 8);
-        assert!(matches!(state.sub_sender(1, "s1"), Some((_, 8))));
+        assert!(matches!(state.sub_sender(conn_id, "s1"), Some((_, 8))));
 
-        state.remove_sub_sender(1, "s1");
-        assert!(state.sub_sender(1, "s1").is_none());
+        state.remove_sub_sender(conn_id, "s1");
+        assert!(state.sub_sender(conn_id, "s1").is_none());
 
         // Connection teardown drops control + any remaining sub senders.
         let _rx2 = subscribe("s2", 0);
-        state.remove_connection(1);
-        assert!(state.control_sender(1).is_none());
-        assert!(state.sub_sender(1, "s2").is_none());
+        state.remove_connection(conn_id);
+        assert!(state.control_sender(conn_id).is_none());
+        assert!(state.sub_sender(conn_id, "s2").is_none());
+    }
+
+    #[test]
+    fn connection_teardown_refuses_a_concurrent_subscription() {
+        let state = AppState::new(cfg());
+        let (control, _replies) = crate::connection::control_channel(1, None);
+        let conn_id = state.open_connection_with_control(Some(control));
+        let subscribe = |stream: &str| {
+            state.subscribe(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id: stream.into(),
+                    key: None,
+                },
+                1,
+            )
+        };
+        let _existing = subscribe("existing").unwrap();
+
+        std::thread::scope(|scope| {
+            // Keep the existing binding locked until teardown has started.
+            let late = state.registry().map_matches("existing", None, |_| {
+                scope.spawn(|| state.remove_connection(conn_id));
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while state.control_sender(conn_id).is_some() {
+                    assert!(Instant::now() < deadline, "teardown did not start");
+                    std::thread::yield_now();
+                }
+                scope.spawn(|| subscribe("late"))
+            });
+            assert!(matches!(
+                late.into_iter().next().unwrap().join().unwrap(),
+                Err(SubscribeError::ConnectionClosed)
+            ));
+        });
+        assert_eq!(state.registry().binding_count("existing"), 0);
+        assert_eq!(state.registry().binding_count("late"), 0);
+        assert_eq!(state.metrics().subscriptions_active.get(), 0);
+        assert!(matches!(
+            subscribe("after-close"),
+            Err(SubscribeError::ConnectionClosed)
+        ));
     }
 
     #[test]
@@ -838,7 +911,8 @@ mod tests {
         use crate::dispatcher::{dispatch, EventOrigin};
 
         let state = AppState::new(cfg());
-        for conn_id in 0..100 {
+        for _ in 0..100 {
+            let conn_id = state.open_connection();
             for streams in [["first", "second"], ["first", "first"]] {
                 let start = std::sync::Barrier::new(2);
                 let subscribe = |stream| {
@@ -880,6 +954,7 @@ mod tests {
                 assert_eq!(state.registry().binding_count("second"), 0);
                 assert_eq!(state.metrics().subscriptions_active.get(), 0);
             }
+            state.remove_connection(conn_id);
         }
     }
 
@@ -888,11 +963,12 @@ mod tests {
         let mut config = cfg();
         config.max_subscriptions = 2;
         let state = AppState::new(config);
+        let conn_id = state.open_connection();
         let subscribe = |stream: &str| {
             state.subscribe(
                 stream,
                 Binding {
-                    conn_id: 1,
+                    conn_id,
                     sub_id: stream.into(),
                     key: None,
                 },
@@ -926,7 +1002,7 @@ mod tests {
             subscribe("existing"),
             Err(SubscribeError::DuplicateId)
         ));
-        state.remove_sub_sender(1, "existing");
+        state.remove_sub_sender(conn_id, "existing");
         assert!(subscribe("replacement").is_ok());
     }
 

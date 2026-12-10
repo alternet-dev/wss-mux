@@ -31,18 +31,19 @@ fn bench_matches(c: &mut Criterion) {
 
 fn bench_subscribe_unsubscribe(c: &mut Criterion) {
     let state = AppState::new(common::bench_config(1));
+    let conn_id = state.open_connection();
     c.bench_function("subscription_churn", |b| {
         b.iter(|| {
             let _receiver = state.subscribe(
                 black_box("bench_stream"),
                 Binding {
-                    conn_id: 1,
+                    conn_id,
                     sub_id: "s1".into(),
                     key: None,
                 },
                 1,
             );
-            state.remove_sub_sender(1, "s1");
+            state.remove_sub_sender(conn_id, "s1");
         });
     });
 }

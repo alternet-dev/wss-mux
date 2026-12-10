@@ -25,7 +25,7 @@ fn add_interest_subscription(state: &AppState, stream: &str, key: Option<String>
         .subscribe(
             stream,
             Binding {
-                conn_id: state.next_conn_id(),
+                conn_id: state.open_connection(),
                 sub_id: "sub".into(),
                 key,
             },

@@ -5,9 +5,10 @@ use std::time::Duration;
 use axum::{routing::get, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::protocol::frame::{
     coding::{Data, OpCode},
-    Frame,
+    Frame, FrameHeader,
 };
 use tokio_tungstenite::tungstenite::Message;
 use wss_mux::config::Config;
@@ -118,8 +119,8 @@ async fn check_message_size(cbor: bool, fragmented: bool) {
         } else {
             connect_ws(addr).await
         };
-        let bytes = padded_auth(len, cbor);
         if fragmented {
+            let bytes = padded_auth(len, cbor);
             let (first, last) = bytes.split_at(len / 2);
             let kind = if cbor { Data::Binary } else { Data::Text };
             ws.send(Message::Frame(Frame::message(
@@ -136,13 +137,25 @@ async fn check_message_size(cbor: bool, fragmented: bool) {
             )))
             .await
             .unwrap();
-        } else {
+        } else if len == FRAME_LIMIT {
+            let bytes = padded_auth(len, cbor);
             let message = if cbor {
                 Message::Binary(bytes)
             } else {
                 Message::Text(String::from_utf8(bytes).unwrap())
             };
             ws.send(message).await.unwrap();
+        } else {
+            // A frame limit must reject the declared size before reading the body.
+            let header = FrameHeader {
+                is_final: true,
+                opcode: OpCode::Data(if cbor { Data::Binary } else { Data::Text }),
+                mask: Some([0; 4]),
+                ..FrameHeader::default()
+            };
+            let mut wire = Vec::new();
+            header.format(len as u64, &mut wire).unwrap();
+            ws.get_mut().write_all(&wire).await.unwrap();
         }
         if len == FRAME_LIMIT {
             let sub = ClientFrame::Subscribe {
@@ -252,6 +265,31 @@ async fn pong_keeps_an_idle_connection_open() {
     assert_limited(&state, "ping_timeout");
     subscribe(&mut alive, "still-open", STREAM, None).await;
     assert_subscriptions(&state, 2).await;
+}
+
+#[tokio::test]
+async fn client_pings_receive_matching_pongs_without_server_pings() {
+    let mut cfg = test_config();
+    cfg.ping_interval = Duration::ZERO;
+    let (state, addr) = start(cfg).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    let payloads = [b"first".to_vec(), b"second".to_vec()];
+    for payload in &payloads {
+        ws.feed(Message::Ping(payload.clone())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+
+    for payload in payloads {
+        let reply = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("expected matching Pong")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, Message::Pong(payload));
+    }
+    subscribe(&mut ws, "still-open", STREAM, None).await;
+    assert_subscriptions(&state, 1).await;
 }
 
 #[tokio::test]

@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn happy_path_delivers_to_the_subscription_channel() {
         let state = AppState::new(test_config(8));
-        let mut rx = subscribe(&state, 1, "s1", "chat_messages", 8);
+        let mut rx = subscribe(&state, state.open_connection(), "s1", "chat_messages", 8);
 
         let stats = dispatch(
             &state,
@@ -232,8 +232,8 @@ mod tests {
     #[test]
     fn fanout_shares_the_original_payload_across_bounded_and_unbounded_queues() {
         let state = AppState::new(test_config(8));
-        let mut a = subscribe(&state, 1, "a", "events", 8);
-        let mut b = subscribe(&state, 2, "b", "events", 0);
+        let mut a = subscribe(&state, state.open_connection(), "a", "events", 8);
+        let mut b = subscribe(&state, state.open_connection(), "b", "events", 0);
         let payload = serde_json::Value::String("shared event payload".into());
         let original = payload.as_str().unwrap().as_ptr();
         let stats = dispatch(
@@ -259,12 +259,13 @@ mod tests {
     #[test]
     fn a_matched_sender_cannot_route_to_a_reused_subscription_id() {
         let state = AppState::new(test_config(8));
+        let conn_id = state.open_connection();
         let register = |key: &str| {
             state
                 .subscribe(
                     "chat_messages",
                     Binding {
-                        conn_id: 1,
+                        conn_id,
                         sub_id: "same-id".into(),
                         key: Some(key.into()),
                     },
@@ -277,7 +278,7 @@ mod tests {
             .matching_subscriptions("chat_messages", Some("old-key"))
             .pop()
             .unwrap();
-        state.remove_sub_sender(1, "same-id");
+        state.remove_sub_sender(conn_id, "same-id");
         drop(old_rx);
         let _new_rx = register("new-key");
 
@@ -296,7 +297,7 @@ mod tests {
             None
         ));
         assert_eq!(
-            state.sub_sender(1, "same-id").unwrap().0.capacity(),
+            state.sub_sender(conn_id, "same-id").unwrap().0.capacity(),
             Some(8)
         );
         assert_eq!(state.metrics().subscriptions_active.get(), 1);
@@ -312,13 +313,14 @@ mod tests {
     #[test]
     fn closed_subscription_channel_counts_as_dropped_closed() {
         let state = AppState::new(test_config(8));
-        let rx = subscribe(&state, 7, "s1", "chat_messages", 8);
+        let conn_id = state.open_connection();
+        let rx = subscribe(&state, conn_id, "s1", "chat_messages", 8);
         drop(rx); // writer side gone
 
         let stats = dispatch(&state, env("chat_messages"), EventOrigin::Producer);
         assert_eq!(stats.dropped_closed, 1);
         // Stale sender pruned; binding cleaned.
-        assert!(state.sub_sender(7, "s1").is_none());
+        assert!(state.sub_sender(conn_id, "s1").is_none());
         assert!(state.registry().matches("chat_messages", None).is_empty());
     }
 
@@ -328,10 +330,10 @@ mod tests {
         // Connection control channel (where the keep-open overflow
         // error must be delivered).
         let (ctl_tx, mut ctl_rx) = control_channel(0, None);
-        state.register_control(1, ctl_tx);
+        let conn_id = state.open_connection_with_control(Some(ctl_tx));
         // s1 cap 2, never drained → fills then overflows. s2 healthy.
-        let rx1 = subscribe(&state, 1, "s1", "chat_messages", 2);
-        let mut rx2 = subscribe(&state, 1, "s2", "other", 8);
+        let rx1 = subscribe(&state, conn_id, "s1", "chat_messages", 2);
+        let mut rx2 = subscribe(&state, conn_id, "s2", "other", 8);
 
         for _ in 0..2 {
             dispatch(&state, env("chat_messages"), EventOrigin::Producer);
@@ -342,7 +344,7 @@ mod tests {
         assert_eq!(stats.delivered, 0);
 
         // Only s1 is gone; the connection (control) and s2 survive.
-        assert!(state.sub_sender(1, "s1").is_none());
+        assert!(state.sub_sender(conn_id, "s1").is_none());
         assert!(state.registry().matches("chat_messages", None).is_empty());
         dispatch(&state, env("other"), EventOrigin::Producer);
         assert_eq!(rx2.try_recv().unwrap().id(), "s2");
@@ -361,7 +363,7 @@ mod tests {
     fn unbounded_sub_never_overflows() {
         let state = AppState::new(test_config(0));
         // cap 0 ⇒ unbounded per-sub channel; nothing drains it.
-        let mut rx = subscribe(&state, 1, "s1", "chat_messages", 0);
+        let mut rx = subscribe(&state, state.open_connection(), "s1", "chat_messages", 0);
         for i in 0..1000 {
             let s = dispatch(
                 &state,
