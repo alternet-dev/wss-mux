@@ -433,22 +433,29 @@ A keyless subscription, more than 4,096 distinct keys on a stream, or a
 key set that would exceed the remaining 1 MiB response budget produces
 a wildcard for that stream.
 
-In a static fleet with active selective relay, each refresh round checks
-same-port HTTPS addresses, then fetches interest from eligible HTTPS peers.
-The round reuses each same-port lookup to identify the listener and to pin
-HTTPS interest requests. The worker waits for those requests to complete before
-sleeping for `WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). Slow DNS
-lookups and interest requests add to the time between rounds. Each cached
-advertisement expires one refresh interval after receipt, plus
-`WSS_MUX_PEER_RELAY_TIMEOUT_MS` (default 500 ms). If the next refresh is late
-or stops, expired advertisements fall back to ordinary broadcast. Set
-`WSS_MUX_PEER_RELAY=off` to disable outbound relay and interest requests. Filtering
-happens after coalescing. A mixed batch can produce multiple POSTs to a peer,
-in event order. If a POST times out, the sender drops the remaining runs
-and chunks of that selective flush for the affected HTTPS peer, which may
-still be processing the timed-out POST. Broadcast events use the ordinary
-relay client's redirect policy. Events selected by a peer snapshot use
-the direct HTTPS client with redirects disabled.
+In a static fleet with active selective relay, each eligible HTTPS peer's
+interest request starts as soon as its own address is ready. The worker reuses
+same-port lookups to identify the listener and to pin interest requests. Slow
+lookups can delay the next round while other peers proceed in the current round.
+After all lookups and requests finish, the worker waits up to
+`WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). A manifest change can start
+the next round sooner. Each cached advertisement expires one refresh interval
+after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS` (default 500 ms). If refresh
+is late or stops, expired advertisements fall back to ordinary broadcast. Set
+`WSS_MUX_PEER_RELAY=off` to disable outbound relay and interest requests.
+
+Filtering happens after coalescing. A mixed batch can produce multiple POSTs
+to a peer in event order within a direct producer batch or a coalesced flush.
+Separate direct batches can overlap. If a POST times out, the sender stops
+sending the current chunk to that peer, which may still be processing the POST.
+During a coalesced flush, the sender drops all later chunks for that HTTPS peer
+if it planned a pinned POST for the timed-out chunk or if the cached snapshot
+selects a remaining event for pinned delivery. If a refresh introduces pinned
+delivery later in the flush, the sender stops at that chunk. A peer using
+ordinary delivery throughout the flush continues receiving later chunks,
+including when its snapshot opts out.
+Ordinary broadcast uses the relay client's redirect policy. Events selected by
+a peer snapshot use the pinned HTTPS client with redirects disabled.
 
 The freshness tradeoff is explicit:
 
@@ -469,9 +476,10 @@ does not attribute skipped deliveries to a stream. A stream with frequent new
 subscriptions and strict first-event delivery should remain on unconditional
 broadcast even when its workload contributes to high aggregate waste.
 `wss_mux_relay_interest_refresh_total{result="error"}` cumulatively counts
-failed per-peer refresh attempts. A failed attempt clears that peer's cached
-snapshot and fails open to broadcast until a later success; a later success
-does not reduce the counter.
+failed per-peer refresh attempts. Only the newest-started round can update the
+cache. A failure in that round clears the peer's snapshot and restores ordinary
+broadcast until a later success. A failure from a superseded round still raises
+the counter, and a newer successful snapshot can continue filtering.
 
 ## Non-Kubernetes / fixed fleet
 

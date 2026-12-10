@@ -77,9 +77,12 @@ membership stays at one after SIGHUP enables and disables selective relay.
 With coalescing off and on, it checks delivery order for a mixed batch and
 confirms that broadcast events follow a relay redirect when the peer rejects
 every selective event in the batch or opts out for a stream. It checks that a
-timeout stops later POSTs to the same peer and that an interest redirect or
-trailing CBOR data restores broadcast. After a successful refresh resumes
-filtering, a second SIGHUP disables selective relay and the peer receives the
+timeout stops later POSTs in a direct batch or coalesced flush that includes
+pinned delivery to that peer. A coalesced flush using ordinary delivery
+throughout continues sending later chunks after a timeout, including when the
+peer opts out. The test also checks that an interest redirect or trailing CBOR
+data restores broadcast. After a successful refresh resumes filtering, a
+second SIGHUP disables selective relay and the peer receives the
 previously filtered event. A TLS proxy queries the running receiver for an
 active SSE subscription's exact key and checks that the producer credential
 receives 401. The hostname test uses a certificate for a hostname resolved

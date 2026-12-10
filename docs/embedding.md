@@ -587,9 +587,10 @@ automatically: first measure a sustained high
 `wss_mux_relay_events_unwanted_total` / `wss_mux_relay_events_relayed_total`
 ratio in the aggregate fleet workload, then use a representative load test,
 application knowledge, or external per-stream telemetry to choose a stream.
-The built-in counters are unlabeled. A new subscription can miss events
-until the next interest refresh completes. The delay includes the configured
-sleep between rounds and the time spent requesting advertisements. A removed
+The built-in counters are unlabeled. A new subscription can miss events until
+a later interest refresh completes or the current advertisement expires. The
+worker starts the next round after the configured interval or a manifest
+change, whichever comes first once the current round has completed. A removed
 subscription can cause temporary extra relay traffic. Missing interest data
 fails open to broadcast.
 Selective filtering requires HTTPS peer URLs and a fleet-shared

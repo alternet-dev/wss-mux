@@ -124,7 +124,7 @@ mod tests {
     use crate::peers::Scheme;
 
     #[test]
-    fn static_peer_fleet_keeps_peer_refresher_active() {
+    fn static_peer_fleet_uses_configured_refresh_interval() {
         let interval = Duration::from_secs(7);
         let peer_cfg = PeerConfig {
             static_peers: vec![PeerUrl {

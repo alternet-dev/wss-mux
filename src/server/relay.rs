@@ -223,8 +223,8 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
         return;
     }
 
-    // Coalescing off: direct per-push task. Filtering and network I/O
-    // remain detached from the producer path.
+    // Coalescing off: each push has its own task. Runs to a peer are
+    // sent in order within that batch. Tasks for separate pushes can overlap.
     let state = state.clone();
     tokio::spawn(async move {
         let chunk = RelayChunk::new(&state, &batch.events, &routing);
@@ -234,10 +234,10 @@ pub fn spawn_relay(state: &AppState, batch: RelayBatch) {
     });
 }
 
-/// Refresh aggregate interest for the current peer set. Invalid,
-/// unavailable, or non-success responses remove the cached entry so
-/// relay falls back to unconditional broadcast. This is also the
-/// rolling-upgrade path for peers that do not yet expose the endpoint.
+/// Refresh aggregate interest for the current peer set. Only the newest-started
+/// round can update the cache. In that round, invalid, unavailable, or
+/// non-success responses remove the cached entry and restore ordinary broadcast.
+/// This also supports rolling upgrades where some peers lack the endpoint.
 /// Pass the bound listener address to skip interest requests to that listener.
 /// Use [`refresh_peer_interests_on`] when the listening socket is available.
 pub async fn refresh_peer_interests(state: &AppState, listener: SocketAddr) {
@@ -556,6 +556,9 @@ async fn flush_to_peers(state: &AppState, events: Vec<EventEnvelope>, max_events
 
 /// Full deliveries share one encoding. Partial deliveries encode only the
 /// matching events in this chunk and release their body after the POST.
+/// Chunks without selective events skip peer interest lookups during delivery.
+/// After an uncertain ordinary HTTPS POST, the flush can still check interest
+/// to determine whether remaining events would use pinned delivery.
 struct RelayChunk<'a> {
     state: &'a AppState,
     events: &'a [EventEnvelope],

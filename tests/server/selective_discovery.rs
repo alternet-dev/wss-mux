@@ -83,7 +83,7 @@ async fn stopped_peer_refresher_cannot_leave_an_indefinitely_negative_snapshot()
 }
 
 #[tokio::test]
-async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
+async fn selective_refresh_preserves_ordinary_http_relay() {
     use crate::envelope::EventEnvelope;
     use crate::server::relay::{spawn_relay, RelayBatch};
     use axum::{body::Bytes, routing::post, Router};
@@ -109,7 +109,7 @@ async fn selective_refresh_preserves_http_relay_before_the_next_lookup() {
         Duration::from_secs(60),
         move |_| ready(vec![listener]),
     ));
-    // Finish the interest discovery round with a stale answer for this hostname.
+    // Let the interest refresh run. It skips the HTTP peer before resolving addresses.
     tokio::task::yield_now().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let app = Router::new().route(

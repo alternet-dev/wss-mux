@@ -387,9 +387,10 @@ streams:
 ```
 
 `selective_relay` defaults to `false`, preserving unconditional relay
-for every existing manifest. The setting changes only which discovered
-peers receive an event; local dispatch, producer responses, and the
-one-hop relay receipt path are unchanged.
+for every existing manifest. When enabled, a peer's interest can suppress
+an event or select it for delivery over pinned HTTPS with redirects disabled.
+That transport also applies when the peer would have received the event through
+ordinary broadcast.
 
 When at least one local stream is selective, an instance periodically
 asks each HTTPS peer with a single destination address for aggregate interest
@@ -403,7 +404,8 @@ advertisement. DNS hostnames still supply the TLS identity. Both requests
 ignore redirects. Broadcast events, events outside a snapshot's scope, and
 events for which the receiver opted out use the ordinary relay client's
 redirect policy. A batch with both kinds of delivery is split into consecutive
-POSTs to preserve event order. At fixed-fleet startup, relay membership
+POSTs in event order within a direct producer batch or a coalesced flush.
+Separate direct batches can overlap. At fixed-fleet startup, relay membership
 excludes static IP entries that match the bound listener. During interest
 discovery, a same-port HTTPS hostname whose resolved addresses all point at
 the listener is ineligible for interest requests. That hostname uses ordinary
@@ -459,15 +461,16 @@ oversized, invalid, unauthorized, or unreachable responses are treated
 as unknown and fail open to unconditional relay.
 This makes rolling upgrades and temporary coordination failures delivery-safe.
 
-Interest is refreshed on `WSS_MUX_PEER_DNS_REFRESH_SECS`. The refresh loop
-sleeps for that interval between rounds of interest requests. Each snapshot
-expires one refresh interval after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS`.
+With selective streams active, the fixed-fleet worker waits up to
+`WSS_MUX_PEER_DNS_REFRESH_SECS` after each completed round. A manifest change
+can start the next round sooner. Each snapshot expires one refresh interval
+after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS`.
 Delivery falls back to ordinary broadcast when a snapshot expires.
 `WSS_MUX_PEER_RELAY=off` disables outbound interest requests, including
-manual refreshes. Request time adds to the interval between snapshots. A new
-subscription can miss selective events until a later refresh completes or
-the snapshot expires. An unsubscribe can leave stale interest and cause
-unnecessary relay traffic to its peer without delivery to the removed
+manual refreshes. DNS lookup and request time add to the interval between
+rounds. A new subscription can miss selective events until a later refresh
+completes or the snapshot expires. An unsubscribe can leave stale interest and
+cause unnecessary relay traffic to its peer without delivery to the removed
 subscription. This staleness is part of the best-effort, at-most-once
 peer-relay contract.
 
