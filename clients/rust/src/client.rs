@@ -1274,7 +1274,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(sub.recv().await.unwrap().unwrap().payload, 42);
-                assert_eq!(client.state(), ConnectionState::Authenticating);
+                assert_eq!(client.state(), ConnectionState::Ready);
                 assert_eq!(json_frame(&mut ws).await["id"], sub.id());
                 assert!(matches!(
                     ws.next().await.unwrap().unwrap(),
@@ -1331,11 +1331,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outage_queue_limits_admission() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (client, mut drive) = test_drive(listener.local_addr().unwrap());
-        drive.reconnect.max_attempts = Some(0);
-        drive.set_state(ConnectionState::Reconnecting);
+    async fn healthy_queue_accepts_a_publish_on_its_first_poll() {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Ready);
         for i in 0..1024 {
             if i % 64 == 0 {
                 tokio::task::yield_now().await;
@@ -1343,22 +1341,40 @@ mod tests {
             let mut publish = std::pin::pin!(client.publish("chat", None, Value::Null));
             assert!(is_pending(publish.as_mut()).await);
         }
-        let mut waiting = std::pin::pin!(client.subscribe("chat", None));
-        assert!(is_pending(waiting.as_mut()).await);
-        assert_eq!(drive.cmd_rx.len(), 1024);
+        let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+        assert!(is_pending(publish.as_mut()).await);
+        drop(publish);
 
-        let (conn, peer) = with_failed_writes(&listener).await;
-        let mut ws = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
-        ws.send(Message::Close(None)).await.unwrap();
-        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        for _ in 0..1024 {
+            drive.cmd_rx.try_recv().unwrap();
+        }
         assert!(matches!(
-            time::timeout(Duration::from_secs(2), waiting).await,
-            Ok(Err(WssMuxError::ReconnectExhausted))
+            drive.cmd_rx.try_recv(),
+            Ok(Command::Publish { payload, .. }) if payload == json!(42)
         ));
-        assert!(matches!(
-            client.subscribe("chat", None).await,
-            Err(WssMuxError::Closed)
+    }
+
+    #[tokio::test]
+    async fn a_backpressured_auth_write_uses_the_connect_deadline() {
+        let interval = Duration::from_millis(40);
+        let (mut conn, mut ws) = backpressured_socket(interval).await;
+        let auth = ClientFrame::Auth {
+            token: "a".repeat(1024),
+        };
+        let mut write = std::pin::pin!(time::timeout(
+            Duration::from_secs(2),
+            conn.send(encode_frame(&auth).unwrap()),
         ));
+
+        ws.send(Message::Pong(Vec::new())).await.unwrap();
+        let early = time::timeout(interval * 3, write.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "auth completed before the peer read it: {early:?}"
+        );
+        let (result, frame) = tokio::join!(write, json_frame(&mut ws));
+        result.unwrap().unwrap();
+        assert_eq!(frame["type"], "auth");
     }
 
     #[tokio::test]

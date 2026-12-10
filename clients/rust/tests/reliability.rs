@@ -347,6 +347,20 @@ async fn overflow_drains_buffer_then_ends_only_the_slow_subscription() {
 }
 
 #[tokio::test]
+async fn build_returns_a_transport_error_when_the_token_callback_panics() {
+    let listener = listener().await;
+    let result = within(
+        builder(&listener)
+            .get_token(|| async {
+                panic!("test token source panic");
+            })
+            .build(),
+    )
+    .await;
+    assert!(matches!(result, Err(WssMuxError::Transport(_))));
+}
+
+#[tokio::test]
 async fn build_times_out_when_token_request_stalls() {
     let listener = listener().await;
     let result = within(
