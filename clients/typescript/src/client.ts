@@ -521,7 +521,12 @@ export class WssMuxClient {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
       this.state = "closed";
       this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
-      this.emitState();
+      try {
+        this.emitState();
+      } finally {
+        // Keep subscriptions visible to the closed-state callback.
+        this.subscriptions.clear();
+      }
       return;
     }
 
