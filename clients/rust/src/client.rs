@@ -1578,7 +1578,7 @@ mod tests {
     #[tokio::test]
     async fn replay_cancels_the_previous_connections_pending_retry() {
         let (client, mut drive) = retry_test_drive();
-        let sub = {
+        let mut sub = {
             let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
             let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
             let sub = retry_test_subscribe(&client, &mut ws, run.as_mut()).await;
@@ -1598,6 +1598,29 @@ mod tests {
         let replay = retry_test_frame(&mut ws, run.as_mut()).await;
         assert_eq!(replay["type"], "subscribe");
         assert_eq!(replay["id"], sub.id());
+        ws.send(Message::Text(
+            json!({
+                "type": "event", "id": sub.id(), "stream": "chat", "key": "key", "payload": 42,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        tokio::select! {
+            _ = run.as_mut() => panic!("connection ended after replay"),
+            _ = async {
+                let event = time::timeout(Duration::from_secs(2), sub.recv())
+                    .await
+                    .expect("timed out waiting for an event after replay")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(event.payload, 42);
+                // Let the old retry deadline pass before throttling again.
+                let unexpected = time::timeout(TEST_RETRY_DELAY * 2, ws.next()).await;
+                assert!(unexpected.is_err(), "unexpected frame after replay: {unexpected:?}");
+            } => {}
+        }
+
         let sent_at = Instant::now();
         throttle_subscription(&mut ws, &sub).await;
         let retry = retry_test_frame(&mut ws, run.as_mut()).await;
