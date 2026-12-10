@@ -10,7 +10,8 @@ WebSocket text messages, one frame per message.
 
 First protocol frame on every connection. The server closes with
 `4401` if it receives any other protocol frame type before auth succeeds,
-regardless of the inbound rate limit.
+regardless of the inbound rate limit. If the shared reply queue rejects
+this close because it is full, the server attempts `1008`.
 
 ```json
 { "type": "auth", "token": "<signed-token>" }
@@ -303,10 +304,11 @@ unsubscribing makes room for another subscription.
   send `1009`. The entire WebSocket publish message must fit, even if
   the stream's `max_payload_bytes` is higher.
 - One queue holds up to `WSS_MUX_MAX_SUBSCRIPTIONS + 64` control
-  replies per connection (320 by default). A full set of manifest
-  revocations fits alongside up to 64 pending replies. When another
-  reply arrives at a full queue, the server ends the connection and
-  makes one immediate attempt to send `1008`.
+  replies per connection (320 by default), including pending Pong
+  flushes. A full set of manifest revocations fits alongside up to 64
+  pending replies. When another reply arrives at a full queue, the
+  server ends the connection and makes one immediate attempt to send
+  `1008`.
 - Socket writes use a `WSS_MUX_WRITE_TIMEOUT_SECS` deadline (default
   30 seconds, `0` disables), with the immediate `1008` attempt as an
   exception. The server ends the connection when a write misses its

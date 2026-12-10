@@ -761,9 +761,8 @@ async fn reader_loop(
             break ReadEnd::protocol_error(ProtocolError::BadFrame);
         };
 
-        // Rate-limit gate: a throttled frame is dropped (not processed),
-        // the client gets a keep-open `rate_limited` error, and the
-        // connection survives.
+        // Drop a throttled frame and keep the connection open if its
+        // `rate_limited` error can be queued.
         if let Some(bucket) = rate_limiter.as_mut() {
             if !bucket.try_take(std::time::Instant::now()) {
                 state.metrics().frames_rate_limited.inc();

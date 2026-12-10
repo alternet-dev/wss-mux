@@ -141,7 +141,8 @@ pub struct Config {
     pub max_subscriptions: usize,
     /// Time to authenticate after upgrade. Zero disables the deadline.
     pub auth_timeout: Duration,
-    /// Deadline for each WebSocket write. Zero disables the deadline.
+    /// Deadline for WebSocket writes. Zero disables the deadline.
+    /// When the reply queue is full, the `1008` close gets one immediate attempt.
     pub write_timeout: Duration,
     /// WebSocket Ping cadence. Zero disables Pings and idle detection.
     pub ping_interval: Duration,

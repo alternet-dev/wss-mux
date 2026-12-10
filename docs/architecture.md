@@ -191,25 +191,28 @@ No locks are held across awaits.
 
 ## Memory bounds
 
-With bounded subscription queues, each WebSocket connection can hold at
-most `WSS_MUX_MAX_SUBSCRIPTIONS` subscription records (default 256),
-the sum of their effective queue depths in queued event references, and
-`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320).
-Ordinary replies can use all free slots. A full set of manifest
-revocations fits alongside up to 64 pending replies.
-At the default queue depth of 1,024, the event queues can hold up to
-262,144 references per connection. Fanout shares each event envelope
-across matching subscriptions. Each queue entry still carries its
-subscription ID, and queued references keep distinct event payloads
-alive until delivery or teardown.
+Each WebSocket connection can hold up to `WSS_MUX_MAX_SUBSCRIPTIONS`
+active subscription records (default 256) and up to that many event
+queue receivers. For bounded queues, the total number of queued event
+references is bounded by the sum of the retained receivers' queue
+depths. Include retired receivers that still hold buffered events after
+their subscriptions are removed. Dropping a receiver releases its
+buffered references. With the default subscription limit and all queue
+depths set to 1,024, the event queues can hold up to 262,144 references
+per connection. Fanout shares each event envelope across matching
+subscriptions, and each queue entry carries its subscription ID.
+
+The connection also holds up to `WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued
+control replies (default 320). Ordinary replies can use all free slots.
+A full set of manifest revocations fits alongside up to 64 pending replies.
 
 Inbound WebSocket frames and reassembled messages are capped by
 `WSS_MUX_MAX_FRAME_BYTES` (default 2 MiB). That cap also bounds the
 encoded input from which subscription IDs and reply IDs are parsed.
 For a byte budget, include queue entry and ID storage, the distinct
-queued payloads and their source-specific size limits, and the
-connection's read and write buffers. A global or per-stream
-`queue_depth` of `0` allows an unbounded event queue for that
+queued payloads and their source-specific size limits, the event being
+written, and the connection's read and write buffers. A global or
+per-stream `queue_depth` of `0` allows an unbounded event queue for that
 subscription.
 
 `wss_mux_connections_limited_total` counts WebSocket connection

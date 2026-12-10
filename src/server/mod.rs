@@ -524,10 +524,11 @@ impl AppState {
     /// bindings, event queues, and active counts together.
     ///
     /// ```compile_fail
-    /// use wss_mux::server::AppState;
+    /// use wss_mux::{registry::Binding, server::AppState};
     ///
     /// fn add_binding(state: &AppState) {
-    ///     state.registry().subscribe("events", 1, "s1".into(), None);
+    ///     let binding = Binding { conn_id: 1, sub_id: "s1".into(), key: None };
+    ///     let _ = state.registry().subscribe_if("events", binding, || Ok::<_, ()>(()));
     /// }
     /// ```
     ///
@@ -535,7 +536,7 @@ impl AppState {
     /// use wss_mux::server::AppState;
     ///
     /// fn remove_binding(state: &AppState) {
-    ///     state.registry().unsubscribe("events", 1, "s1");
+    ///     state.registry().unsubscribe_if("events", 1, "s1", || true);
     /// }
     /// ```
     pub fn registry(&self) -> &Registry {
@@ -596,8 +597,8 @@ impl AppState {
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
         self.inner.registry.subscribe_if(stream, binding, || {
-            // Callers on different streams hold different registry locks, so
-            // enforce teardown, the ID check, and the limit under one guard.
+            // Different streams can hold different registry locks, so check
+            // teardown, subscription IDs, and the limit under the connection guard.
             let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
                 return Err(SubscribeError::ConnectionClosed);
             };
@@ -775,7 +776,7 @@ pub fn build_server(listener: TcpListener, state: AppState) -> std::io::Result<S
 /// Use [`build_server`] for a loopback backend behind a same-host peer TLS terminator.
 ///
 /// ```compile_fail
-/// use wss_mux::server::ws::ws_handler;
+/// use wss_mux::server::ws::ws_route;
 /// ```
 pub fn build_app(state: AppState) -> Router {
     Router::new()
