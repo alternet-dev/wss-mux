@@ -13,22 +13,31 @@ DOWNLOADS = [
 ].freeze
 RELEASE_METHODS = %w[url version url= version= define_method define_singleton_method].freeze
 
-# Ruby's syntax tree distinguishes executable calls from comments, strings, and local variables.
-def each_release_url(node, lines, error, &block)
+# Use Ruby syntax to find live declarations, then require the renderer's URL format.
+def each_release_url(node, lines, error, version_read = true, &block)
   return unless node.is_a?(Array)
 
   type, token = node
-  return if [:var_field, :var_ref, :vcall].include?(type)
-  abort error if type == :@ident && RELEASE_METHODS.include?(token)
-
-  if type == :command && token[1] == "url"
-    number = token[2][0]
-    line = lines.fetch(number - 1)
-    abort error unless Ripper.sexp(line, "(release URL)", number) == [:program, [node]]
-    yield line.chomp
-  else
-    node.each { |child| each_release_url(child, lines, error, &block) }
+  case type
+  when :var_field, :var_ref, :vcall
+    return
+  when :method_add_arg, :method_add_block
+    each_release_url(token, lines, error, version_read && node.last == [:arg_paren, nil], &block)
+    return each_release_url(node.last, lines, error, &block)
+  when :call, :fcall
+    # Skip only the name of a version getter. Its receiver may contain a declaration.
+    node = node[1...-1] if version_read && node.last.is_a?(Array) && node.last[1] == "version"
+  when :@ident
+    abort error if RELEASE_METHODS.include?(token)
+  when :command
+    if token[1] == "url"
+      number = token[2][0]
+      line = lines.fetch(number - 1).rstrip
+      abort error unless Ripper.sexp(line, "(release URL)", number) == [:program, [node]]
+      return yield line
+    end
   end
+  node.each { |child| each_release_url(child, lines, error, &block) }
 end
 
 def formula_tag(path)

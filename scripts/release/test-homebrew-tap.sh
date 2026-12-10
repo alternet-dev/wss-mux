@@ -289,6 +289,15 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
+expect_publishable_formula() {
+  : > "$GITHUB_OUTPUT"
+  if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
+    echo "Expected the version check to accept $1" >&2
+    exit 1
+  fi
+  grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+}
+
 sed '/^  def install$/i\
   define_method(\
     :version\
@@ -296,7 +305,7 @@ sed '/^  def install$/i\
 ' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a version override split across lines'
 
-for override in 'version "2.0.0"' 'self.version = "2.0.0"' \
+for override in 'version "2.0.0"' 'self.version = "2.0.0"' 'self.version("2.0.0")' \
   'define_method(:version) { "2.0.0" }'; do
   sed "/^  def install$/i\\
   $override
@@ -348,9 +357,7 @@ d
 
   sed 's/v1\.10\.0/v2.0.0/' inactive-url > conflicting-url
   sed '/^  on_macos do$/r conflicting-url' published-formula > tap/Formula/wss-mux.rb
-  : > "$GITHUB_OUTPUT"
-  (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
-  grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+  expect_publishable_formula "an inactive URL in a $fixture"
 done
 
 # A local variable in the formula's test does not set the release version.
@@ -361,12 +368,17 @@ sed -e "s/^  desc .*/  desc \"Example: url 'https:\/\/example.com'\"/" \
 ' \
   -e 's/assert_match version\.to_s/assert_includes version/' \
   published-formula > tap/Formula/wss-mux.rb
-: > "$GITHUB_OUTPUT"
-if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
-  echo 'Expected changes outside the release URLs to leave the version check unaffected' >&2
-  exit 1
-fi
-grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+expect_publishable_formula 'a local version variable'
+
+# An explicit version read in the formula test does not set the release version.
+for getter in 'self.version' 'self.version()' 'version()'; do
+  sed "s/assert_match version\.to_s/assert_match $getter.to_s/" published-formula > tap/Formula/wss-mux.rb
+  expect_publishable_formula "$getter.to_s in the formula test"
+done
+
+# Trailing whitespace on the macOS URL does not change its tag.
+sed '/\.git", tag:/s/$/   /' published-formula > tap/Formula/wss-mux.rb
+expect_publishable_formula 'trailing whitespace on the macOS release URL'
 
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
