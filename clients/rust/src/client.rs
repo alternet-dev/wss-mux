@@ -280,7 +280,7 @@ impl ClientBuilder {
 
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
         let inner = Arc::new(ClientInner {
-            commands: Arc::new(CommandQueue::new(state_rx.clone())),
+            commands: Arc::new(CommandQueue::default()),
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
             state_rx,
@@ -321,8 +321,11 @@ struct ClientInner {
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        // Let the drive send the publishes still queued before it exits.
-        self.commands.close(WssMuxError::Closed);
+        // A live connection sends the publishes still queued. Without
+        // one, stop the drive instead of reconnecting for them.
+        if !self.commands.close(WssMuxError::Closed) {
+            self.shutdown.notify_one();
+        }
     }
 }
 
@@ -402,10 +405,11 @@ impl WssMuxClient {
     ///
     /// A queued publish waits for a connection during an outage. If its
     /// caller stops waiting while the client is `Ready`, it stays queued
-    /// for sending, even after the last handle is dropped. If its caller
-    /// stops waiting during an outage, it is removed from the queue.
-    /// [`Self::close`] discards queued publishes. A write already in
-    /// progress may still reach the server.
+    /// for sending. If its caller stops waiting during an outage, it is
+    /// removed from the queue. After the last handle is dropped, the
+    /// client sends queued publishes on its current connection and does
+    /// not reconnect for the rest. [`Self::close`] discards queued
+    /// publishes. A write already in progress may still reach the server.
     pub async fn publish(
         &self,
         stream: impl Into<String>,
@@ -506,8 +510,8 @@ enum Command {
     },
 }
 
+#[derive(Default)]
 struct CommandQueue {
-    connection: watch::Receiver<ConnectionState>,
     ready: Notify,
     state: Mutex<CommandQueueState>,
 }
@@ -517,18 +521,12 @@ struct CommandQueueState {
     // Sequence IDs preserve admission order and allow cancellation by ID.
     pending: BTreeMap<u64, Command>,
     next_id: u64,
+    // Tracks `Ready` here because callers can hold the state channel locked.
+    connected: bool,
     terminal_error: Option<WssMuxError>,
 }
 
 impl CommandQueue {
-    fn new(connection: watch::Receiver<ConnectionState>) -> Self {
-        Self {
-            connection,
-            ready: Notify::new(),
-            state: Mutex::new(CommandQueueState::default()),
-        }
-    }
-
     async fn call<T>(
         &self,
         command: Command,
@@ -567,13 +565,12 @@ impl CommandQueue {
     }
 
     /// Refuse new calls. The drive can still receive queued commands.
-    fn close(&self, error: WssMuxError) {
-        self.state
-            .lock()
-            .unwrap()
-            .terminal_error
-            .get_or_insert(error);
+    /// Returns whether a connection is live to send them.
+    fn close(&self, error: WssMuxError) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.terminal_error.get_or_insert(error);
         self.ready.notify_one();
+        state.connected
     }
 
     /// Refuse new calls and end queued ones with the terminal error.
@@ -583,9 +580,8 @@ impl CommandQueue {
         drop(pending);
     }
 
-    fn is_finished(&self) -> bool {
-        let state = self.state.lock().unwrap();
-        state.terminal_error.is_some() && state.pending.is_empty()
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().terminal_error.is_some()
     }
 
     fn terminal_error(&self) -> WssMuxError {
@@ -608,9 +604,8 @@ impl Drop for QueuedCall<'_> {
         // A ready connection still sends a publish whose caller stopped
         // waiting. During an outage nothing drains the queue, so release
         // the command instead of holding it until recovery.
-        let connected = *self.queue.connection.borrow() == ConnectionState::Ready;
         let mut state = self.queue.state.lock().unwrap();
-        if connected && matches!(state.pending.get(&self.id), Some(Command::Publish { .. })) {
+        if state.connected && matches!(state.pending.get(&self.id), Some(Command::Publish { .. })) {
             return;
         }
         let pending = state.pending.remove(&self.id);
@@ -715,6 +710,9 @@ type RetryTimers = BTreeSet<(Instant, SubscriptionId)>;
 
 impl Drive {
     fn set_state(&self, state: ConnectionState) {
+        // Update the queue before publishing the state. A call dropped
+        // after its caller sees an outage then always leaves the queue.
+        self.commands.state.lock().unwrap().connected = state == ConnectionState::Ready;
         self.state_tx.send_if_modified(|current| {
             if *current == state {
                 return false;
@@ -734,8 +732,9 @@ impl Drive {
         Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>>,
     {
         let mut connection = Some(initial);
-        // Explicit close takes precedence over queued work and can cancel
-        // any async network operation.
+        // Explicit close, or dropping the last handle during an outage,
+        // takes precedence over queued work and can cancel any async
+        // network operation.
         let result = tokio::select! {
             biased;
             _ = shutdown.notified() => Ok(()),
@@ -787,9 +786,6 @@ impl Drive {
             self.fail_pending_publishes(&error);
 
             loop {
-                if self.commands.is_finished() {
-                    return Ok(());
-                }
                 match error {
                     WssMuxError::ConnectionClosed {
                         code: CLOSE_BAD_FRAME,
@@ -812,11 +808,13 @@ impl Drive {
                 }
 
                 self.set_state(ConnectionState::Reconnecting);
-                self.subs.retain(|_, sub| sub.is_live());
-                time::sleep(backoff(attempt, &self.reconnect)).await;
-                if self.commands.is_finished() {
+                // If the last handle drops after this check, it stops the
+                // drive through `shutdown`.
+                if self.commands.is_closed() {
                     return Ok(());
                 }
+                self.subs.retain(|_, sub| sub.is_live());
+                time::sleep(backoff(attempt, &self.reconnect)).await;
                 attempt = attempt.saturating_add(1);
 
                 match self.connect(upgrade).await {
@@ -860,7 +858,14 @@ impl Drive {
         loop {
             let can_write = outgoing.is_none();
             let pause_reads = read_burst == MAX_READ_BURST;
-            let silence_deadline = conn.silence_deadline();
+            let mut silence_deadline = conn.silence_deadline();
+            if let Some(write) = &outgoing {
+                // With no handle left to call `close()`, incoming frames
+                // must not keep a blocked write alive.
+                if self.commands.is_closed() {
+                    silence_deadline = silence_deadline.min(write.started_at + conn.silence_limit);
+                }
+            }
             tokio::select! {
                 // Prefer readable replies and close frames. After a burst,
                 // give writes, timers, and queued commands a turn.
@@ -1124,6 +1129,7 @@ struct Outgoing {
     // flight until flushed, with reads interleaved while it is pending.
     message: Option<Message>,
     kind: WriteKind,
+    started_at: Instant,
 }
 
 enum WriteKind {
@@ -1137,6 +1143,7 @@ impl Outgoing {
         Ok(Self {
             message: Some(encode_frame(frame)?),
             kind,
+            started_at: Instant::now(),
         })
     }
 
@@ -1144,6 +1151,7 @@ impl Outgoing {
         Self {
             message: Some(message),
             kind: WriteKind::Control,
+            started_at: Instant::now(),
         }
     }
 }
@@ -1589,12 +1597,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_last_handle_drains_queued_publishes_through_a_reconnect() {
+    async fn the_drive_ends_at_a_disconnect_after_the_last_handle_drops() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (conn, _peer) = with_failed_writes(&listener).await;
-        let (client, drive) = test_drive(listener.local_addr().unwrap());
+        let (client, mut drive) = test_drive(listener.local_addr().unwrap());
+        drive.reconnect.max_attempts = None;
         drive.set_state(ConnectionState::Ready);
-        // The first write fails. The second publish stays queued for recovery.
+        // The first write fails while the second publish is still queued.
         for index in 1..=2 {
             let mut publish = Box::pin(client.publish("chat", None, json!(index)));
             assert!(is_pending(publish.as_mut()).await);
@@ -1602,20 +1611,60 @@ mod tests {
         let shutdown = client.inner.shutdown.clone();
         drop(client);
 
-        time::timeout(Duration::from_secs(2), async {
-            tokio::join!(drive.run(conn, shutdown, upgrade_websocket), async {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-                for (field, expected) in [("type", json!("auth")), ("payload", json!(2))] {
-                    let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
-                    let request: Value = serde_json::from_str(&text).unwrap();
-                    assert_eq!(request[field], expected);
-                }
-                assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
-            })
-        })
-        .await
-        .expect("the queued publish was sent before shutdown");
+        tokio::select! {
+            _ = drive.run(conn, shutdown, upgrade_websocket) => {}
+            _ = listener.accept() => panic!("reconnected without a client handle"),
+            _ = time::sleep(Duration::from_secs(2)) => panic!("the drive did not end"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_cannot_hold_the_drive_without_a_handle() {
+        let interval = Duration::from_millis(50);
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        let (mut conn, mut ws) = backpressured_socket(interval).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+        let mut publish = Box::pin(client.publish("chat", None, json!("a".repeat(1024))));
+        assert!(is_pending(publish.as_mut()).await);
+        assert!(is_pending(run.as_mut()).await);
+        drop(publish);
+        drop(client);
+
+        let chatter = async {
+            for _ in 0..80 {
+                ws.send(Message::Pong(Vec::new())).await.unwrap();
+                time::sleep(interval / 2).await;
+            }
+        };
+        tokio::select! {
+            result = run => assert!(result.is_err()),
+            _ = chatter => panic!("incoming frames kept a blocked write alive"),
+        }
+    }
+
+    #[test]
+    fn dropping_a_queued_publish_does_not_read_the_state_channel() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
+            drive.set_state(ConnectionState::Ready);
+            let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+            assert!(publish.as_mut().now_or_never().is_none());
+            let mut states = client.state_changes();
+            let state = states.borrow_and_update();
+            // This write waits until `state` is released.
+            let write = std::thread::spawn(move || {
+                drive.set_state(ConnectionState::Reconnecting);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(publish);
+            drop(state);
+            write.join().unwrap();
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the caller and the drive blocked each other");
     }
 
     #[tokio::test]

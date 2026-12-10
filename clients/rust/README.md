@@ -105,9 +105,10 @@ turn after 32 consecutive reads, even if more frames are buffered.
 
 A queued publish waits for the next connection during an outage. If its
 caller stops waiting while the client is `Ready`, it stays queued for
-sending, even after the last client handle is dropped. If its caller
-stops waiting during an outage, it is removed from the queue. A write
-already in progress may still reach the server.
+sending. If its caller stops waiting during an outage, it is removed from
+the queue. After the last client handle is dropped, the client sends
+queued publishes on its current connection and does not reconnect for the
+rest. A write already in progress may still reach the server.
 
 Once the SDK takes a publish from the queue to write it, a failed write
 or a disconnect before settlement rejects with

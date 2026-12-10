@@ -403,6 +403,24 @@ async fn close_interrupts_reconnect_backoff() {
 }
 
 #[tokio::test]
+async fn dropping_the_last_handle_interrupts_reconnect_backoff() {
+    let listener = listener().await;
+    let builder = builder(&listener).reconnect(ReconnectOptions {
+        initial_backoff: Duration::from_secs(3600),
+        max_backoff: Duration::from_secs(3600),
+        ..reconnect(None)
+    });
+    let (client, mut ws) = connected(builder, &listener).await;
+    disconnect(&mut ws, 1012).await;
+    state(&client, ConnectionState::Reconnecting).await;
+    let mut states = client.state_changes();
+    drop(client);
+    within(states.wait_for(|state| *state == ConnectionState::Closed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn close_cancels_a_stalled_token_refresh() {
     let listener = listener().await;
     let entered = Arc::new(Notify::new());
