@@ -472,6 +472,12 @@ impl AppState {
     }
 }
 
+/// Build the application router, including the WebSocket upgrade at `/stream`.
+/// To embed this server in another Axum application, merge this router into it.
+///
+/// ```compile_fail
+/// use wss_mux::server::ws::ws_handler;
+/// ```
 pub fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
