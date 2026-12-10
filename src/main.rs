@@ -88,7 +88,7 @@ fn run_validate_manifest(args: &[String]) -> ExitCode {
 
 async fn try_serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
-    let manifest = Manifest::load(&config.manifest_path)?;
+    let manifest = Manifest::load_for_server(&config.manifest_path)?;
     tracing::info!(streams = manifest.streams.len(), "manifest loaded");
 
     let state = AppState::try_new(config)?;
