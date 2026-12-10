@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -385,37 +385,6 @@ async fn build_times_out_when_connect_stalls() {
         async { within(listener.accept()).await.unwrap() },
     );
     assert!(matches!(result, Err(WssMuxError::Transport(message)) if message.contains("connect")));
-}
-
-#[tokio::test]
-async fn build_times_out_when_auth_write_stalls() {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = socket.listen(1).unwrap();
-    let builder = builder(&listener)
-        .get_token(|| async { Ok("a".repeat(16 * 1024 * 1024)) })
-        .connect_timeout(Duration::from_secs(3));
-
-    let guard = Duration::from_secs(6);
-    let (result, _peer) = tokio::join!(timeout(guard, builder.build()), async {
-        timeout(guard, async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            // Confirm the auth write began, then keep the receive buffer full.
-            let mut header = [0];
-            assert_eq!(ws.get_ref().peek(&mut header).await.unwrap(), 1);
-            assert_eq!(header[0], 0x81, "expected the auth text frame");
-            ws
-        })
-        .await
-        .expect("peer reached the auth write")
-    });
-
-    let result = result.expect("build returned within its connect budget");
-    assert!(
-        matches!(result, Err(WssMuxError::Transport(message)) if message == "WebSocket connect timed out")
-    );
 }
 
 #[tokio::test]

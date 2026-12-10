@@ -27,9 +27,11 @@ use futures_util::stream::{Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 use crate::error::WssMuxError;
 use crate::types::{
@@ -220,6 +222,17 @@ impl ClientBuilder {
     /// indicates the token was rejected; that surfaces on the next
     /// `subscribe()` call or via the subscription's `recv()`.
     pub async fn build(self) -> Result<WssMuxClient, WssMuxError> {
+        self.build_with_upgrade(upgrade_websocket).await
+    }
+
+    async fn build_with_upgrade<S, Fut>(
+        self,
+        upgrade: impl Fn(Request) -> Fut + Send + Sync + 'static,
+    ) -> Result<WssMuxClient, WssMuxError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>> + Send,
+    {
         let (client, mut drive) = self.into_drive()?;
         let shutdown = client.inner.shutdown.clone();
         let (mut ready_tx, ready_rx) = oneshot::channel();
@@ -227,13 +240,13 @@ impl ClientBuilder {
             let result = tokio::select! {
                 biased;
                 _ = ready_tx.closed() => return,
-                result = drive.connect() => result,
+                result = drive.connect(&upgrade) => result,
             };
             match result {
                 Ok(conn) => {
                     drive.set_state(ConnectionState::Ready);
                     if ready_tx.send(Ok(())).is_ok() {
-                        drive.run(conn, shutdown).await;
+                        drive.run(conn, shutdown, upgrade).await;
                     }
                 }
                 Err(error) => {
@@ -593,7 +606,15 @@ impl Drive {
         });
     }
 
-    async fn run(mut self, initial: Connection, shutdown: Arc<Notify>) {
+    async fn run<S, Fut>(
+        mut self,
+        initial: Connection<S>,
+        shutdown: Arc<Notify>,
+        upgrade: impl Fn(Request) -> Fut,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin,
+        Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>>,
+    {
         let mut connection = Some(initial);
         // Explicit close takes precedence over queued work and can cancel
         // any async network operation. Dropping the last sender lets the
@@ -601,7 +622,7 @@ impl Drive {
         let result = tokio::select! {
             biased;
             _ = shutdown.notified() => Ok(()),
-            result = self.run_connections(&mut connection) => result,
+            result = self.run_connections(&mut connection, &upgrade) => result,
         };
 
         let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
@@ -631,10 +652,15 @@ impl Drive {
         self.state_tx.send_replace(ConnectionState::Closed);
     }
 
-    async fn run_connections(
+    async fn run_connections<S, Fut>(
         &mut self,
-        connection: &mut Option<Connection>,
-    ) -> Result<(), WssMuxError> {
+        connection: &mut Option<Connection<S>>,
+        upgrade: &impl Fn(Request) -> Fut,
+    ) -> Result<(), WssMuxError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>>,
+    {
         let mut attempt = 0u32;
         let mut replay = false;
         loop {
@@ -681,7 +707,7 @@ impl Drive {
                 }
                 attempt = attempt.saturating_add(1);
 
-                match self.connect().await {
+                match self.connect(upgrade).await {
                     Ok(conn) => {
                         *connection = Some(conn);
                         replay = true;
@@ -925,7 +951,14 @@ impl Drive {
         None
     }
 
-    async fn connect(&mut self) -> Result<Connection, WssMuxError> {
+    async fn connect<S, Fut>(
+        &mut self,
+        upgrade: impl FnOnce(Request) -> Fut,
+    ) -> Result<Connection<S>, WssMuxError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        Fut: Future<Output = Result<WebSocketStream<S>, WssMuxError>>,
+    {
         self.set_state(ConnectionState::Connecting);
         if self.cached_token.is_none() {
             let token = time::timeout(self.options.token_timeout, (self.get_token)())
@@ -950,9 +983,7 @@ impl Drive {
         let state_tx = &self.state_tx;
         let silence_limit = self.options.ping_interval.saturating_mul(2);
         time::timeout(self.options.connect_timeout, async move {
-            let (ws, _) = tokio_tungstenite::connect_async(request)
-                .await
-                .map_err(|e| WssMuxError::Transport(e.to_string()))?;
+            let ws = upgrade(request).await?;
             let now = Instant::now();
             let mut conn = Connection {
                 ws,
@@ -1010,8 +1041,19 @@ enum SocketActivity {
     Written(Result<(), WssMuxError>),
 }
 
-struct Connection<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    ws: tokio_tungstenite::WebSocketStream<S>,
+type WebSocketTransport = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>;
+
+async fn upgrade_websocket(
+    request: Request,
+) -> Result<WebSocketStream<WebSocketTransport>, WssMuxError> {
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|error| WssMuxError::Transport(error.to_string()))
+}
+
+struct Connection<S = WebSocketTransport> {
+    ws: WebSocketStream<S>,
     opened_at: Instant,
     last_received: Instant,
     silence_limit: Duration,
@@ -1182,10 +1224,10 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use serde_json::json;
-    use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::protocol::Role;
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+    use tokio_tungstenite::MaybeTlsStream;
 
     async fn is_pending(mut future: Pin<&mut impl Future>) -> bool {
         std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending()))
@@ -1415,7 +1457,7 @@ mod tests {
         drop(peer);
         let ((), sub, pub_result) = time::timeout(Duration::from_secs(2), async {
             tokio::join!(
-                drive.run(conn, client.inner.shutdown.clone()),
+                drive.run(conn, client.inner.shutdown.clone(), upgrade_websocket),
                 subscribe,
                 publish
             )
@@ -1439,7 +1481,9 @@ mod tests {
         assert!(is_pending(publish.as_mut()).await);
         let mut close = std::pin::pin!(client.clone().close());
         assert!(is_pending(close.as_mut()).await);
-        drive.run(conn, client.inner.shutdown.clone()).await;
+        drive
+            .run(conn, client.inner.shutdown.clone(), upgrade_websocket)
+            .await;
         close.await.unwrap();
         assert!(matches!(
             publish.now_or_never(),
@@ -1477,11 +1521,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_times_out_when_auth_write_stalls() {
+        let (local, peer) = duplex(256);
+        let local = Mutex::new(Some(local));
+        let builder = WssMuxClient::builder()
+            .url("ws://localhost")
+            .get_token(|| async { Ok("a".repeat(1024)) })
+            .connect_timeout(Duration::from_millis(250));
+        let build = builder.build_with_upgrade(move |request| {
+            let stream = local.lock().unwrap().take().unwrap();
+            async move {
+                let (ws, _) = tokio_tungstenite::client_async(request, stream)
+                    .await
+                    .unwrap();
+                Ok(ws)
+            }
+        });
+
+        let (result, _peer) = time::timeout(Duration::from_secs(2), async {
+            tokio::join!(build, async {
+                let mut ws = tokio_tungstenite::accept_async(peer).await.unwrap();
+                // Observe auth starting without draining the peer's buffer.
+                let mut header = [0];
+                ws.get_mut().read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 0x81, "expected the auth text frame");
+                ws
+            })
+        })
+        .await
+        .expect("build returned within its connect budget");
+        assert!(
+            matches!(result, Err(WssMuxError::Transport(message)) if message == "WebSocket connect timed out")
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_subscribe_write_keeps_the_original_caller_for_replay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (conn, _peer) = with_failed_writes(&listener).await;
         let (client, drive) = test_drive(listener.local_addr().unwrap());
-        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        tokio::spawn(drive.run(conn, client.inner.shutdown.clone(), upgrade_websocket));
 
         let (sub, request) = time::timeout(Duration::from_secs(2), async {
             tokio::join!(client.subscribe("chat", Some("key")), async {
@@ -1605,7 +1684,7 @@ mod tests {
             .into_drive()
             .unwrap();
         drive.set_state(ConnectionState::Ready);
-        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        tokio::spawn(drive.run(conn, client.inner.shutdown.clone(), upgrade_websocket));
         let result = time::timeout(
             Duration::from_secs(2),
             client.publish("chat", None, Value::Null),
