@@ -446,14 +446,11 @@ is late or stops, expired advertisements fall back to ordinary broadcast. Set
 
 Filtering happens after coalescing. A mixed batch can produce multiple POSTs
 to a peer in event order within a direct producer batch or a coalesced flush.
-Separate direct batches can overlap. If a POST times out, the sender stops
-sending the current chunk to that peer, which may still be processing the POST.
-During a coalesced flush, the sender drops all later chunks for that HTTPS peer
-if it planned a pinned POST for the timed-out chunk or if the cached snapshot
-selects a remaining event for pinned delivery. If a refresh introduces pinned
-delivery later in the flush, the sender stops at that chunk. A peer using
-ordinary delivery throughout the flush continues receiving later chunks,
-including when its snapshot opts out.
+Separate direct batches can overlap. If a POST has an uncertain outcome, such
+as a timeout, the sender stops sending the current chunk to that peer, which
+may still be processing the POST. For later chunks in the same coalesced flush,
+the sender skips pinned deliveries to that peer and still attempts ordinary
+delivery, including ordinary events in mixed chunks.
 Ordinary broadcast uses the relay client's redirect policy. Events selected by
 a peer snapshot use the pinned HTTPS client with redirects disabled.
 
