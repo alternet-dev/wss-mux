@@ -48,9 +48,9 @@ async fn main() -> Result<(), WssMuxError> {
 }
 ```
 
-The `get_token` callback is invoked on the initial connect and whenever
-the server closes the connection with code `4401`. Other reconnects
-reuse the cached token.
+The client calls `get_token` on the initial connect. When it reads a
+`4401` close, it clears the cached token and calls `get_token` on the
+next reconnect attempt. Other reconnects reuse the cached token.
 
 ## API
 
@@ -74,7 +74,10 @@ Optional:
   build or consumes a reconnect attempt.
 - `.ping_interval(Duration)` sets the WebSocket Ping interval (default
   `30s`, must be positive). Two intervals without an incoming frame
-  end the connection with code `1006` and start a reconnect.
+  end the connection with code `1006`. The client reconnects if the
+  retry budget allows. If reconnects are disabled or the budget is
+  exhausted, active subscriptions and calls waiting for a connection
+  receive `WssMuxError::ReconnectExhausted`.
 
 Authentication is acknowledged by absence. The drive task writes auth
 and enters `Ready`, then replays subscriptions and processes calls
@@ -96,15 +99,16 @@ peer fanout. The connection's principals must intersect the stream's
 `publish` audience on the server; otherwise the call rejects with
 `WssMuxError::Protocol { code: ErrorCode::UnauthorizedPublish, .. }`.
 
-Ack-by-absence: the server does not send a success frame. The returned
-future resolves once the configured publish settle window
-(`publish_settle`, default 250 ms) elapses without an error frame
-matching the publish's id. Error frames inside the window reject with
-the matching `Protocol` error. Publishes share the same queue and wait
-for the next connection during an outage. Dropping a queued publish
-removes it. A write already in progress may still reach the server. A
-failed write or a disconnect during the settle window rejects with
-`WssMuxError::ConnectionClosed`.
+The server acknowledges publishes by absence. A matching error frame
+processed before settlement rejects the publish with the corresponding
+`Protocol` error. The drive can return `Ok(())` once the settle window
+(`publish_settle`, default 250 ms) elapses. It gives a due settle timer a
+turn after 32 consecutive reads, even if more frames are buffered.
+
+Publishes share the same queue and wait for the next connection during an
+outage. Dropping a queued publish removes it. A write already in progress
+may still reach the server. A failed write or a disconnect before
+settlement rejects with `WssMuxError::ConnectionClosed`.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
 
@@ -119,9 +123,10 @@ resends it after a backoff, up to eight retries on that connection.
 If the last retry is throttled, `recv()` yields the `rate_limited` error
 and then `None`.
 
-If the local buffer fills, the SDK sends `unsubscribe` for that
-subscription. `recv()` drains the buffer, yields one `Protocol` error
-with `ErrorCode::Overflow`, and then returns `None`.
+If another event arrives while the local buffer is full, the SDK sends
+`unsubscribe` for that subscription. `recv()` drains the buffer,
+yields one `Protocol` error with `ErrorCode::Overflow`, and then
+returns `None`.
 
 Dropping a subscription cancels its pending retry and sends a best-effort
 unsubscribe. During an outage, a dropped subscription is skipped on

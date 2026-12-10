@@ -63,10 +63,7 @@ pub enum ConnectionState {
     Idle,
     /// TCP + WebSocket upgrade in progress.
     Connecting,
-    /// WS open; the auth frame is being / has just been written.
-    /// Auth is acked by absence — a 4401 close shortly after means
-    /// the token was rejected and the drive will transition to
-    /// `Reconnecting`. The drive starts replay after writing auth.
+    /// The WebSocket is open and the auth write is in progress.
     Authenticating,
     /// The auth frame has been written. On reconnect, the drive replays
     /// subscriptions before processing queued calls.
@@ -182,9 +179,7 @@ impl ClientBuilder {
     }
 
     /// How long [`WssMuxClient::publish`] waits for a possible error
-    /// frame before resolving. Ack-by-absence: within this window
-    /// either an error arrives (reject) or the publish is accepted.
-    /// Default 250 ms — comfortably above typical wide-area RTT.
+    /// frame before it can settle. Defaults to 250 milliseconds.
     pub fn publish_settle(mut self, dur: Duration) -> Self {
         self.publish_settle = dur;
         self
@@ -216,12 +211,14 @@ impl ClientBuilder {
         self
     }
 
-    /// Connect and authenticate, returning a client handle.
+    /// Open a WebSocket, write the auth frame, and return a client handle.
     ///
-    /// Returns once the WebSocket is open and the auth frame has been
-    /// written. Auth is acked by absence — a 4401 close shortly after
-    /// indicates the token was rejected; that surfaces on the next
-    /// `subscribe()` call or via the subscription's `recv()`.
+    /// The server acknowledges auth by absence. When the drive reads a
+    /// `4401` close, it clears the cached token and fetches a fresh one
+    /// on the next attempt if the retry budget allows. Calls can complete
+    /// normally after recovery. If the budget runs out, active subscriptions
+    /// and calls waiting for a connection receive
+    /// [`WssMuxError::ReconnectExhausted`].
     pub async fn build(self) -> Result<WssMuxClient, WssMuxError> {
         self.build_with_upgrade(upgrade_websocket).await
     }
@@ -342,11 +339,10 @@ impl WssMuxClient {
         *self.inner.state_rx.borrow()
     }
 
-    /// Returns a [`watch::Receiver`] that observes connection-state
-    /// transitions. Each call returns a fresh receiver initialized at
-    /// the current state, so awaiting `changed()` once yields the
-    /// *next* transition, not the current one. Mirrors the TS SDK's
-    /// `onStateChange` callback in idiomatic async Rust.
+    /// Returns a [`watch::Receiver`] with the current connection state
+    /// marked as seen. Await `changed()` for a newer state, then read it
+    /// with `borrow()`. Rapid transitions may coalesce, so the receiver
+    /// can skip intermediate states.
     ///
     /// ```no_run
     /// # async fn run(client: wss_mux_client::WssMuxClient) {
@@ -394,12 +390,13 @@ impl WssMuxClient {
     /// `publish` audience on the server; otherwise the call rejects
     /// with [`WssMuxError::Protocol`] (`unauthorized_publish`).
     ///
-    /// Ack-by-absence: the server does not send a success frame. The
-    /// returned future resolves once the configured publish settle
-    /// window elapses without an error frame matching the publish's
-    /// id. If an error arrives in the window the future rejects with
-    /// the matching `Protocol` error. If the connection drops while
-    /// pending, it rejects with [`WssMuxError::ConnectionClosed`].
+    /// The server acknowledges publishes by absence. A matching error
+    /// frame processed before settlement rejects the publish with the
+    /// corresponding `Protocol` error. The drive can return `Ok(())`
+    /// once the settle window elapses. It gives a due settle timer a
+    /// turn after 32 consecutive reads, even if more frames are
+    /// buffered. A disconnect before settlement rejects the publish
+    /// with [`WssMuxError::ConnectionClosed`].
     /// Calls wait for queue space and a connection. Dropping a queued
     /// call removes it from the queue. A write already in progress may
     /// still reach the server.
