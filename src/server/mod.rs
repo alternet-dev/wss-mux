@@ -283,7 +283,7 @@ impl AppState {
     /// count on success. On failure the previous manifest is retained
     /// (the error is returned for the caller to log/meter).
     pub fn reload_manifest(&self, path: &Path) -> Result<usize, ManifestError> {
-        let manifest = Manifest::load(path)?;
+        let manifest = Manifest::load_for_server(path)?;
         let count = manifest.streams.len();
         self.set_manifest(manifest);
         Ok(count)

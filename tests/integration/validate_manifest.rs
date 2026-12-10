@@ -1,7 +1,12 @@
-//! Tests for the `wss-mux validate-manifest <path>` subcommand.
+//! Tests for server manifest loading and the `validate-manifest` subcommand.
 
 use std::fs;
 use std::process::Command;
+use std::sync::Arc;
+
+use wss_mux::manifest::{Manifest, ManifestError};
+
+use crate::common::test_state_with_manifest;
 
 fn binary() -> Command {
     // `env!` is resolved by Cargo at compile time and points at the
@@ -19,6 +24,97 @@ streams:
 "#;
 
 const INVALID_MANIFEST_NOT_YAML: &str = "this: is: not [valid yaml\n";
+
+const MANIFEST_WITH_UNKNOWN_STREAM_KEY: &str = r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    max_payload_byte: 4096
+"#;
+
+fn capture_manifest_warnings<T>(tmp: &TempDir, load: impl FnOnce() -> T) -> (T, String) {
+    let log_path = tmp.path().join("manifest.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(fs::File::create(&log_path).unwrap())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, load);
+    (result, fs::read_to_string(log_path).unwrap())
+}
+
+#[test]
+fn server_load_warns_once_per_unknown_v1_key() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+generated_by: stream-catalog
+streams:
+  - max_payload_byte: 4096
+    stream: chat_messages
+    subscribe: [role:member]
+    catalog_metadata: {team: chat}
+  - stream: presence
+    subscribe: ["*"]
+    max_payload_byte: 1024
+"#,
+    )
+    .unwrap();
+
+    let (result, logs) = capture_manifest_warnings(&tmp, || Manifest::load_for_server(&path));
+    let manifest = result.expect("server to load a v1 manifest with unknown keys");
+    assert_eq!(manifest.streams.len(), 2);
+    assert_eq!(manifest.streams[0].max_payload_bytes, None);
+
+    assert_eq!(logs.lines().count(), 4, "logs: {logs}");
+    assert_eq!(logs.matches("WARN").count(), 4, "logs: {logs}");
+    for (key, stream) in [
+        ("generated_by", None),
+        ("max_payload_byte", Some("chat_messages")),
+        ("catalog_metadata", Some("chat_messages")),
+        ("max_payload_byte", Some("presence")),
+    ] {
+        assert_eq!(
+            logs.lines()
+                .filter(|line| line.contains(key) && stream.map_or(true, |s| line.contains(s)))
+                .count(),
+            1,
+            "warning for {key} in {stream:?}, logs: {logs}"
+        );
+    }
+}
+
+#[test]
+fn server_reload_warns_about_unknown_key_when_validation_fails() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+streams:
+  - stream: presence
+    subscribe: []
+    max_payload_byte: 4096
+"#,
+    )
+    .unwrap();
+
+    let state = test_state_with_manifest();
+    let previous = state.manifest().unwrap();
+    let (result, logs) = capture_manifest_warnings(&tmp, || state.reload_manifest(&path));
+
+    assert!(matches!(result, Err(ManifestError::EmptySubscribe(stream)) if stream == "presence"));
+    assert!(Arc::ptr_eq(&state.manifest().unwrap(), &previous));
+    assert_eq!(logs.lines().count(), 1, "logs: {logs}");
+    assert!(logs.contains("WARN"), "logs: {logs}");
+    assert!(logs.contains("max_payload_byte"), "logs: {logs}");
+    assert!(logs.contains("presence"), "logs: {logs}");
+}
 
 #[test]
 fn validate_manifest_with_ok_yaml_exits_0_and_prints_summary() {
@@ -49,20 +145,21 @@ fn validate_manifest_with_ok_yaml_exits_0_and_prints_summary() {
 }
 
 #[test]
+fn manifest_load_rejects_unknown_stream_key() {
+    let tmp = tempdir();
+    let path = tmp.path().join("streams.yaml");
+    fs::write(&path, MANIFEST_WITH_UNKNOWN_STREAM_KEY).unwrap();
+
+    let err = Manifest::load(&path).expect_err("Manifest::load should reject unknown keys");
+    assert!(matches!(err, ManifestError::Parse { .. }), "{err}");
+    assert!(err.to_string().contains("`max_payload_byte`"), "{err}");
+}
+
+#[test]
 fn validate_manifest_rejects_unknown_stream_key() {
     let tmp = tempdir();
     let path = tmp.path().join("streams.yaml");
-    fs::write(
-        &path,
-        r#"
-version: 1
-streams:
-  - stream: chat_messages
-    subscribe: [role:member]
-    max_payload_byte: 4096
-"#,
-    )
-    .unwrap();
+    fs::write(&path, MANIFEST_WITH_UNKNOWN_STREAM_KEY).unwrap();
 
     let out = binary()
         .arg("validate-manifest")
