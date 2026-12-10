@@ -118,6 +118,7 @@ export class WssMuxClient {
 
   private readonly subscriptions: Map<SubscriptionId, ActiveSubscription> =
     new Map();
+  private readonly waitingSubscriptions = new Set<SubscriptionId>();
   private nextSubCounter = 1;
 
   /**
@@ -208,16 +209,17 @@ export class WssMuxClient {
     this.subscriptions.set(id, { stream, key, callback, retryAttempt: 0 });
 
     if (this.state === "ready") {
-      this.send(this.subscribeFrame(id, stream, key));
-    } else {
-      // ensureReady triggers replay on connect; nothing to send here.
       try {
-        await this.ensureReady();
+        this.send(this.subscribeFrame(id, stream, key));
       } catch (error) {
         // The caller gets no id to unsubscribe with.
         this.removeSubscription(id);
         throw error;
       }
+    } else {
+      // Opening the socket sends this subscription with the replay batch.
+      this.waitingSubscriptions.add(id);
+      await this.ensureReady();
     }
     return id;
   }
@@ -364,6 +366,10 @@ export class WssMuxClient {
   private rejectReady(error: unknown): void {
     const ready = this.readyDeferred;
     this.readyDeferred = null;
+    for (const id of this.waitingSubscriptions) {
+      this.removeSubscription(id);
+    }
+    this.waitingSubscriptions.clear();
     ready?.reject(error);
   }
 
@@ -386,7 +392,6 @@ export class WssMuxClient {
         if (reconnecting) {
           this.scheduleReconnect(true);
         } else {
-          this.subscriptions.clear();
           this.rejectReady(error);
           this.state = "idle";
           this.emitState();
@@ -433,18 +438,21 @@ export class WssMuxClient {
     this.send({ type: "auth", token: this.cachedToken ?? "" });
     if (this.ws !== ws) return;
 
+    // Subscriptions added by the ready callback send their own frames.
+    const replayIds = [...this.subscriptions.keys()];
     // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
     this.state = "ready";
     this.emitState();
     if (this.ws !== ws) return;
 
-    // Replay the subscriptions still tracked after the ready callback.
-    for (const [id, sub] of this.subscriptions) {
-      this.send(this.subscribeFrame(id, sub.stream, sub.key));
+    for (const id of replayIds) {
+      const sub = this.subscriptions.get(id);
+      if (sub) this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }
     if (this.ws !== ws) return;
 
     if (this.readyDeferred) {
+      this.waitingSubscriptions.clear();
       this.readyDeferred.resolve();
       this.readyDeferred = null;
     }
@@ -558,7 +566,13 @@ export class WssMuxClient {
     sub.retryAttempt += 1;
     sub.retryTimer = setTimeout(() => {
       sub.retryTimer = undefined;
-      this.send(this.subscribeFrame(id, sub.stream, sub.key));
+      const ws = this.ws;
+      try {
+        this.send(this.subscribeFrame(id, sub.stream, sub.key));
+      } catch {
+        // A disconnect cancels retries and replay handles the next socket.
+        if (this.ws === ws) this.retrySubscription(id);
+      }
     }, delayMs);
   }
 
