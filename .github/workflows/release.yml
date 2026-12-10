@@ -368,6 +368,7 @@ jobs:
           path = "Formula/wss-mux.rb"
           if File.exist?(path) || File.symlink?(path)
             repository = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
+            # Match URL lines emitted by scripts/release/render-homebrew-formula.sh.
             source = %r{\A    url "#{repository}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
             # The previous renderer used a prebuilt macOS archive.
             target = /(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)/
@@ -375,18 +376,25 @@ jobs:
             error = "Cannot determine the current version in #{path}."
             formula = File.read(path)
             lines = formula.lines(chomp: true)
-            # Find declarations without matching words in strings, comments, or chained reads.
-            tokens = Ripper.lex(formula).reject { |_, type| type == :on_sp }
-            tags = tokens.each_with_index.map do |token, index|
-              position, type, name = token
-              next unless type == :on_ident && %w[url version url= version=].include?(name)
-              next if tokens.dig(index + 1, 1) == :on_period
+            # Use syntax only to locate declarations. Read tags from the original lines.
+            nodes = [Ripper.sexp(formula) || abort(error)]
+            tags = []
+            until nodes.empty?
+              node = nodes.pop
+              nodes.concat(node.grep(Array))
+              name = case node.first
+                     when :command, :def then node[1]
+                     when :command_call, :defs, :field then node[3]
+                     when :method_add_arg then node[1].last if node.dig(2, 1)
+                     end
+              next unless name.is_a?(Array) && name.first == :@ident && %w[url version url= version=].include?(name[1])
 
-              declaration = lines.fetch(position.first - 1)
+              declaration = lines.fetch(name[2].first - 1)
               match = source.match(declaration) || archive.match(declaration)
               abort error unless match
-              match[1]
-            end.compact.uniq
+              tags << match[1]
+            end
+            tags.uniq!
             installed = /\A#{version}(-[0-9A-Za-z.-]+)?\z/.match(tags.first) if tags.one?
             abort error unless installed
 

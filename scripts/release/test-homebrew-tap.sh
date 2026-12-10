@@ -72,6 +72,8 @@ abort "Expected the tap version check to run before rendering" unless checkout &
 abort "Expected the formula to render before granting tap access" unless render && token && render < token
 abort "Expected the tap checkout not to persist credentials" unless steps[checkout].dig("with", "persist-credentials") == false
 abort "Expected the tap checkout to include the full formula history" unless steps[checkout].dig("with", "fetch-depth") == 0
+source = steps.find { |step| step["name"] == "Checkout release source" }
+abort "Expected the renderer to come from the workflow revision" unless source && source.dig("with", "ref") == '${{ github.sha }}'
 publish = steps.find { |step| step["name"] == "Commit + push to tap" }
 abort "Expected the push credential helper to receive the tap-write token" unless publish.dig("env", "GH_TOKEN") == '${{ steps.app-token.outputs.token }}'
 steps.drop(version + 1).each do |step|
@@ -89,8 +91,9 @@ export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID
 mkdir -p bin source/scripts/release tap/Formula
 cp "$root/scripts/release/render-homebrew-formula.sh" source/scripts/release/
 git init -q source
+git -C source add scripts/release/render-homebrew-formula.sh
 git -C source -c user.name=Fixture -c user.email=fixture@example.invalid \
-  -c commit.gpgsign=false commit -qm 'Release source' --allow-empty
+  -c commit.gpgsign=false commit -qm 'Release source'
 source_commit=$(git -C source rev-parse HEAD)
 git init -q tap
 git -C tap config commit.gpgsign false
@@ -256,9 +259,9 @@ sed '/^  def install$/i\
 expect_invalid_formula 'a version method override'
 
 sed '/^  def install$/i\
-  version "unknown"
+  self.version = "2.0.0"
 ' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'an unparseable version declaration'
+expect_invalid_formula 'a version assignment'
 
 sed '/^  def install$/i\
   resource "example" do\
@@ -280,7 +283,7 @@ sed 's/, revision: "[^"]*"$//' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a macOS source without a pinned revision'
 
 sed '/^  def install$/i\
-  on_macos { url "https://github.com/alternet-dev/wss-mux/archive/refs/tags/v2.0.0.tar.gz" }
+  on_macos { url("https://github.com/alternet-dev/wss-mux/archive/refs/tags/v2.0.0.tar.gz") }
 ' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'an inline URL outside the renderer format'
 
@@ -288,10 +291,16 @@ sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
 sed -e 's/^  desc .*/  desc "Print version information and the release url"/' \
-  -e 's/shell_output("#{bin}\/wss-mux --version")/shell_output("#{bin}\/wss-mux --version", 0)/' \
+  -e '/^  test do$/a\
+    expected_version = version
+' \
+  -e 's/assert_match version\.to_s/assert_match expected_version.to_s/' \
   published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
+if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
+  echo 'Expected the version check to ignore a read of the installed version' >&2
+  exit 1
+fi
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
 # Recover from a release candidate already in the tap with the same base version.

@@ -54,7 +54,9 @@ for that path. If the path was removed or moved, the job logs a skip and
 leaves it absent.
 
 For an existing formula, the job reads the tag from the URL declarations
-emitted by the formula renderer. It fails before writing if there are no
-release URLs, a URL declaration uses a different format, a `version`
-declaration is present, or the URLs disagree on the tag. When the tag
-qualifies, the job uses the release's Linux checksums to render the formula.
+emitted by the formula renderer. Descriptions and reads of the installed
+version in formula tests have no effect on the comparison. The job fails
+before writing if there are no release URLs, a URL declaration uses a
+different format, a `version` declaration is present, or the URLs disagree
+on the tag. When the tag qualifies, the job uses the renderer from the
+release workflow's commit and the release's Linux checksums.
