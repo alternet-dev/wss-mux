@@ -68,24 +68,23 @@ Optional:
   (default `250 ms`).
 - `.subscription_capacity(usize)` limits the number of buffered events
   per subscription (default 1024, minimum 1).
-- `.token_timeout(Duration)` and `.connect_timeout(Duration)` set
-  separate limits for getting a token and opening a connection
-  (default `30s` each). A timeout fails the initial build or consumes a
-  reconnect attempt.
+- `.token_timeout(Duration)` limits the token request.
+  `.connect_timeout(Duration)` covers the WebSocket upgrade and auth
+  write together. Both default to `30s`. A timeout fails the initial
+  build or consumes a reconnect attempt.
 - `.ping_interval(Duration)` sets the WebSocket Ping interval (default
   `30s`, must be positive). Two intervals without an incoming frame
   end the connection with code `1006` and start a reconnect.
 
-Authentication is acknowledged by absence. After writing auth, the SDK
-replays subscriptions and processes calls waiting on that connection.
+Authentication is acknowledged by absence. The drive task writes auth
+and enters `Ready`, then replays subscriptions and processes calls
+waiting on that connection. Heartbeat timing starts after the auth write.
 
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
 all events on the stream. During an outage, the call waits for a
 connection and sends the subscription when one is available.
-The SDK queues up to 1024 subscribe and publish commands per client.
-When the queue fills, additional calls wait for space.
 
 ### `client.publish(stream, key, payload) -> ()`
 

@@ -1,7 +1,7 @@
 //! Public client surface plus the drive task that owns the WebSocket.
 //!
 //! Design:
-//! - `WssMuxClient` is a cheap handle. It holds a `mpsc::Sender<Command>`
+//! - `WssMuxClient` is a cheap handle. It holds an `mpsc::UnboundedSender<Command>`
 //!   into a single drive task that owns the WebSocket. The drive task
 //!   reads incoming frames and processes outgoing commands in a single
 //!   `tokio::select!`.
@@ -12,15 +12,14 @@
 //!   invoked on the initial connect and on close-code 4401; cached and
 //!   reused on other reconnects.
 //!
-//! `ClientBuilder::build` opens the initial WebSocket and writes auth.
-//! It then hands the socket to the drive task, which owns it and any
-//! reconnected sockets for the rest of the client's lifetime.
+//! `ClientBuilder::build` starts the drive task and waits for it to open
+//! the initial WebSocket and write auth.
 
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap};
 use std::future::{poll_fn, Future};
 use std::hash::BuildHasher;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -68,7 +67,8 @@ pub enum ConnectionState {
     /// the token was rejected and the drive will transition to
     /// `Reconnecting`. The drive starts replay after writing auth.
     Authenticating,
-    /// Connection is up and serving subscribe / publish.
+    /// The auth frame has been written. On reconnect, the drive replays
+    /// subscriptions before processing queued calls.
     Ready,
     /// A close was observed; the drive is backing off before
     /// re-connecting.
@@ -129,7 +129,6 @@ impl Default for ClientOptions {
 
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
-const COMMAND_CAPACITY: usize = 1024;
 const PEER_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
 /// Default time `publish()` waits for a possible error frame before
@@ -222,9 +221,29 @@ impl ClientBuilder {
     /// `subscribe()` call or via the subscription's `recv()`.
     pub async fn build(self) -> Result<WssMuxClient, WssMuxError> {
         let (client, mut drive) = self.into_drive()?;
-        let conn = drive.connect().await?;
-        drive.set_state(ConnectionState::Ready);
-        tokio::spawn(drive.run(conn, client.inner.shutdown.clone()));
+        let shutdown = client.inner.shutdown.clone();
+        let (mut ready_tx, ready_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = ready_tx.closed() => return,
+                result = drive.connect() => result,
+            };
+            match result {
+                Ok(conn) => {
+                    drive.set_state(ConnectionState::Ready);
+                    if ready_tx.send(Ok(())).is_ok() {
+                        drive.run(conn, shutdown).await;
+                    }
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
+            }
+        });
+        ready_rx
+            .await
+            .map_err(|_| WssMuxError::Transport("drive task aborted before ready".into()))??;
         Ok(client)
     }
 
@@ -249,13 +268,12 @@ impl ClientBuilder {
             return Err(WssMuxError::Usage("invalid ping interval".into()));
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
         let inner = Arc::new(ClientInner {
             cmd_tx,
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
-            terminal_error: Arc::new(OnceLock::new()),
             state_rx,
         });
 
@@ -268,7 +286,6 @@ impl ClientBuilder {
             cmd_rx,
             client: Arc::downgrade(&inner),
             subscription_dropped: inner.subscription_dropped.clone(),
-            terminal_error: inner.terminal_error.clone(),
             cached_token: None,
             subs: HashMap::new(),
             next_sub_counter: 1,
@@ -287,10 +304,9 @@ pub struct WssMuxClient {
 }
 
 struct ClientInner {
-    cmd_tx: mpsc::Sender<Command>,
+    cmd_tx: mpsc::UnboundedSender<Command>,
     shutdown: Arc<Notify>,
     subscription_dropped: Arc<Notify>,
-    terminal_error: Arc<OnceLock<WssMuxError>>,
     state_rx: watch::Receiver<ConnectionState>,
 }
 
@@ -338,8 +354,7 @@ impl WssMuxClient {
     ///
     /// Returns a [`Subscription`] whose `recv()` yields incoming events
     /// (or per-sub errors). Dropping the subscription unsubscribes on
-    /// the server side. During an outage, calls wait for a connection
-    /// and share the bounded command queue with publishes.
+    /// the server side. During an outage, calls wait for a connection.
     pub async fn subscribe(
         &self,
         stream: impl Into<String>,
@@ -350,8 +365,7 @@ impl WssMuxClient {
             stream: stream.into(),
             key: key.map(str::to_owned),
             resp: resp_tx,
-        })
-        .await?;
+        })?;
         resp_rx.await.map_err(|_| WssMuxError::Closed)?
     }
 
@@ -380,22 +394,15 @@ impl WssMuxClient {
             key: key.map(str::to_owned),
             payload,
             resp: resp_tx,
-        })
-        .await?;
+        })?;
         resp_rx.await.map_err(|_| WssMuxError::Closed)?
     }
 
-    async fn send_command(&self, command: Command) -> Result<(), WssMuxError> {
-        if self.inner.cmd_tx.is_closed() {
-            return Err(WssMuxError::Closed);
-        }
-        self.inner.cmd_tx.send(command).await.map_err(|_| {
-            self.inner
-                .terminal_error
-                .get()
-                .cloned()
-                .unwrap_or(WssMuxError::Closed)
-        })
+    fn send_command(&self, command: Command) -> Result<(), WssMuxError> {
+        self.inner
+            .cmd_tx
+            .send(command)
+            .map_err(|_| WssMuxError::Closed)
     }
 
     /// Graceful close. After this call no more operations are accepted.
@@ -549,10 +556,9 @@ struct Drive {
     reconnect: ReconnectOptions,
     publish_settle: Duration,
     options: ClientOptions,
-    cmd_rx: mpsc::Receiver<Command>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
     client: Weak<ClientInner>,
     subscription_dropped: Arc<Notify>,
-    terminal_error: Arc<OnceLock<WssMuxError>>,
     cached_token: Option<String>,
     subs: HashMap<SubscriptionId, ActiveSub>,
     next_sub_counter: u64,
@@ -588,7 +594,6 @@ impl Drive {
         };
 
         let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
-        let _ = self.terminal_error.set(error.clone());
         self.cmd_rx.close();
         if result.is_ok() {
             self.set_state(ConnectionState::Closing);
@@ -681,8 +686,9 @@ impl Drive {
     async fn run_one_connection<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         conn: &mut Connection<S>,
-        mut replaying: bool,
+        replaying: bool,
     ) -> Result<(), WssMuxError> {
+        self.set_state(ConnectionState::Ready);
         let mut replays = Vec::new();
         if replaying {
             self.subs.retain(|_, sub| sub.is_live());
@@ -705,10 +711,6 @@ impl Drive {
         loop {
             let can_write = outgoing.is_none();
             let silence_deadline = conn.silence_deadline();
-            if replaying && replays.is_empty() && can_write {
-                replaying = false;
-                self.set_state(ConnectionState::Ready);
-            }
             tokio::select! {
                 // Consume ready inbound frames before treating silence or
                 // publish settlement as evidence of the peer's behavior.
@@ -781,7 +783,7 @@ impl Drive {
                         outgoing = Some(sub.subscribe(id)?);
                     }
                 }
-                cmd = self.cmd_rx.recv(), if can_write && !replaying => match cmd {
+                cmd = self.cmd_rx.recv(), if can_write && replays.is_empty() => match cmd {
                     Some(Command::Subscribe { stream, key, resp }) if !resp.is_closed() => {
                         let id = format!("sub-{}", self.next_sub_counter);
                         self.next_sub_counter += 1;
@@ -944,8 +946,7 @@ impl Drive {
                 received_event: false,
             };
             state_tx.send_replace(ConnectionState::Authenticating);
-            send_frame(&mut conn, &ClientFrame::Auth { token }).await?;
-            conn.last_received = Instant::now();
+            conn.write_auth(token).await?;
             Ok(conn)
         })
         .await
@@ -1079,11 +1080,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
-    async fn send(&mut self, message: Message) -> Result<(), WssMuxError> {
-        time::timeout_at(self.silence_deadline(), self.ws.send(message))
+    async fn write_auth(&mut self, token: String) -> Result<(), WssMuxError> {
+        // The connect timeout covers auth. Heartbeats start after this write.
+        self.ws
+            .send(encode_frame(&ClientFrame::Auth { token })?)
             .await
-            .map_err(|_| silent_connection())?
-            .map_err(|e| abnormal_close(e.to_string()))
+            .map_err(|e| abnormal_close(e.to_string()))?;
+        self.last_received = Instant::now();
+        Ok(())
     }
 }
 
@@ -1093,10 +1097,6 @@ fn abnormal_close(reason: String) -> WssMuxError {
 
 fn silent_connection() -> WssMuxError {
     abnormal_close("WebSocket heartbeat timed out".into())
-}
-
-async fn send_frame(conn: &mut Connection, frame: &ClientFrame) -> Result<(), WssMuxError> {
-    conn.send(encode_frame(frame)?).await
 }
 
 fn encode_frame(frame: &ClientFrame) -> Result<Message, WssMuxError> {
@@ -1358,12 +1358,9 @@ mod tests {
     async fn a_backpressured_auth_write_uses_the_connect_deadline() {
         let interval = Duration::from_millis(40);
         let (mut conn, mut ws) = backpressured_socket(interval).await;
-        let auth = ClientFrame::Auth {
-            token: "a".repeat(1024),
-        };
         let mut write = std::pin::pin!(time::timeout(
             Duration::from_secs(2),
-            conn.send(encode_frame(&auth).unwrap()),
+            conn.write_auth("a".repeat(1024)),
         ));
 
         ws.send(Message::Pong(Vec::new())).await.unwrap();
