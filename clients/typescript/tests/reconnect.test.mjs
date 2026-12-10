@@ -414,7 +414,7 @@ test("failed token refresh backs off and requests a fresh token before replaying
   assert.equal(client.connectionState, "closed");
 });
 
-test("a failed token refresh stops at maxAttempts and retains existing subscriptions", async (t) => {
+test("a failed token refresh stops at maxAttempts and releases subscriptions", async (t) => {
   let tokenRequests = 0;
   const { client, sockets } = controlledClient(t, {
     getToken: () => {
@@ -425,15 +425,15 @@ test("a failed token refresh stops at maxAttempts and retains existing subscript
   });
   await subscribeAndOpen(client, sockets);
   sockets[0].close(CLOSE_UNAUTHENTICATED);
-  const waiting = assert.rejects(
-    client.publish("chat", {}),
-    /reconnect attempts exhausted/,
-  );
+  const waiting = Promise.all([
+    assert.rejects(client.publish("chat", {}), /reconnect attempts exhausted/),
+    assert.rejects(client.subscribe("new", () => {}), /reconnect attempts exhausted/),
+  ]);
 
   t.mock.timers.tick(50);
   await assertSettled(waiting);
   assert.equal(client.connectionState, "closed");
-  assert.equal(client.subscriptionCount, 1);
+  assert.equal(client.subscriptionCount, 0);
   t.mock.timers.tick(1000);
   assert.equal(tokenRequests, 2);
 });
@@ -461,8 +461,8 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
   }
   sockets[3].close(CLOSE_UNAUTHENTICATED);
   assert.equal(client.connectionState, "closed");
-  assert.deepEqual(closedCounts, [1]);
-  assert.equal(client.subscriptionCount, 1);
+  assert.deepEqual(closedCounts, [0]);
+  assert.equal(client.subscriptionCount, 0);
   t.mock.timers.tick(1000);
   assert.equal(sockets.length, 4);
 });
