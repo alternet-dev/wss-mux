@@ -59,7 +59,8 @@ cached token.
    sends it in the new connection's `auth` frame, and replays
    subscriptions. If the request fails, it counts toward
    `reconnect.maxAttempts` and the SDK requests a fresh token on the
-   next attempt after backoff. Other disconnects reuse the cached token.
+   next attempt after backoff. Reconnects after other close codes reuse
+   the cached token.
 
 This is the safety net the SDK provides for token rotation: the consumer
 keeps the latest token reachable from inside the callback — typically a

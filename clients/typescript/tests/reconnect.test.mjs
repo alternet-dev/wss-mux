@@ -582,7 +582,7 @@ test("a subscription added by the ready callback is sent once per socket", async
   );
 });
 
-test("a failed subscribe send leaves no subscription to replay", async (t) => {
+test("a failed subscribe send on a ready socket leaves no subscription to replay", async (t) => {
   const { client, sockets } = controlledClient(t);
   const retained = await subscribeAndOpen(client, sockets);
   const error = new Error("WebSocket send failed");
