@@ -41,7 +41,7 @@ use crate::server::metrics::{
     ConnectionLimit, ConnectionLimitLabel, RevokeReason, RevokeReasonLabel,
 };
 use crate::server::relay::{spawn_relay, RelayBatch};
-use crate::server::AppState;
+use crate::server::{AppState, SubscribeError};
 
 const SUBPROTOCOL: &str = "wss-mux";
 const SUBPROTOCOL_CBOR: &str = "wss-mux.cbor";
@@ -282,9 +282,10 @@ async fn handle_socket_with_verifier(
     let conn_id = state.next_conn_id();
     let cfg = state.config();
     let reply_full = Arc::new(Notify::new());
-    let (control_tx, control_rx) = control_channel(WS_REPLY_HEADROOM, Some(reply_full.clone()));
-    let (revocation_tx, revocation_rx) =
-        control_channel(cfg.max_subscriptions, Some(reply_full.clone()));
+    let (control_tx, control_rx) = control_channel(
+        cfg.max_subscriptions + WS_REPLY_HEADROOM,
+        Some(reply_full.clone()),
+    );
     state.register_control(conn_id, control_tx.clone());
     state.metrics().connections_total.inc();
     state.metrics().connections_active.inc();
@@ -311,10 +312,7 @@ async fn handle_socket_with_verifier(
             &mut stream,
             conn_id,
             &state,
-            Replies {
-                ordinary: &control_tx,
-                revocations: &revocation_tx,
-            },
+            &control_tx,
             &receivers,
             codec,
             validate,
@@ -322,7 +320,6 @@ async fn handle_socket_with_verifier(
         let writer = writer_loop(
             &mut sink,
             control_rx,
-            revocation_rx,
             &receivers,
             cfg.write_timeout,
             cfg.ping_interval,
@@ -434,7 +431,6 @@ fn close_message(code: u16, reason: String) -> Message {
 async fn writer_loop(
     writer: &mut (impl Sink<Message, Error = WsError> + Unpin),
     mut control_rx: ControlRx,
-    mut revocation_rx: ControlRx,
     subs: &SubscriptionReceivers,
     write_timeout: Duration,
     ping_interval: Duration,
@@ -454,10 +450,6 @@ async fn writer_loop(
                 }
                 continue;
             }
-            revocation = revocation_rx.next() => match revocation {
-                Some(item) => item,
-                None => return Ok(()),
-            },
             control = control_rx.next() => match control {
                 Some(item) => item,
                 None => return Ok(()),
@@ -563,7 +555,7 @@ fn reload_subscriptions(
     conn_id: ConnId,
     manifest: Option<&Manifest>,
     principals: &[String],
-    revocations: &ControlTx,
+    replies: &ControlTx,
     receivers: &SubscriptionReceivers,
 ) {
     for (id, stream, cap) in state.live_subscriptions(conn_id) {
@@ -576,7 +568,7 @@ fn reload_subscriptions(
                     RevokeReason::UnknownStream => ProtocolError::UnknownStream { id },
                     RevokeReason::Unauthorized => ProtocolError::UnauthorizedSubscribe { id },
                 };
-                let _ = revocations.try_send(error.to_outbound());
+                let _ = replies.try_send(error.to_outbound());
                 state
                     .metrics()
                     .subscriptions_revoked
@@ -633,16 +625,11 @@ async fn authenticate_before_deadline(
     result.map_err(SignInError::Token)
 }
 
-struct Replies<'a> {
-    ordinary: &'a ControlTx,
-    revocations: &'a ControlTx,
-}
-
 async fn reader_loop(
     mut reader: impl Stream<Item = Result<Message, WsError>> + Unpin,
     conn_id: ConnId,
     state: &AppState,
-    replies: Replies<'_>,
+    replies: &ControlTx,
     receivers: &SubscriptionReceivers,
     codec: Codec,
     validate: impl FnOnce(String) -> Result<Claims, AuthError> + Send + 'static,
@@ -682,7 +669,7 @@ async fn reader_loop(
                         conn_id,
                         snapshot.as_deref(),
                         &claims.principals,
-                        replies.revocations,
+                        replies,
                         receivers,
                     );
                 }
@@ -740,7 +727,7 @@ async fn reader_loop(
         // connection survives.
         if let Some(bucket) = rate_limiter.as_mut() {
             if !bucket.try_take(std::time::Instant::now()) {
-                let _ = replies.ordinary.try_send(
+                let _ = replies.try_send(
                     ProtocolError::RateLimited {
                         id: client_frame_id(&frame),
                     }
@@ -779,24 +766,12 @@ async fn reader_loop(
                     .manifest()
                     .and_then(|m| m.stream(&stream).map(|s| s.subscribe.clone()))
                 else {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::UnknownStream { id }.to_outbound());
+                    let _ = replies.try_send(ProtocolError::UnknownStream { id }.to_outbound());
                     continue;
                 };
                 if !audience_admits(&claims.principals, &audience) {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::UnauthorizedSubscribe { id }.to_outbound());
-                    continue;
-                }
-                let (duplicate, count) = state.subscription_status(conn_id, &id);
-                if !duplicate && count >= cfg.max_subscriptions {
-                    let reply =
-                        ProtocolError::RateLimited { id: Some(id) }.to_outbound_with_message(
-                            format!("subscription limit of {} exceeded", cfg.max_subscriptions),
-                        );
-                    let _ = replies.ordinary.try_send(reply);
+                    let _ =
+                        replies.try_send(ProtocolError::UnauthorizedSubscribe { id }.to_outbound());
                     continue;
                 }
                 // (c): one channel per subscription, sized from the
@@ -812,13 +787,21 @@ async fn reader_loop(
                     sub_id: id.clone(),
                     key,
                 };
-                let Some(sub_rx) = state.subscribe(&stream, binding, cap) else {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::DuplicateSubscriptionId { id }.to_outbound());
-                    continue;
+                let reply = match state.subscribe(&stream, binding, cap) {
+                    Ok(sub_rx) => {
+                        receivers.insert(id, sub_rx, cfg.max_subscriptions);
+                        continue;
+                    }
+                    Err(SubscribeError::DuplicateId) => {
+                        ProtocolError::DuplicateSubscriptionId { id }.to_outbound()
+                    }
+                    Err(SubscribeError::LimitReached) => {
+                        ProtocolError::RateLimited { id: Some(id) }.to_outbound_with_message(
+                            format!("subscription limit of {} exceeded", cfg.max_subscriptions),
+                        )
+                    }
                 };
-                receivers.insert(id, sub_rx, cfg.max_subscriptions);
+                let _ = replies.try_send(reply);
             }
             (ClientFrame::Unsubscribe { id }, Some(_)) => {
                 state.remove_sub_sender(conn_id, &id);
@@ -840,15 +823,12 @@ async fn reader_loop(
             ) => {
                 let Some(stream_cfg) = state.manifest().and_then(|m| m.stream(&stream).cloned())
                 else {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::UnknownStream { id }.to_outbound());
+                    let _ = replies.try_send(ProtocolError::UnknownStream { id }.to_outbound());
                     continue;
                 };
                 if !audience_admits(&claims.principals, &stream_cfg.publish) {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::UnauthorizedPublish { id }.to_outbound());
+                    let _ =
+                        replies.try_send(ProtocolError::UnauthorizedPublish { id }.to_outbound());
                     continue;
                 }
                 if let Some(cap) = stream_cfg.max_payload_bytes {
@@ -859,7 +839,6 @@ async fn reader_loop(
                         .unwrap_or(0);
                     if size > cap {
                         let _ = replies
-                            .ordinary
                             .try_send(ProtocolError::PublishPayloadTooLarge { id }.to_outbound());
                         continue;
                     }
@@ -879,7 +858,6 @@ async fn reader_loop(
                         sub if !sub.is_empty() => format!("sub:{sub}"),
                         _ if cfg.ws_publish_require_sub => {
                             let _ = replies
-                                .ordinary
                                 .try_send(ProtocolError::UnauthorizedPublish { id }.to_outbound());
                             continue;
                         }
@@ -888,7 +866,6 @@ async fn reader_loop(
                     if !limiter.try_take(&source, std::time::Instant::now()) {
                         state.metrics().ws_publish_rate_limited.inc();
                         let _ = replies
-                            .ordinary
                             .try_send(ProtocolError::RateLimited { id: Some(id) }.to_outbound());
                         continue;
                     }
@@ -981,15 +958,18 @@ mod tests {
         let connection = handle_socket(server, state.clone(), Codec::Json, Some(&last_read));
         tokio::pin!(connection);
         assert!(poll_once(connection.as_mut()).await.is_pending());
-        let ordinary = state.control_sender(1).unwrap();
-        ordinary.try_send(padded_reply()).unwrap();
+        let replies = state.control_sender(1).unwrap();
+        replies.try_send(padded_reply()).unwrap();
         assert!(poll_once(connection.as_mut()).await.is_pending());
         client
             .send(Message::Text("bad frame".into()))
             .await
             .unwrap();
         assert!(poll_once(connection.as_mut()).await.is_pending());
-        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM - 1));
+        assert_eq!(
+            replies.capacity(),
+            Some(state.config().max_subscriptions + WS_REPLY_HEADROOM - 1)
+        );
 
         time::timeout(Duration::from_secs(1), &mut connection)
             .await
@@ -1026,6 +1006,61 @@ mod tests {
             message: "x".repeat(1024),
             id: None,
         })
+    }
+
+    #[tokio::test]
+    async fn full_reply_queue_ends_the_connection_at_the_shared_limit() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::ZERO;
+        cfg.ping_interval = Duration::ZERO;
+        let limit = cfg.max_subscriptions + WS_REPLY_HEADROOM;
+        let state = AppState::new(cfg);
+        let (server, client) = tokio::io::duplex(512);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        tokio::pin!(connection);
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+
+        let _subscription = state
+            .subscribe(
+                "events",
+                Binding {
+                    conn_id: 1,
+                    sub_id: "s".into(),
+                    key: None,
+                },
+                1,
+            )
+            .unwrap();
+        let replies = state.control_sender(1).unwrap();
+        for _ in 0..limit {
+            replies.try_send(padded_reply()).unwrap();
+        }
+        assert_eq!(state.metrics().subscriptions_active.get(), 1);
+        assert!(matches!(
+            replies.try_send(padded_reply()),
+            Err(crate::connection::SendError::Full)
+        ));
+
+        time::timeout(Duration::from_secs(1), &mut connection)
+            .await
+            .expect("full reply queue did not end the connection");
+        assert_eq!(state.metrics().connections_active.get(), 0);
+        assert_eq!(state.metrics().subscriptions_active.get(), 0);
+        assert_eq!(state.registry().binding_count("events"), 0);
+        assert!(state.metrics().encode().contains("limit=\"reply_queue\""));
+        let Some(Ok(Message::Close(Some(close)))) = client.next().await else {
+            panic!("expected the reply-queue close");
+        };
+        assert_eq!(u16::from(close.code), 1008);
+        time::timeout(
+            Duration::from_secs(1),
+            tokio::io::copy(client.get_mut(), &mut tokio::io::sink()),
+        )
+        .await
+        .expect("server still owns the transport")
+        .expect("expected transport EOF");
     }
 
     #[tokio::test]
@@ -1075,10 +1110,13 @@ mod tests {
         })
         .await;
 
-        let ordinary = state.control_sender(1).unwrap();
-        ordinary.try_send(padded_reply()).unwrap();
+        let replies = state.control_sender(1).unwrap();
+        replies.try_send(padded_reply()).unwrap();
         assert!(poll_once(connection.as_mut()).await.is_pending());
-        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM));
+        assert_eq!(
+            replies.capacity(),
+            Some(state.config().max_subscriptions + WS_REPLY_HEADROOM)
+        );
         client
             .send(Message::Text("x".repeat(FRAME_LIMIT + 1)))
             .await
@@ -1097,7 +1135,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_manifest_revocations_fit_while_the_ordinary_queue_stays_full() {
+    async fn all_manifest_revocations_fit_with_reply_headroom_used() {
         let mut cfg = config();
         cfg.write_timeout = Duration::ZERO;
         cfg.ping_interval = Duration::ZERO;
@@ -1150,20 +1188,20 @@ mod tests {
         }
         assert_eq!(state.registry().binding_count("events"), max_subscriptions);
 
-        // Hold the writer inside one write before filling all ordinary reply slots.
-        let ordinary = state.control_sender(1).unwrap();
-        ordinary.try_send(padded_reply()).unwrap();
+        // Stall one write, then queue 64 ordinary replies ahead of the reload.
+        let replies = state.control_sender(1).unwrap();
+        replies.try_send(padded_reply()).unwrap();
         assert!(poll_once(connection.as_mut()).await.is_pending());
-        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM));
         for _ in 0..WS_REPLY_HEADROOM {
-            ordinary.try_send(padded_reply()).unwrap();
+            replies.try_send(padded_reply()).unwrap();
         }
+        assert_eq!(replies.capacity(), Some(max_subscriptions));
         state.set_manifest(manifest("remaining"));
         drive_until(connection.as_mut(), || {
             state.registry().binding_count("events") == 0
         })
         .await;
-        assert_eq!(ordinary.capacity(), Some(0));
+        assert_eq!(replies.capacity(), Some(0));
 
         let read_replies = async {
             let mut revoked = HashSet::new();

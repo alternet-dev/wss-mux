@@ -209,12 +209,14 @@ async fn sign_in_deadline_applies_until_auth_succeeds() {
     let mut cfg = test_config();
     cfg.auth_timeout = Duration::from_millis(500);
     let (state, addr) = start(cfg).await;
-    let mut unsigned = connect_ws(addr).await;
     let mut signed = connect_ws(addr).await;
     auth(&mut signed).await;
     subscribe(&mut signed, "ok", STREAM, None).await;
     assert_subscriptions(&state, 1).await;
 
+    // Start the unsigned connection after the signed one has an active
+    // subscription, so its close also puts the signed one past its deadline.
+    let mut unsigned = connect_ws(addr).await;
     assert_eq!(
         recv_error_frame(&mut unsigned).await,
         ("unauthenticated".into(), None)
@@ -375,7 +377,7 @@ async fn stalled_write_releases_both_socket_halves_and_gauges() {
 }
 
 #[tokio::test]
-async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
+async fn overflow_replies_can_use_shared_queue_capacity() {
     const OVERFLOWING_SUBSCRIPTIONS: usize = 65;
     let mut cfg = test_config();
     cfg.write_timeout = Duration::ZERO;
@@ -402,12 +404,24 @@ async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
     assert_eq!(overflowed.dropped_full, OVERFLOWING_SUBSCRIPTIONS);
     assert_eq!(state.metrics().subscriptions_active.get(), 1);
 
-    assert_nonreader_torn_down(&state, "reply_queue").await;
-    assert_eq!(recv_close_code(&mut ws).await, 1008);
-    tokio::time::timeout(WAIT, tokio::io::copy(ws.get_mut(), &mut tokio::io::sink()))
-        .await
-        .expect("server still owns the socket")
-        .expect("expected transport EOF");
+    let mut ids = HashSet::new();
+    for _ in 0..OVERFLOWING_SUBSCRIPTIONS {
+        let (code, id) = recv_error_frame(&mut ws).await;
+        assert_eq!(code, "overflow");
+        assert!(ids.insert(id.unwrap()));
+    }
+    assert_eq!(state.metrics().connections_active.get(), 1);
+    let healthy = dispatch(
+        &state,
+        EventEnvelope {
+            stream: STREAM.into(),
+            key: Some("other".into()),
+            payload: json!(null),
+        },
+        EventOrigin::Producer,
+    );
+    assert_eq!(healthy.delivered, 1);
+    assert!(matches!(recv_event(&mut ws).await, ServerFrame::Event { id, .. } if id == "other"));
 }
 
 #[tokio::test]

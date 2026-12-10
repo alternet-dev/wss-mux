@@ -1,19 +1,73 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientFrame {
-    Auth {
+// Generate the tagged wire type and the direct decoders from the same
+// fields. The socket probes the tag first, so the direct decoders can skip
+// unused fields without buffering the message as Serde's tagged enum does.
+macro_rules! client_frames {
+    ($(
+        $(#[$variant_attr:meta])*
+        $variant:ident = $wire_name:literal {
+            $($(#[$field_attr:meta])* $field:ident: $field_type:ty),* $(,)?
+        }
+    ),* $(,)?) => {
+        #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+        #[serde(tag = "type")]
+        pub enum ClientFrame {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $wire_name)]
+                $variant { $($(#[$field_attr])* $field: $field_type),* },
+            )*
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum ClientFrameKind {
+            $($variant,)*
+            Unknown,
+        }
+
+        impl ClientFrameKind {
+            fn from_wire_name(name: &str) -> Self {
+                match name {
+                    $($wire_name => Self::$variant,)*
+                    _ => Self::Unknown,
+                }
+            }
+        }
+
+        impl ClientMessage<'_> {
+            pub(crate) fn parse(
+                &self,
+                kind: ClientFrameKind,
+            ) -> Result<ClientFrame, BadClientMessage> {
+                match kind {
+                    $(
+                        ClientFrameKind::$variant => {
+                            #[derive(Deserialize)]
+                            struct Fields { $($(#[$field_attr])* $field: $field_type),* }
+                            let Fields { $($field),* } = self.decode()?;
+                            Ok(ClientFrame::$variant { $($field),* })
+                        }
+                    )*
+                    ClientFrameKind::Unknown => Err(BadClientMessage),
+                }
+            }
+        }
+    };
+}
+
+client_frames! {
+    Auth = "auth" {
         token: String,
     },
-    Subscribe {
+    Subscribe = "subscribe" {
         id: String,
         stream: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
-    Unsubscribe {
+    Unsubscribe = "unsubscribe" {
         id: String,
     },
     /// WS-side publish: a connected client emits an event without
@@ -26,7 +80,7 @@ pub enum ClientFrame {
     /// any error frame so the client can match failures back to its
     /// originating call. There is no success ack — same ack-by-absence
     /// pattern as subscribe.
-    Publish {
+    Publish = "publish" {
         id: String,
         stream: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,17 +94,9 @@ pub(crate) enum ClientMessage<'a> {
     Cbor(&'a [u8]),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClientFrameKind {
-    Auth,
-    Subscribe,
-    Unsubscribe,
-    Publish,
-    Unknown,
-}
-
 pub(crate) struct BadClientMessage;
 
+// The pre-auth error can echo an ID even if the rest of the frame is invalid.
 #[derive(Deserialize)]
 struct IdField {
     id: String,
@@ -84,67 +130,11 @@ impl ClientMessage<'_> {
             return Err(BadClientMessage);
         }
         let TypeField { kind } = self.decode()?;
-        Ok(match kind.as_str() {
-            "auth" => ClientFrameKind::Auth,
-            "subscribe" => ClientFrameKind::Subscribe,
-            "unsubscribe" => ClientFrameKind::Unsubscribe,
-            "publish" => ClientFrameKind::Publish,
-            _ => ClientFrameKind::Unknown,
-        })
+        Ok(ClientFrameKind::from_wire_name(&kind))
     }
 
     pub(crate) fn id(&self) -> Option<String> {
         self.decode::<IdField>().ok().map(|field| field.id)
-    }
-
-    pub(crate) fn parse(&self, kind: ClientFrameKind) -> Result<ClientFrame, BadClientMessage> {
-        #[derive(Deserialize)]
-        struct AuthFields {
-            token: String,
-        }
-        #[derive(Deserialize)]
-        struct SubscribeFields {
-            id: String,
-            stream: String,
-            key: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct PublishFields {
-            id: String,
-            stream: String,
-            key: Option<String>,
-            payload: Value,
-        }
-
-        Ok(match kind {
-            ClientFrameKind::Auth => {
-                let AuthFields { token } = self.decode()?;
-                ClientFrame::Auth { token }
-            }
-            ClientFrameKind::Subscribe => {
-                let SubscribeFields { id, stream, key } = self.decode()?;
-                ClientFrame::Subscribe { id, stream, key }
-            }
-            ClientFrameKind::Unsubscribe => {
-                let IdField { id } = self.decode()?;
-                ClientFrame::Unsubscribe { id }
-            }
-            ClientFrameKind::Publish => {
-                let PublishFields {
-                    id,
-                    stream,
-                    key,
-                    payload,
-                } = self.decode()?;
-                ClientFrame::Publish {
-                    id,
-                    stream,
-                    key,
-                    payload,
-                }
-            }
-            ClientFrameKind::Unknown => return Err(BadClientMessage),
-        })
     }
 }
 
@@ -264,6 +254,36 @@ impl EventEnvelope {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wire_parser_uses_the_serialized_client_frame_fields() {
+        let frames = [
+            ClientFrame::Auth {
+                token: "jwt".into(),
+            },
+            ClientFrame::Subscribe {
+                id: "s1".into(),
+                stream: "events".into(),
+                key: Some("room".into()),
+            },
+            ClientFrame::Unsubscribe { id: "s1".into() },
+            ClientFrame::Publish {
+                id: "p1".into(),
+                stream: "events".into(),
+                key: None,
+                payload: json!({"value": [1, true, null]}),
+            },
+        ];
+        for frame in frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&frame, &mut cbor).unwrap();
+            for message in [ClientMessage::Json(&json), ClientMessage::Cbor(&cbor)] {
+                let kind = message.kind().ok().expect("expected a client frame type");
+                assert_eq!(message.parse(kind).as_ref().ok(), Some(&frame));
+            }
+        }
+    }
 
     #[test]
     fn auth_roundtrips() {

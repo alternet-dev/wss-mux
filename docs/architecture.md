@@ -85,7 +85,7 @@ serialize directly from the envelope.
 
 The dispatcher does not block on slow consumers. A subscription that
 cannot reserve a slot is dropped, and its `overflow` error uses the
-ordinary reply queue. If that queue is already full on a WebSocket
+control reply queue. If that queue is already full on a WebSocket
 connection, the reply-queue limit ends the connection and releases its
 remaining subscriptions.
 
@@ -114,8 +114,7 @@ Accepts WebSocket connections at `/stream`. For each connection:
     optional per-source rate limit, then forwards the event to the
     dispatcher — the same code path HTTP `POST /events` uses.
 - Each subscription has its own channel. One bounded control channel
-  carries manifest revocations. A second carries closes, ordinary
-  replies, and other keep-open errors.
+  carries manifest revocations, closes, and other replies.
 - The writer prioritizes control replies and uses a
   `tokio_stream::StreamMap` to merge event queues fairly. The reader and
   writer keep the receiver set inside the connection, and the
@@ -195,9 +194,9 @@ No locks are held across awaits.
 With bounded subscription queues, each WebSocket connection can hold at
 most `WSS_MUX_MAX_SUBSCRIPTIONS` subscription records (default 256),
 the sum of their effective queue depths in queued event references, and
-`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320),
-with the subscription limit reserved for manifest revocations and 64
-slots for ordinary replies.
+`WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued control replies (default 320).
+Ordinary replies can use all free slots. A full set of manifest
+revocations fits alongside up to 64 pending replies.
 At the default queue depth of 1,024, the event queues can hold up to
 262,144 references per connection. Fanout shares each event envelope
 across matching subscriptions. Each queue entry still carries its

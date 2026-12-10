@@ -100,6 +100,14 @@ pub struct AppState {
     inner: Arc<Inner>,
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SubscribeError {
+    #[error("subscription ID already in use")]
+    DuplicateId,
+    #[error("connection has reached its subscription limit")]
+    LimitReached,
+}
+
 struct Subscription {
     tx: OutboundTx,
     cap: usize,
@@ -567,28 +575,36 @@ impl AppState {
     }
 
     /// Register a binding with a new event queue and return its receiver.
-    /// Returns `None` and changes nothing when the connection already has a
-    /// subscription with this ID, on any stream.
-    pub fn subscribe(&self, stream: &str, binding: Binding, cap: usize) -> Option<OutboundRx> {
-        let (tx, rx) = event_channel(cap);
+    /// Refuses IDs already in use on the connection and enforces its
+    /// subscription limit before allocating a queue.
+    pub fn subscribe(
+        &self,
+        stream: &str,
+        binding: Binding,
+        cap: usize,
+    ) -> Result<OutboundRx, SubscribeError> {
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
-        let registered = self.inner.registry.subscribe_if(stream, binding, || {
+        self.inner.registry.subscribe_if(stream, binding, || {
             // Callers on different streams hold different registry locks, so
-            // check and claim the ID under the connection's map guard.
+            // enforce both limits under the connection's map guard.
             let mut subs = self.inner.sub_senders.entry(conn_id).or_default();
+            let at_limit = subs.len() >= self.config().max_subscriptions;
             let Entry::Vacant(slot) = subs.entry(id) else {
-                return false;
+                return Err(SubscribeError::DuplicateId);
             };
+            if at_limit {
+                return Err(SubscribeError::LimitReached);
+            }
+            let (tx, rx) = event_channel(cap);
             slot.insert(Subscription {
                 tx,
                 cap,
                 stream: stream.to_owned(),
             });
             self.metrics().subscriptions_active.inc();
-            true
-        });
-        registered.then_some(rx)
+            Ok(rx)
+        })
     }
 
     pub(crate) fn matching_subscriptions(
@@ -603,13 +619,6 @@ impl AppState {
                 id: binding.sub_id.clone(),
                 sender: self.sub_sender(binding.conn_id, &binding.sub_id),
             })
-    }
-
-    pub(crate) fn subscription_status(&self, conn_id: ConnId, sub_id: &str) -> (bool, usize) {
-        self.inner
-            .sub_senders
-            .get(&conn_id)
-            .map_or((false, 0), |subs| (subs.contains_key(sub_id), subs.len()))
     }
 
     fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
@@ -839,13 +848,13 @@ mod tests {
                         sub_id: "s".into(),
                         key: None,
                     };
-                    Some((stream, state.subscribe(stream, binding, 8)?))
+                    state.subscribe(stream, binding, 8).map(|rx| (stream, rx))
                 };
                 let mut registered: Vec<(&str, OutboundRx)> = std::thread::scope(|scope| {
                     streams
                         .map(|stream| scope.spawn(move || subscribe(stream)))
                         .into_iter()
-                        .filter_map(|caller| caller.join().unwrap())
+                        .filter_map(|caller| caller.join().unwrap().ok())
                         .collect()
                 });
                 assert_eq!(registered.len(), 1, "both callers registered the same ID");
@@ -872,6 +881,53 @@ mod tests {
                 assert_eq!(state.metrics().subscriptions_active.get(), 0);
             }
         }
+    }
+
+    #[test]
+    fn concurrent_callers_cannot_exceed_the_subscription_limit() {
+        let mut config = cfg();
+        config.max_subscriptions = 2;
+        let state = AppState::new(config);
+        let subscribe = |stream: &str| {
+            state.subscribe(
+                stream,
+                Binding {
+                    conn_id: 1,
+                    sub_id: stream.into(),
+                    key: None,
+                },
+                8,
+            )
+        };
+        let _existing = subscribe("existing").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let start = &start;
+            let subscribe = &subscribe;
+            ["first", "second"]
+                .map(|stream| {
+                    scope.spawn(move || {
+                        start.wait();
+                        subscribe(stream)
+                    })
+                })
+                .map(|caller| caller.join().unwrap())
+        });
+        assert_eq!(results.iter().flatten().count(), 1);
+        assert!(results
+            .iter()
+            .any(|result| matches!(result, Err(SubscribeError::LimitReached))));
+        assert_eq!(state.metrics().subscriptions_active.get(), 2);
+        assert_eq!(
+            state.registry().binding_count("first") + state.registry().binding_count("second"),
+            1
+        );
+        assert!(matches!(
+            subscribe("existing"),
+            Err(SubscribeError::DuplicateId)
+        ));
+        state.remove_sub_sender(1, "existing");
+        assert!(subscribe("replacement").is_ok());
     }
 
     #[test]

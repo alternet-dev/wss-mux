@@ -30,19 +30,17 @@ impl Registry {
         Self::default()
     }
 
-    pub(crate) fn subscribe_if(
+    pub(crate) fn subscribe_if<T, E>(
         &self,
         stream: &str,
         binding: Binding,
-        register: impl FnOnce() -> bool,
-    ) -> bool {
+        register: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         // The entry holds the stream's lock but adds nothing until the push.
         let entry = self.streams.entry(stream.to_owned());
-        if !register() {
-            return false;
-        }
+        let registered = register()?;
         entry.or_default().push(binding);
-        true
+        Ok(registered)
     }
 
     pub(crate) fn unsubscribe_if(
@@ -148,15 +146,17 @@ mod tests {
         sub_id: &str,
         key: Option<&str>,
     ) {
-        registry.subscribe_if(
-            stream,
-            Binding {
-                conn_id,
-                sub_id: sub_id.into(),
-                key: key.map(str::to_owned),
-            },
-            || true,
-        );
+        registry
+            .subscribe_if(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id: sub_id.into(),
+                    key: key.map(str::to_owned),
+                },
+                || Ok::<_, ()>(()),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -175,7 +175,10 @@ mod tests {
             sub_id: "s1".into(),
             key: None,
         };
-        assert!(!r.subscribe_if("chat_messages", binding, || false));
+        assert_eq!(
+            r.subscribe_if("chat_messages", binding, || Err::<(), _>("refused")),
+            Err("refused")
+        );
         assert!(r.streams.is_empty());
     }
 

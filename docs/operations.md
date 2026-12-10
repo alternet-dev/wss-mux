@@ -428,11 +428,8 @@ This setup trusts processes with access to the loopback backend and keeps
 the decrypted hop on the receiver's host. A wildcard or external bind
 returns 404 for the interest route, even with the fleet bearer.
 
-Replace the placeholder with the shared token before starting the server
-from this shell.
-
 ```bash
-export WSS_MUX_PEER_INTEREST_AUTH_TOKEN='<separate-fleet-secret>'
+WSS_MUX_PEER_INTEREST_AUTH_TOKEN=<separate-fleet-secret>
 ```
 
 For streams selected by both manifests, the receiving peer advertises
