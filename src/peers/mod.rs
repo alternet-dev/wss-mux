@@ -10,7 +10,7 @@
 //!
 //! Sources, in priority order:
 //! 1. `WSS_MUX_PEER_RELAY=off` — relay disabled entirely.
-//! 2. static `WSS_MUX_PEERS` CSV — a fixed fleet, no DNS polling.
+//! 2. static `WSS_MUX_PEERS` CSV — a fixed list of peer URLs.
 //! 3. `WSS_MUX_PEER_DNS` — an explicit FQDN, resolved on the refresh
 //!    interval.
 //! 4. composed `{service}.{namespace}.svc.{cluster_domain}` — the
@@ -25,16 +25,21 @@
 
 mod client;
 mod discovery;
+#[cfg(test)]
+#[path = "../../tests/peers/static_discovery.rs"]
+mod static_discovery_tests;
 mod url;
 
 pub use client::build_relay_client;
+pub(crate) use client::PeerClientSettings;
 pub use discovery::{
     compose_fqdn, exclude_self, os_source_ip, resolve_fqdn, resolve_namespace,
     SERVICEACCOUNT_NAMESPACE_PATH,
 };
 pub use url::{parse_peer_url, parse_static_peers, PeerUrl, PeerUrlError, Scheme};
 
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::PeerConfig;
 
@@ -108,6 +113,122 @@ pub async fn discover(cfg: &PeerConfig, self_port: u16) -> Vec<PeerUrl> {
     .await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ListenerScope {
+    pub(crate) address: SocketAddr,
+    dual_stack: bool,
+}
+
+impl From<SocketAddr> for ListenerScope {
+    fn from(address: SocketAddr) -> Self {
+        // A bare IPv6 socket address gives no evidence of IPv4 coverage.
+        Self {
+            address,
+            dual_stack: false,
+        }
+    }
+}
+
+impl ListenerScope {
+    pub(crate) fn from_listener(listener: &tokio::net::TcpListener) -> std::io::Result<Self> {
+        let address = listener.local_addr()?;
+        let mut scope = Self::from(address);
+        if address.is_ipv6() && address.ip().is_unspecified() {
+            scope.dual_stack = accepts_ipv4(listener);
+        }
+        Ok(scope)
+    }
+
+    fn matches(self, ip: IpAddr, probe: &impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
+        let bound = self.address.ip().to_canonical();
+        let ip = ip.to_canonical();
+        ip == bound
+            || (bound.is_unspecified()
+                && (bound.is_ipv4() == ip.is_ipv4() || self.dual_stack)
+                && probe(ip) == Some(ip))
+    }
+}
+
+// Query the socket that is actually listening. The standard library getter
+// still reads IPV6_V6ONLY after bind, when setting it is no longer supported.
+#[allow(deprecated)]
+fn accepts_ipv4(listener: &tokio::net::TcpListener) -> bool {
+    #[cfg(unix)]
+    let socket = {
+        use std::os::fd::AsFd;
+        listener.as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let socket = {
+        use std::os::windows::io::AsSocket;
+        listener.as_socket().try_clone_to_owned()
+    };
+    socket
+        .and_then(|socket| std::net::TcpListener::from(socket).only_v6())
+        .is_ok_and(|only_v6| !only_v6)
+}
+
+pub(crate) fn static_peer_is_listener(peer: &PeerUrl, listener: ListenerScope) -> bool {
+    peer.port == listener.address.port()
+        && peer
+            .host
+            .trim_matches(['[', ']'])
+            .parse()
+            .is_ok_and(|ip| listener.matches(ip, &os_source_ip))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StaticInterestAddress {
+    Listener,
+    Unpinnable,
+    Remote(SocketAddr),
+}
+
+pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress>;
+
+/// Identify listener addresses for a same-port HTTPS peer and reuse the
+/// lookup for pinning. Ordinary relay uses its regular DNS resolver.
+pub(crate) async fn static_interest_address<'a, F>(
+    peer: &'a PeerUrl,
+    listener: ListenerScope,
+    probe: impl Fn(IpAddr) -> Option<IpAddr>,
+    resolve: impl FnOnce(&'a PeerUrl) -> F,
+) -> Option<StaticInterestAddress>
+where
+    F: std::future::Future<Output = Vec<SocketAddr>>,
+{
+    if peer.scheme != Scheme::Https || peer.port != listener.address.port() {
+        return None;
+    }
+    if let Ok(ip) = peer.host.trim_matches(['[', ']']).parse() {
+        return listener
+            .matches(ip, &probe)
+            .then_some(StaticInterestAddress::Listener);
+    }
+    let addresses = resolve(peer).await;
+    let result = if !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|addr| listener.matches(addr.ip(), &probe))
+    {
+        StaticInterestAddress::Listener
+    } else {
+        unique_peer_address(&addresses).map_or(
+            StaticInterestAddress::Unpinnable,
+            StaticInterestAddress::Remote,
+        )
+    };
+    Some(result)
+}
+
+pub(crate) fn unique_peer_address(addresses: &[SocketAddr]) -> Option<SocketAddr> {
+    let address = *addresses.first()?;
+    addresses
+        .iter()
+        .all(|candidate| *candidate == address)
+        .then_some(address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_static_peers_bypass_dns() {
+    async fn static_addresses_bypass_cluster_dns() {
         let statics = vec![
             PeerUrl {
                 scheme: Scheme::Http,

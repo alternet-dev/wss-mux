@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scheme {
     Http,
     Https,
@@ -19,7 +19,7 @@ impl Scheme {
 
 /// A resolved peer's base URL. The relay path is appended by the caller
 /// (`{base}/internal/relay`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerUrl {
     pub scheme: Scheme,
     pub host: String,

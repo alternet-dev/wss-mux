@@ -31,6 +31,10 @@ macro_rules! manifest_schema {
             /// Same matching rules as `subscribe`.
             #[serde(default)]
             $vis publish: Vec<String>,
+            /// Opt into peer-interest filtering for this stream. Absent/false
+            /// preserves unconditional relay to every discovered peer.
+            #[serde(default)]
+            $vis selective_relay: bool,
             /// Optional per-stream payload cap, measured as the length of the
             /// JSON serialization of the event payload (stable regardless of
             /// the producer/relay wire codec). Absent ⇒ no cap. A push whose
@@ -140,6 +144,7 @@ impl Manifest {
                     name: stream.name,
                     subscribe: stream.subscribe,
                     publish: stream.publish,
+                    selective_relay: stream.selective_relay,
                     max_payload_bytes: stream.max_payload_bytes,
                     queue_depth: stream.queue_depth,
                 })
@@ -423,6 +428,25 @@ streams:
         let m = Manifest::from_str(VALID, p()).expect("manifest");
         assert!(m.streams[0].publish.is_empty());
         assert!(m.streams[1].publish.is_empty());
+    }
+
+    #[test]
+    fn selective_relay_defaults_off_and_parses_opt_in() {
+        let m = Manifest::from_str(VALID, p()).expect("manifest");
+        assert!(!m.streams[0].selective_relay);
+
+        let opted_in = Manifest::from_str(
+            r#"
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    selective_relay: true
+"#,
+            p(),
+        )
+        .expect("manifest");
+        assert!(opted_in.stream("chat_messages").unwrap().selective_relay);
     }
 
     #[test]
