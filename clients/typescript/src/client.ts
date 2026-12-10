@@ -427,18 +427,14 @@ export class WssMuxClient {
     this.send({ type: "auth", token: this.cachedToken ?? "" });
     if (this.ws !== ws) return;
 
-    // The ready callback can remove subscriptions before replay.
-    // Subscriptions it adds are sent by subscribe().
-    const replayIds = [...this.subscriptions.keys()];
-
     // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
     this.state = "ready";
     this.emitState();
     if (this.ws !== ws) return;
 
-    for (const id of replayIds) {
-      const sub = this.subscriptions.get(id);
-      if (sub) this.send(this.subscribeFrame(id, sub.stream, sub.key));
+    // Replay the subscriptions still tracked after the ready callback.
+    for (const [id, sub] of this.subscriptions) {
+      this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }
     if (this.ws !== ws) return;
 
@@ -521,12 +517,7 @@ export class WssMuxClient {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
       this.state = "closed";
       this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
-      try {
-        this.emitState();
-      } finally {
-        // Keep subscriptions visible to the closed-state callback.
-        this.subscriptions.clear();
-      }
+      this.emitState();
       return;
     }
 
