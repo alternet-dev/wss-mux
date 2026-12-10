@@ -94,8 +94,7 @@ exponential backoff limit. The attempt count resets when an event
 arrives or the socket has been open for five seconds. If the client
 exhausts `reconnect.maxAttempts`, it enters `closed` and waiting calls
 reject. A `subscribe()` call that rejects leaves no subscription behind.
-Established subscriptions remain available to `unsubscribe()` or can be
-removed together with `close()`.
+Established subscriptions remain available to `unsubscribe()`.
 
 ### `client.subscribe(stream, [key], callback) → Promise<SubscriptionId>`
 
@@ -123,9 +122,8 @@ rejects with `ConnectionClosedError`.
 
 ### `client.close() → Promise<void>`
 
-Graceful shutdown. Calling `close()` removes all tracked subscriptions,
-including when the connection state is already `closed`. After calling
-`close()`, no further `subscribe()` calls are accepted.
+Graceful shutdown. After calling `close()`, no further `subscribe()` calls
+are accepted.
 
 ### `client.connectionState`
 

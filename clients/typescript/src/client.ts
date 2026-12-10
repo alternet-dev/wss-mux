@@ -281,11 +281,7 @@ export class WssMuxClient {
 
   /** Graceful close. After this call, no more subscribes accepted. */
   async close(): Promise<void> {
-    if (this.state === "closed") {
-      this.subscriptions.clear();
-      return;
-    }
-    if (this.state === "closing") return;
+    if (this.isClosingOrClosed()) return;
     this.state = "closing";
     this.emitState();
 
