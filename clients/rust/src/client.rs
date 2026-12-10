@@ -1156,6 +1156,7 @@ impl Clone for WssMuxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use serde_json::json;
     use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
     use tokio::net::{TcpListener, TcpStream};
@@ -1205,7 +1206,14 @@ mod tests {
     async fn backpressured_socket(
         ping_interval: Duration,
     ) -> (Connection<DuplexStream>, WebSocketStream<DuplexStream>) {
-        let (local, peer) = duplex(256);
+        duplex_socket(256, ping_interval).await
+    }
+
+    async fn duplex_socket(
+        capacity: usize,
+        ping_interval: Duration,
+    ) -> (Connection<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (local, peer) = duplex(capacity);
         let ws = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
         let peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
         let now = Instant::now();
@@ -1334,6 +1342,17 @@ mod tests {
     async fn healthy_queue_accepts_a_publish_on_its_first_poll() {
         let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
         drive.set_state(ConnectionState::Ready);
+        let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+        assert!(is_pending(publish.as_mut()).await);
+        drop(publish);
+
+        assert!(matches!(
+            drive.cmd_rx.try_recv(),
+            Ok(Command::Publish { payload, .. }) if payload == json!(42)
+        ));
+    }
+
+    async fn fill_command_queue(client: &WssMuxClient) {
         for i in 0..1024 {
             if i % 64 == 0 {
                 tokio::task::yield_now().await;
@@ -1341,17 +1360,118 @@ mod tests {
             let mut publish = std::pin::pin!(client.publish("chat", None, Value::Null));
             assert!(is_pending(publish.as_mut()).await);
         }
+    }
+
+    #[tokio::test]
+    async fn full_command_queue_waits_for_space_and_drops_unaccepted_calls() {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Reconnecting);
+        fill_command_queue(&client).await;
+        let mut cancelled = Box::pin(client.subscribe("cancelled", None));
+        assert!(is_pending(cancelled.as_mut()).await);
+        drop(cancelled);
+        let mut cancelled = Box::pin(client.publish("cancelled", None, Value::Null));
+        assert!(is_pending(cancelled.as_mut()).await);
+        drop(cancelled);
         let mut publish = Box::pin(client.publish("chat", None, json!(42)));
         assert!(is_pending(publish.as_mut()).await);
-        drop(publish);
 
         for _ in 0..1024 {
             drive.cmd_rx.try_recv().unwrap();
         }
         assert!(matches!(
             drive.cmd_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(is_pending(publish.as_mut()).await);
+        assert!(matches!(
+            drive.cmd_rx.try_recv(),
             Ok(Command::Publish { payload, .. }) if payload == json!(42)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_call_waiting_for_queue_space_receives_reconnect_exhausted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (conn, peer) = with_failed_writes(&listener).await;
+        let (client, mut drive) = test_drive(listener.local_addr().unwrap());
+        drive.reconnect.max_attempts = Some(0);
+        fill_command_queue(&client).await;
+        let mut subscribe = std::pin::pin!(client.subscribe("chat", None));
+        let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
+        assert!(is_pending(subscribe.as_mut()).await);
+        assert!(is_pending(publish.as_mut()).await);
+
+        // The drive can dequeue at most one command before the connection fails.
+        drop(peer);
+        let ((), sub, pub_result) = time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive.run(conn, client.inner.shutdown.clone()),
+                subscribe,
+                publish
+            )
+        })
+        .await
+        .expect("queued calls and shutdown completed");
+        assert!(matches!(sub, Err(WssMuxError::ReconnectExhausted)));
+        assert!(matches!(pub_result, Err(WssMuxError::ReconnectExhausted)));
+        assert!(matches!(
+            client.publish("chat", None, Value::Null).await,
+            Err(WssMuxError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_caller_to_take_queue_space() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (conn, _peer) = with_failed_writes(&listener).await;
+        let (client, mut drive) = test_drive(listener.local_addr().unwrap());
+        fill_command_queue(&client).await;
+        let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
+        assert!(is_pending(publish.as_mut()).await);
+        // Give the waiting caller space without polling it again.
+        drive.cmd_rx.try_recv().unwrap();
+
+        client.inner.shutdown.notify_one();
+        time::timeout(
+            Duration::from_secs(2),
+            drive.run(conn, client.inner.shutdown.clone()),
+        )
+        .await
+        .expect("drive shut down independently of the waiting caller");
+        assert!(matches!(
+            publish.now_or_never(),
+            Some(Err(WssMuxError::Closed))
+        ));
+    }
+
+    #[tokio::test]
+    async fn readable_frames_do_not_starve_commands_writes_or_settles() {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        let settle = Duration::from_millis(10);
+        drive.publish_settle = settle;
+        let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+        let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
+        assert!(is_pending(publish.as_mut()).await);
+        assert!(is_pending(run.as_mut()).await);
+        assert_eq!(json_frame(&mut ws).await["type"], "publish");
+
+        let mut subscribe = std::pin::pin!(client.subscribe("chat", None));
+        assert!(is_pending(subscribe.as_mut()).await);
+        for _ in 0..512 {
+            ws.feed(Message::Pong(Vec::new())).await.unwrap();
+        }
+        peer_close(&mut ws).await;
+        time::sleep(settle).await;
+
+        let result = time::timeout(Duration::from_secs(2), run).await.unwrap();
+        assert!(matches!(
+            result,
+            Err(WssMuxError::ConnectionClosed { code: 1012, .. })
+        ));
+        assert!(matches!(publish.now_or_never(), Some(Ok(()))));
+        assert!(matches!(subscribe.now_or_never(), Some(Ok(_))));
     }
 
     #[tokio::test]
