@@ -324,9 +324,18 @@ impl AppState {
     /// use wss_mux::{connection::OutboundTx, server::AppState};
     ///
     /// fn inspect_reply_queue(state: &AppState, conn_id: u64) {
-    ///     if let Some(OutboundTx::Control { tx, full }) = state.control_sender(conn_id) {
-    ///         drop(tx);
-    ///         full.notify_one();
+    ///     if let Some(OutboundTx::Control(control)) = state.control_sender(conn_id) {
+    ///         drop(control.tx);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use wss_mux::{connection::OutboundTx, server::AppState};
+    ///
+    /// fn signal_reply_queue_full(state: &AppState, conn_id: u64) {
+    ///     if let Some(OutboundTx::Control(control)) = state.control_sender(conn_id) {
+    ///         control.full.notify_one();
     ///     }
     /// }
     /// ```

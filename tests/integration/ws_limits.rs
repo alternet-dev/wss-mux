@@ -370,17 +370,11 @@ async fn stalled_write_releases_both_socket_halves_and_gauges() {
     }
     assert_nonreader_torn_down(&state, "write_timeout").await;
 
-    // The client still owns the connection. EOF or close proves that
-    // the writer has also released its half of the socket.
-    tokio::time::timeout(WAIT, async {
-        while let Some(Ok(message)) = ws.next().await {
-            if message.is_close() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("server still owns the socket");
+    // Drain the transport through EOF to confirm the server released the socket.
+    tokio::time::timeout(WAIT, tokio::io::copy(ws.get_mut(), &mut tokio::io::sink()))
+        .await
+        .expect("server still owns the socket")
+        .expect("expected transport EOF");
 }
 
 #[tokio::test]

@@ -60,6 +60,10 @@ pub enum Codec {
 }
 
 /// Handle an upgrade supplied by an Axum router.
+///
+/// The idle deadline is refreshed by complete messages and control frames
+/// exposed by Axum. The `/stream` route in [`super::build_app`] also counts
+/// bytes read while assembling a fragmented message.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -352,7 +356,8 @@ impl SubscriptionReceivers {
 }
 
 enum ReadEnd {
-    Close(Outbound, Option<ConnectionLimit>),
+    Close(Outbound),
+    MaxFrameBytes,
     AuthTimeout,
     PeerClose,
     Disconnected,
@@ -360,7 +365,7 @@ enum ReadEnd {
 
 impl ReadEnd {
     fn protocol_error(error: ProtocolError) -> Self {
-        Self::Close(error.to_outbound(), None)
+        Self::Close(error.to_outbound())
     }
 }
 
@@ -448,10 +453,11 @@ async fn handle_socket_with_verifier(
                 biased;
                 result = &mut writer => SocketEnd::Finished(result.err()),
                 end = &mut reader => match end {
-                    ReadEnd::Close(close, limit) => {
+                    ReadEnd::Close(close) => {
                         let _ = control_tx.try_send(close);
-                        SocketEnd::Finished(writer.await.err().or(limit))
+                        SocketEnd::Finished(writer.await.err())
                     }
+                    ReadEnd::MaxFrameBytes => SocketEnd::Finished(Some(ConnectionLimit::MaxFrameBytes)),
                     ReadEnd::AuthTimeout => SocketEnd::AuthTimeout,
                     ReadEnd::PeerClose => SocketEnd::PeerClose,
                     ReadEnd::Disconnected => SocketEnd::Finished(None),
@@ -465,12 +471,12 @@ async fn handle_socket_with_verifier(
             end = run => end,
         }
     };
-    // Cancel both halves before flushing Tungstenite's queued close. A split
-    // sink can still hold a writer frame that the closing socket won't accept.
+    // Release the split sink and its pending frame before writing a final close.
     let mut socket = sink
         .reunite(stream)
         .expect("socket halves came from the same split");
     state.remove_connection(conn_id);
+    drop(receivers);
     let limit = match end {
         SocketEnd::Finished(limit) => limit,
         SocketEnd::AuthTimeout => {
@@ -497,11 +503,23 @@ async fn handle_socket_with_verifier(
         },
     };
 
-    if limit == Some(ConnectionLimit::ReplyQueue) {
-        // The queue may have filled during a stalled write. Flush the
-        // policy close if immediately writable, then drop the socket.
-        let send = socket.send(close_message(1008, "reply_queue".into()));
-        let _ = tokio::task::unconstrained(send).now_or_never();
+    let limit_close = match limit {
+        Some(ConnectionLimit::ReplyQueue) => Some((1008, "reply_queue", Duration::ZERO)),
+        Some(ConnectionLimit::MaxFrameBytes) => Some((1009, "max_frame_bytes", cfg.write_timeout)),
+        _ => None,
+    };
+    if let Some((code, reason, deadline)) = limit_close {
+        let send = socket.send(close_message(code, reason.into()));
+        if deadline.is_zero() {
+            // Attempt the close once when there is no deadline to bound it.
+            let _ = tokio::task::unconstrained(send).now_or_never();
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut connection_limit => {}
+                _ = write_with_deadline(send, deadline) => {}
+            }
+        }
     }
     drop(socket);
     if let Some(limit) = limit {
@@ -806,14 +824,7 @@ async fn reader_loop(
             Ok(msg) => msg,
             Err(err) => {
                 if matches!(err, WsError::Capacity(CapacityError::MessageTooLong { .. })) {
-                    break ReadEnd::Close(
-                        Outbound::Close {
-                            code: 1009,
-                            reason: "max_frame_bytes".into(),
-                            frame: None,
-                        },
-                        Some(ConnectionLimit::MaxFrameBytes),
-                    );
+                    break ReadEnd::MaxFrameBytes;
                 }
                 break ReadEnd::Disconnected;
             }
@@ -1144,6 +1155,74 @@ mod tests {
             message: "x".repeat(1024),
             id: None,
         })
+    }
+
+    #[tokio::test]
+    async fn frame_limit_releases_subscriptions_while_a_write_is_stalled() {
+        const FRAME_LIMIT: usize = 512;
+        let mut cfg = config();
+        cfg.max_frame_bytes = FRAME_LIMIT;
+        cfg.write_timeout = Duration::ZERO;
+        cfg.ping_interval = Duration::ZERO;
+        let size_limits = WebSocketConfig {
+            max_frame_size: Some(cfg.max_frame_bytes),
+            max_message_size: Some(cfg.max_frame_bytes),
+            ..WebSocketConfig::default()
+        };
+        let state = AppState::new(cfg);
+        state.set_manifest(
+            Manifest::from_str(
+                "version: 1\nstreams:\n  - stream: events\n    subscribe: [role:member]\n",
+                Path::new("test.yaml"),
+            )
+            .unwrap(),
+        );
+        let (server, client) = tokio::io::duplex(1024);
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(size_limits)).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        tokio::pin!(connection);
+
+        for frame in [
+            ClientFrame::Auth {
+                token: test_token(),
+            },
+            ClientFrame::Subscribe {
+                id: "s".into(),
+                stream: "events".into(),
+                key: None,
+            },
+        ] {
+            client
+                .send(encode_frame(Codec::Json, &frame).unwrap())
+                .await
+                .unwrap();
+        }
+        drive_until(connection.as_mut(), || {
+            state.metrics().subscriptions_active.get() == 1
+        })
+        .await;
+
+        let ordinary = state.control_sender(1).unwrap();
+        ordinary.try_send(padded_reply()).unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM));
+        client
+            .send(Message::Text("x".repeat(FRAME_LIMIT + 1)))
+            .await
+            .unwrap();
+
+        time::timeout(Duration::from_secs(1), &mut connection)
+            .await
+            .expect("frame limit waited for the stalled write");
+        assert_eq!(state.metrics().connections_active.get(), 0);
+        assert_eq!(state.metrics().subscriptions_active.get(), 0);
+        assert_eq!(state.registry().binding_count("events"), 0);
+        assert!(state
+            .metrics()
+            .encode()
+            .contains("limit=\"max_frame_bytes\""));
     }
 
     #[tokio::test]

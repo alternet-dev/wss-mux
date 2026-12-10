@@ -91,11 +91,9 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
                     .inc();
             }
             Err(SendError::Full) => {
-                // This subscription's own channel is full → per-sub
-                // overflow. The keep-open error rides the connection
-                // *control* channel (the sub's channel is the thing
-                // that's full); the subscription alone is dropped, the
-                // connection and its other subscriptions keep running.
+                // Drop the overflowing subscription and send its error over
+                // the connection's control channel. If that channel is also
+                // full, the WebSocket reply-queue limit ends the connection.
                 let reply = ProtocolError::Overflow { id: sub_id.clone() }.to_outbound();
                 state.discard_subscription(
                     conn_id,

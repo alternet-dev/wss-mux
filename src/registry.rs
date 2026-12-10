@@ -63,8 +63,9 @@ impl Registry {
         self.map_matches(stream, event_key, |b| (b.conn_id, b.sub_id.clone()))
     }
 
-    // Capture senders while the matched bindings are locked. Registration and
-    // retirement take the same registry lock before changing a managed sender.
+    // Keep the matched bindings stable while the callback captures senders.
+    // Registration and removal take this lock. A resize leaves the binding
+    // in place and can replace its sender while holding the sender map guard.
     pub(crate) fn map_matches<T>(
         &self,
         stream: &str,

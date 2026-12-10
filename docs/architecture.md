@@ -83,12 +83,13 @@ channel (sized at subscribe time from the stream's effective
 envelope over each server subscription channel and each channel built
 with `outbound_channel`. WebSocket and SSE writers serialize directly
 from the envelope. Rust library receivers materialize an owned frame
-when they hand the event to the caller. A full channel overflows that
-subscription alone.
+when they hand the event to the caller.
 
 The dispatcher does not block on slow consumers. A subscription that
-cannot reserve a slot has overflowed and is dropped on its own — the
-connection and its other subscriptions are unaffected.
+cannot reserve a slot is dropped, and its `overflow` error uses the
+ordinary reply queue. If that queue is already full on a WebSocket
+connection, the reply-queue limit ends the connection and releases its
+remaining subscriptions.
 
 ### Registry
 
@@ -176,7 +177,9 @@ on it keep working, and the client may re-subscribe.
 
 - One Tokio task per WebSocket connection polls the reader and writer
   concurrently. A terminal socket error or connection limit cancels
-  pending I/O and releases the connection's subscriptions.
+  pending I/O and releases the connection's subscriptions. If the
+  connection ends because a message or frame is too large, cleanup
+  happens before the `1009` write is attempted.
 - WebSocket token verification runs on Tokio's blocking pool, with at
   most one submitted job per available CPU. Time waiting for a worker
   counts toward the sign-in deadline, and a connection can close while

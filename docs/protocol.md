@@ -298,22 +298,27 @@ unsubscribing makes room for another subscription.
 ### WebSocket limits and keepalive
 
 - `WSS_MUX_MAX_FRAME_BYTES` bounds both individual WebSocket frames and
-  reassembled messages (default 2 MiB). The server closes with `1009`
-  if either exceeds the limit. The entire WebSocket publish message
-  must fit, even if the stream's `max_payload_bytes` is higher.
+  reassembled messages (default 2 MiB). If either exceeds the limit,
+  the server releases the connection's subscriptions and attempts to
+  send `1009`. The entire WebSocket publish message must fit, even if
+  the stream's `max_payload_bytes` is higher.
 - The server reserves room for one manifest revocation per allowed
   subscription and queues up to 64 other control replies per connection.
   If either queue fills and another reply of that kind is needed, the
-  server ends the connection and sends `1008` if it can still write to
-  the socket.
-- Each socket write has a `WSS_MUX_WRITE_TIMEOUT_SECS` deadline (default
-  30 seconds, `0` disables). The server ends the connection when a
-  write misses its deadline.
+  server ends the connection and makes one immediate attempt to send
+  `1008`.
+- Socket writes use a `WSS_MUX_WRITE_TIMEOUT_SECS` deadline (default
+  30 seconds, `0` disables), with the immediate `1008` attempt as an
+  exception. The server ends the connection when a write misses its
+  deadline. If the write timeout is disabled, the server makes one
+  immediate attempt to send `1009`.
 - The server sends a WebSocket Ping every `WSS_MUX_PING_INTERVAL_SECS`
   (default 30 seconds, `0` disables). It ends the connection after two
-  intervals without receiving WebSocket traffic. Data fragments and
-  control frames count as activity. Clients can stay idle by responding
-  with WebSocket Pong frames.
+  intervals without inbound activity. On the built-in `/stream` route,
+  any inbound bytes count, including fragments of an unfinished message.
+  With the exported Axum `ws_handler`, only complete messages and
+  control frames count toward the idle deadline. Clients can stay idle
+  by responding with WebSocket Pong frames.
 
 ## Token expiry behavior
 
