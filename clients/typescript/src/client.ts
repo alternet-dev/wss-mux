@@ -275,7 +275,11 @@ export class WssMuxClient {
 
   /** Graceful close. After this call, no more subscribes accepted. */
   async close(): Promise<void> {
-    if (this.isClosingOrClosed()) return;
+    if (this.state === "closed") {
+      this.subscriptions.clear();
+      return;
+    }
+    if (this.state === "closing") return;
     this.state = "closing";
     this.emitState();
 
@@ -515,7 +519,6 @@ export class WssMuxClient {
 
   private scheduleReconnect(refreshToken: boolean): void {
     if (this.reconnectAttempt >= this.reconnectOpts.maxAttempts) {
-      this.subscriptions.clear();
       this.state = "closed";
       this.rejectReady(new WssMuxError("reconnect attempts exhausted"));
       this.emitState();

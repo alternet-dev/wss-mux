@@ -92,9 +92,9 @@ the safety net for when that pre-emptive refresh missed.
 Each reconnect waits a random delay between zero and the current
 exponential backoff limit. The attempt count resets when an event
 arrives or the socket has been open for five seconds. If the client
-exhausts `reconnect.maxAttempts`, it releases all subscriptions and
-enters `closed`. Waiting calls reject, and `subscriptionCount` is zero
-when the `closed` state callback runs.
+exhausts `reconnect.maxAttempts`, it enters `closed` and waiting calls
+reject. Tracked subscriptions remain available to `unsubscribe()` or
+can be removed together with `close()`.
 
 ### `client.subscribe(stream, [key], callback) → Promise<SubscriptionId>`
 
@@ -122,8 +122,9 @@ rejects with `ConnectionClosedError`.
 
 ### `client.close() → Promise<void>`
 
-Graceful shutdown. After calling `close()`, no further `subscribe()` calls
-are accepted.
+Graceful shutdown. Calling `close()` removes all tracked subscriptions,
+including when the connection state is already `closed`. After calling
+`close()`, no further `subscribe()` calls are accepted.
 
 ### `client.connectionState`
 
