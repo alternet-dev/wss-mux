@@ -130,6 +130,25 @@ Dir.mktmpdir("release-workflow.", File.join(ROOT, "target")) do |tmp|
     end
   end
 
+  check("package identical inputs as identical archives") do
+    target = "aarch64-unknown-linux-gnu"
+    stage = File.join(source, "target", target, "release")
+    FileUtils.mkdir_p(stage)
+    File.write(File.join(stage, "wss-mux"), "fixture binary")
+    %w[LICENSE-MIT LICENSE-APACHE README.md].each do |file|
+      FileUtils.cp(File.join(ROOT, file), source)
+    end
+    env = GIT.merge("TARGET" => target, "REF_NAME" => "v1.10.0")
+    archive = File.join(source, "dist", "wss-mux-v1.10.0-#{target}.tar.gz")
+    success, log = script("build-binaries", "Package tarball", source, env)
+    expect(success, log)
+    bytes = File.binread(archive)
+    sleep 1
+    success, log = script("build-binaries", "Package tarball", source, env)
+    expect(success, log)
+    expect(bytes == File.binread(archive), "archive bytes changed across packaging retries")
+  end
+
   File.write(File.join(assets, "binary.tar.gz"), "archive")
   File.write(File.join(assets, "binary.tar.gz.sha256"), "checksum")
   mock(bin, "gh", <<~'SH')

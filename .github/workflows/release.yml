@@ -196,7 +196,8 @@ jobs:
           # Preserve archive bytes across retries when the build inputs match.
           commit_time="$(git show -s --format=%ct HEAD)"
           tar --sort=name --mtime="@$commit_time" \
-            --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+            --owner=0 --group=0 --numeric-owner -C dist -cf - "${STAGE}" |
+            gzip -n > "dist/${STAGE}.tar.gz"
           cd dist
           shasum -a 256 "${STAGE}.tar.gz" | tee "${STAGE}.tar.gz.sha256"
           shasum -a 256 -c "${STAGE}.tar.gz.sha256"
