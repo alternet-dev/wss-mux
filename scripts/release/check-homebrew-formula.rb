@@ -45,8 +45,8 @@ def formula_tag(path)
   abort error unless File.file?(path) && !File.symlink?(path)
 
   repo = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
-  source = %r{\A {4}url "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
-  archive = %r{\A {6}url "#{repo}/releases/download/([^/"]+)/wss-mux-\1-([a-z0-9_-]+)\.tar\.gz"\z}
+  source = %r{\A\s*url "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
+  archive = %r{\A\s*url "#{repo}/releases/download/([^/"]+)/wss-mux-\1-([a-z0-9_-]+)\.tar\.gz"\z}
 
   formula = File.read(path)
   syntax = Ripper.sexp(formula) || abort(error)

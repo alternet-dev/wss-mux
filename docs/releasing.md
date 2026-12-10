@@ -54,7 +54,10 @@ a first publish.
 The job reads the installed tag from the formula's release URL calls. It
 requires the macOS source URL and both Linux archive URLs to use the same tag.
 It also accepts the two macOS archive URL calls used by the previous renderer.
-The check ignores trailing whitespace on release URL lines and accepts version
-reads such as `self.version.to_s` in formula tests. It skips URL-shaped text in
+It does not check which platform block a URL is in, so it does not prove that
+the installed formula works on each platform.
+
+The check ignores whitespace around release URL calls and accepts version reads
+such as `self.version.to_s` in formula tests. It skips URL-shaped text in
 comments and strings. Symlinked formula paths, version overrides, missing URLs,
 and unexpected URL formats stop the job before it requests tap write access.

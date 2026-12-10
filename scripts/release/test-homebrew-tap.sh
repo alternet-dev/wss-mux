@@ -162,13 +162,8 @@ MOCK
 chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
-# Only a stable tag may publish a missing formula in the existing directory.
 export REF_NAME=v1.9.9
 : > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.9.9-rc.1 bash "$tmp/version.sh") > skip-log
-test ! -s "$GITHUB_OUTPUT"
-grep -Fq 'Skipping Homebrew update for v1.9.9-rc.1: expected a stable' skip-log
-
 mkdir outside-tap
 ln -s ../outside-tap tap/Formula
 if (cd tap && bash "$tmp/version.sh") > version-log 2>&1; then
@@ -192,6 +187,11 @@ fi
 test ! -s "$GITHUB_OUTPUT"
 grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 unlink tap/Formula/wss-mux.rb
+
+# Only a stable tag may publish a missing formula in the existing directory.
+(cd tap && REF_NAME=v1.9.9-rc.1 bash "$tmp/version.sh") > skip-log
+test ! -s "$GITHUB_OUTPUT"
+grep -Fq 'Skipping Homebrew update for v1.9.9-rc.1: expected a stable' skip-log
 
 (cd tap && bash "$tmp/version.sh") > first-publish-log
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
@@ -379,6 +379,10 @@ done
 # Trailing whitespace on the macOS URL does not change its tag.
 sed '/\.git", tag:/s/$/   /' published-formula > tap/Formula/wss-mux.rb
 expect_publishable_formula 'trailing whitespace on the macOS release URL'
+
+# Indentation does not change the release URLs.
+sed 's/^ *url /  url /' published-formula > tap/Formula/wss-mux.rb
+expect_publishable_formula 'reindented release URLs'
 
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
