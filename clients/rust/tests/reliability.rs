@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -388,6 +388,33 @@ async fn build_times_out_when_connect_stalls() {
 }
 
 #[tokio::test]
+async fn build_times_out_when_auth_write_stalls() {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let builder = builder(&listener)
+        .get_token(|| async { Ok("a".repeat(16 * 1024 * 1024)) })
+        .connect_timeout(Duration::from_millis(750));
+
+    let (result, _peer) = tokio::join!(within(builder.build()), async {
+        let (stream, _) = within(listener.accept()).await.unwrap();
+        let ws = within(tokio_tungstenite::accept_async(stream))
+            .await
+            .unwrap();
+        // Confirm the auth write began, then keep the receive buffer full.
+        let mut header = [0];
+        assert_eq!(within(ws.get_ref().peek(&mut header)).await.unwrap(), 1);
+        assert_eq!(header[0], 0x81, "expected the auth text frame");
+        ws
+    });
+
+    assert!(
+        matches!(result, Err(WssMuxError::Transport(message)) if message == "WebSocket connect timed out")
+    );
+}
+
+#[tokio::test]
 async fn close_interrupts_reconnect_backoff() {
     let listener = listener().await;
     let builder = builder(&listener).reconnect(ReconnectOptions {
@@ -520,6 +547,48 @@ async fn a_queued_publish_is_sent_after_the_caller_stops_waiting() {
     let request = frame(&mut ws).await;
     assert_eq!(request["type"], "publish");
     assert_eq!(request["payload"], 42);
+}
+
+#[tokio::test]
+async fn dropping_the_last_handle_drains_a_queued_publish() {
+    let listener = listener().await;
+    let (client, mut ws) = connected(builder(&listener), &listener).await;
+    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    assert!(is_pending(&mut publish).await);
+    drop(publish);
+    let mut states = client.state_changes();
+    drop(client);
+
+    let request = frame(&mut ws).await;
+    assert_eq!(request["type"], "publish");
+    assert_eq!(request["payload"], 42);
+    within(states.wait_for(|state| *state == ConnectionState::Closed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_last_handle_during_reconnect_drains_a_queued_publish() {
+    let listener = listener().await;
+    let (client, mut ws) = connected(builder(&listener), &listener).await;
+    disconnect(&mut ws, 1012).await;
+    let (stream, _) = within(listener.accept()).await.unwrap();
+    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    assert!(is_pending(&mut publish).await);
+    drop(publish);
+    let mut states = client.state_changes();
+    drop(client);
+
+    let mut ws = within(tokio_tungstenite::accept_async(stream))
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut ws).await["type"], "auth");
+    let request = frame(&mut ws).await;
+    assert_eq!(request["type"], "publish");
+    assert_eq!(request["payload"], 42);
+    within(states.wait_for(|state| *state == ConnectionState::Closed))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

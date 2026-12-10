@@ -1386,13 +1386,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthy_queue_accepts_a_publish_on_its_first_poll() {
+    async fn healthy_queue_admits_calls_beyond_the_subscription_buffer_limit() {
         let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
         drive.set_state(ConnectionState::Ready);
+        fill_command_queue(&client).await;
+        let mut subscribe = std::pin::pin!(client.subscribe("chat", None));
+        assert!(is_pending(subscribe.as_mut()).await);
         let mut publish = Box::pin(client.publish("chat", None, json!(42)));
         assert!(is_pending(publish.as_mut()).await);
         drop(publish);
 
+        for _ in 0..1024 {
+            assert!(matches!(
+                drive.cmd_rx.try_recv(),
+                Ok(Command::Publish {
+                    payload: Value::Null,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            drive.cmd_rx.try_recv(),
+            Ok(Command::Subscribe { stream, .. }) if stream == "chat"
+        ));
         assert!(matches!(
             drive.cmd_rx.try_recv(),
             Ok(Command::Publish { payload, .. }) if payload == json!(42)
