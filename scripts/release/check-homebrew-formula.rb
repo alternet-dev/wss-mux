@@ -2,48 +2,46 @@
 
 NUMBER = /0|[1-9][0-9]*/
 TAG = /\Av(#{NUMBER})\.(#{NUMBER})\.(#{NUMBER})(-[0-9A-Za-z.-]+)?\z/
-RENDERED_URLS = [%w[macos source], %w[linux intel x86_64-unknown-linux-gnu],
-                 %w[linux arm aarch64-unknown-linux-gnu]].sort
 
-def formula_tag(path, rendered: false)
+# Recognize the renderer's non-URL statements, including the test's version read.
+FORMULA_LINES = [
+  "", "class WssMux < Formula", "end", "else", "def install", "if OS.mac?", "test do",
+  /\A#/, /\Aon_[a-z][a-z0-9_]* do\z/, /\Adesc "[^"\\#]*"\z/, /\Asha256 "[0-9a-fA-F]{64}"\z/,
+  'license any_of: ["MIT", "Apache-2.0"]', 'depends_on arch: :arm64', 'depends_on "rust" => :build',
+  'bin.install "wss-mux"', 'system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"',
+  'doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"',
+  'assert_match version.to_s, shell_output("#{bin}/wss-mux --version")'
+].freeze
+
+def formula_tag(path)
   error = "Cannot determine the current version in #{path}."
   abort error unless File.file?(path) && !File.symlink?(path)
 
   repo = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
   source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
-  target = /x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin/
-  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-(#{target})\.tar\.gz"\z}
+  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-[a-zA-Z0-9_.-]+\.tar\.gz"\z}
+  homepage = %r{\Ahomepage "#{repo}"\z}
 
-  platforms = {}
-  urls = []
   tags = []
   File.foreach(path) do |raw_line|
-    indent = raw_line[/\A[ \t]*/].length
-    line = raw_line.strip
-    case line
-    when /\Aon_(macos|linux|arm|intel) do\z/
-      platforms[indent] = Regexp.last_match(1)
-    when "end"
-      platforms.delete(indent)
+    case raw_line.strip
     when source, archive
       tags << Regexp.last_match(1)
-      urls << platforms.values + [Regexp.last_match(2) || "source"]
+    when homepage, *FORMULA_LINES
+      next
     else
-      # Ignore the generated test's version read, quoted text, and comments.
-      code = line.sub(/\Aassert_match version\.to_s, /, "").gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#.*/, "")
-      abort error if code.match?(/\b(?:url|version)\b/)
+      abort error
     end
   end
   tags.uniq!
   abort error unless tags.one? && TAG.match?(tags.first)
-  abort error if rendered && urls.sort != RENDERED_URLS
   tags.first
 end
 
 path = ARGV.fetch(0)
 tag = ENV.fetch("REF_NAME")
 if ARGV[1] == "--rendered"
-  abort "Expected #{path} to declare release #{tag}." unless formula_tag(path, rendered: true) == tag
+  abort "Expected #{path} to declare release #{tag}." unless formula_tag(path) == tag
   exit
 end
 

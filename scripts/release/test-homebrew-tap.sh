@@ -263,7 +263,7 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
-for override in 'version "2.0.0"' 'define_method(:version) { "2.0.0" }'; do
+for override in 'version "2.0.0"' 'define_method(:version) { "2.0.0" }' 'define_method("version") { "2.0.0" }'; do
   sed "/^  def install$/i\\
   $override
 " published-formula > tap/Formula/wss-mux.rb
@@ -323,26 +323,25 @@ if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes";
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
 
-# Exercise the publish workflow with syntactically valid formulas the guard must reject.
+# Exercise the render step with modified output from the fixture renderer.
 mv source/scripts/release/{render-homebrew-formula.sh,fixture-renderer.sh}
 cat > source/scripts/release/render-homebrew-formula.sh <<'RENDERER'
 set -euo pipefail
 bash "$(dirname "$0")/fixture-renderer.sh" "$@" | sed "$RENDER_EDIT"
 RENDERER
 
-expect_invalid_render() {
-  if RENDER_EDIT=$1 bash "$tmp/render.sh" > version-log 2>&1; then
-    echo "Expected the render step to reject $2" >&2
-    exit 1
-  fi
-  ruby -c "$tmp/wss-mux.rb" > /dev/null
-  grep -Fq "$3" version-log
-}
+if RENDER_EDIT='s/v1\.11\.0/v1.10.0/g' bash "$tmp/render.sh" > version-log 2>&1; then
+  echo 'Expected the render step to reject a formula with the wrong release tag' >&2
+  exit 1
+fi
+ruby -c "$tmp/wss-mux.rb" > /dev/null
+grep -Fq "Expected $tmp/wss-mux.rb to declare release v1.11.0." version-log
 
-expect_invalid_render 's/v1\.11\.0/v1.10.0/g' 'a formula with the wrong release tag' \
-  "Expected $tmp/wss-mux.rb to declare release v1.11.0."
-expect_invalid_render '/url .*aarch64-unknown-linux-gnu\.tar\.gz/d' 'a formula missing the ARM Linux URL' \
-  'Cannot determine the current version'
-expect_invalid_render 's/on_intel do/on_other do/;s/on_arm do/on_intel do/;s/on_other do/on_arm do/' \
-  'a formula with swapped Linux platform URLs' \
-  'Cannot determine the current version'
+# The render step validates the release tag across whatever targets the renderer emits.
+render_edit='/^    on_intel do$/,/^    end$/d; s/aarch64-unknown-linux-gnu\.tar\.gz/aarch64-unknown-linux-musl.tar.gz/'
+if ! RENDER_EDIT=$render_edit bash "$tmp/render.sh"; then
+  echo 'Expected the render step to accept matching release URLs after changing the target list' >&2
+  exit 1
+fi
+ruby -c "$tmp/wss-mux.rb" > /dev/null
+grep -Fq 'aarch64-unknown-linux-musl.tar.gz' "$tmp/wss-mux.rb"
