@@ -2,6 +2,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+use axum::extract::{ws::WebSocketUpgrade, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use axum::{routing::get, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::protocol::frame::{
@@ -31,6 +35,29 @@ async fn start(cfg: Config) -> (AppState, std::net::SocketAddr) {
     state.set_manifest(sample_manifest());
     let addr = spawn_server(state.clone()).await;
     (state, addr)
+}
+
+#[tokio::test]
+async fn embedded_axum_handler_keeps_the_public_signature_and_frame_limit() {
+    async fn stream(ws: WebSocketUpgrade, headers: HeaderMap, state: State<AppState>) -> Response {
+        wss_mux::server::ws::ws_handler(ws, headers, state).await
+    }
+
+    let mut cfg = test_config();
+    cfg.max_frame_bytes = FRAME_LIMIT;
+    let state = AppState::new(cfg);
+    let app = Router::new()
+        .route("/stream", get(stream))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut ws = connect_ws_cbor(addr).await;
+    ws.send(Message::Binary(padded_auth(FRAME_LIMIT + 1, true)))
+        .await
+        .unwrap();
+    assert_eq!(recv_close_code(&mut ws).await, 1009);
 }
 
 async fn auth(ws: &mut Ws) {

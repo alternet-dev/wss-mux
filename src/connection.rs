@@ -1,9 +1,11 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use futures_util::{task::AtomicWaker, Stream, StreamExt};
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{mpsc, Notify};
-use tokio_stream::Stream;
 
 use crate::envelope::{EventEnvelope, ServerFrame};
 
@@ -35,53 +37,61 @@ impl Outbound {
     }
 }
 
-/// Per-connection outbound sender, unified over a bounded queue and an
-/// unbounded one. A `queue_depth` of `0` (the explicit "unlimited"
-/// signal) builds the unbounded variant so a connection configured
-/// unlimited never sheds frames for depth.
+/// Non-blocking sender for a bounded or unlimited outbound queue.
 #[derive(Clone)]
 pub enum OutboundTx {
+    /// A caller-supplied Tokio sender for owned frames.
     Bounded(mpsc::Sender<Outbound>),
+    /// A caller-supplied Tokio sender for owned frames.
     Unbounded(mpsc::UnboundedSender<Outbound>),
-    Control {
-        tx: mpsc::Sender<Outbound>,
-        full: Arc<Notify>,
-    },
+    #[doc(hidden)]
+    Control(ControlOutboundTx),
     #[doc(hidden)]
     Shared(SharedOutboundTx),
 }
 
-/// Receiver half of [`OutboundTx`], drained by the writer task.
-pub enum OutboundRx<T = Outbound> {
-    Bounded(mpsc::Receiver<T>),
-    Unbounded(mpsc::UnboundedReceiver<T>),
+/// Receiver half of [`OutboundTx`].
+pub enum OutboundRx {
+    Bounded(mpsc::Receiver<Outbound>),
+    Unbounded(mpsc::UnboundedReceiver<Outbound>),
+    #[doc(hidden)]
+    Shared(SharedOutboundRx),
 }
 
-/// Why a non-blocking send failed. `Full` can only arise on a bounded
-/// channel; an unbounded channel only fails once the receiver is gone.
+/// Why a non-blocking send failed.
 #[derive(Debug)]
 pub enum SendError {
     Full,
     Closed,
 }
 
-/// Build the per-connection channel. `depth == 0` ⇒ unbounded (the
-/// explicit "unlimited" signal); otherwise a bounded channel of that
-/// capacity. (`mpsc::channel(0)` would panic, so the branch is
-/// load-bearing, not just an optimization.)
+/// Build a queue that shares event payloads until the receiver takes
+/// ownership of the frame. A depth of zero selects an unlimited queue.
 pub fn outbound_channel(depth: usize) -> (OutboundTx, OutboundRx) {
-    if depth == 0 {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (OutboundTx::Unbounded(tx), OutboundRx::Unbounded(rx))
-    } else {
-        let (tx, rx) = mpsc::channel(depth);
-        (OutboundTx::Bounded(tx), OutboundRx::Bounded(rx))
-    }
+    let (tx, rx) = event_channel(depth);
+    (tx, OutboundRx::Shared(SharedOutboundRx(rx)))
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ControlOutboundTx {
+    tx: mpsc::Sender<Outbound>,
+    full: Arc<Notify>,
 }
 
 pub(crate) fn control_channel(depth: usize, full: Arc<Notify>) -> (OutboundTx, OutboundRx) {
     let (tx, rx) = mpsc::channel(depth);
-    (OutboundTx::Control { tx, full }, OutboundRx::Bounded(rx))
+    (
+        OutboundTx::Control(ControlOutboundTx { tx, full }),
+        OutboundRx::Bounded(rx),
+    )
+}
+
+fn send_error<T>(error: TrySendError<T>) -> SendError {
+    match error {
+        TrySendError::Full(_) => SendError::Full,
+        TrySendError::Closed(_) => SendError::Closed,
+    }
 }
 
 impl OutboundTx {
@@ -89,46 +99,38 @@ impl OutboundTx {
         match (self, other) {
             (Self::Bounded(a), Self::Bounded(b)) => a.same_channel(b),
             (Self::Unbounded(a), Self::Unbounded(b)) => a.same_channel(b),
-            (Self::Control { tx: a, .. }, Self::Control { tx: b, .. }) => a.same_channel(b),
-            (
-                Self::Shared(SharedOutboundTx::Bounded(a)),
-                Self::Shared(SharedOutboundTx::Bounded(b)),
-            ) => a.same_channel(b),
-            (
-                Self::Shared(SharedOutboundTx::Unbounded(a)),
-                Self::Shared(SharedOutboundTx::Unbounded(b)),
-            ) => a.same_channel(b),
+            (Self::Control(a), Self::Control(b)) => a.tx.same_channel(&b.tx),
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(&a.retirement, &b.retirement),
             _ => false,
         }
     }
 
-    /// Non-blocking send. Never blocks the dispatcher; a bounded
-    /// channel at capacity returns `SendError::Full`.
+    /// Non-blocking send. A bounded channel at capacity returns
+    /// [`SendError::Full`].
     pub fn try_send(&self, item: Outbound) -> Result<(), SendError> {
-        let tx = match self {
-            Self::Bounded(tx) | Self::Control { tx, .. } => tx,
-            Self::Unbounded(tx) => return tx.send(item).map_err(|_| SendError::Closed),
-            Self::Shared(tx) => return tx.try_send(SubscriptionItem::Frame(item)),
-        };
-        tx.try_send(item).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => {
-                if let Self::Control { full, .. } = self {
-                    full.notify_one();
+        match self {
+            Self::Bounded(tx) => tx.try_send(item).map_err(send_error),
+            Self::Unbounded(tx) => tx.send(item).map_err(|_| SendError::Closed),
+            Self::Control(control) => control.tx.try_send(item).map_err(|error| {
+                if matches!(&error, TrySendError::Full(_)) {
+                    control.full.notify_one();
                 }
-                SendError::Full
-            }
-            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-        })
+                send_error(error)
+            }),
+            Self::Shared(tx) => tx.try_send(SubscriptionItem::Frame(item)),
+        }
     }
 
-    /// Remaining slots on a bounded channel; `None` when unbounded
-    /// (no meaningful depth — the connection is configured unlimited).
+    /// Remaining slots on a bounded channel. Unlimited channels return `None`.
     pub fn capacity(&self) -> Option<usize> {
         match self {
-            Self::Bounded(tx) | Self::Control { tx, .. } => Some(tx.capacity()),
+            Self::Bounded(tx) => Some(tx.capacity()),
             Self::Unbounded(_) => None,
-            Self::Shared(SharedOutboundTx::Bounded(tx)) => Some(tx.capacity()),
-            Self::Shared(SharedOutboundTx::Unbounded(_)) => None,
+            Self::Control(control) => Some(control.tx.capacity()),
+            Self::Shared(tx) => match &tx.queue {
+                QueueTx::Bounded(tx) => Some(tx.capacity()),
+                QueueTx::Unbounded(_) => None,
+            },
         }
     }
 
@@ -137,49 +139,55 @@ impl OutboundTx {
         id: &str,
         envelope: &Arc<EventEnvelope>,
     ) -> Result<(), SendError> {
+        let item = SubscriptionItem::Event {
+            id: id.to_owned(),
+            envelope: Arc::clone(envelope),
+        };
         match self {
-            Self::Shared(tx) => tx.try_send(SubscriptionItem::Event {
-                id: id.to_owned(),
-                envelope: Arc::clone(envelope),
-            }),
-            _ => self.try_send(Outbound::Frame(ServerFrame::Event {
-                id: id.to_owned(),
-                stream: envelope.stream.clone(),
-                key: envelope.key.clone(),
-                payload: envelope.payload.clone(),
-            })),
+            Self::Shared(tx) => tx.try_send(item),
+            // Callers can still supply a raw Tokio queue for owned frames.
+            _ => self.try_send(item.into_outbound()),
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Self::Shared(tx) = self {
+            tx.retirement.retired.store(true, Ordering::Release);
+            tx.retirement.waker.wake();
         }
     }
 }
 
-impl<T> OutboundRx<T> {
-    pub async fn recv(&mut self) -> Option<T> {
+impl OutboundRx {
+    pub async fn recv(&mut self) -> Option<Outbound> {
+        self.next().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<Outbound, TryRecvError> {
         match self {
-            Self::Bounded(rx) => rx.recv().await,
-            Self::Unbounded(rx) => rx.recv().await,
+            Self::Bounded(rx) => rx.try_recv(),
+            Self::Unbounded(rx) => rx.try_recv(),
+            Self::Shared(rx) => rx.0.try_recv().map(SubscriptionItem::into_outbound),
         }
     }
 }
 
-/// Lets the writer merge a dynamic set of per-subscription receivers
-/// in a `tokio_stream::StreamMap`. A receiver yields `None` (ending
-/// the stream, so `StreamMap` evicts it) once all its senders are
-/// dropped — which is exactly how unsubscribe / overflow / connection
-/// teardown remove a subscription from the writer.
-impl<T> Stream for OutboundRx<T> {
-    type Item = T;
+impl Stream for OutboundRx {
+    type Item = Outbound;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        // Both receivers are `Unpin`, so `get_mut` is sound.
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outbound>> {
         match self.get_mut() {
             Self::Bounded(rx) => rx.poll_recv(cx),
             Self::Unbounded(rx) => rx.poll_recv(cx),
+            Self::Shared(rx) => {
+                rx.0.poll_next_unpin(cx)
+                    .map(|item| item.map(SubscriptionItem::into_outbound))
+            }
         }
     }
 }
 
-#[doc(hidden)]
-pub enum SubscriptionItem {
+pub(crate) enum SubscriptionItem {
     Event {
         id: String,
         envelope: Arc<EventEnvelope>,
@@ -187,39 +195,122 @@ pub enum SubscriptionItem {
     Frame(Outbound),
 }
 
+impl SubscriptionItem {
+    fn into_outbound(self) -> Outbound {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Event { id, envelope } => {
+                let EventEnvelope {
+                    stream,
+                    key,
+                    payload,
+                } = Arc::try_unwrap(envelope).unwrap_or_else(|shared| (*shared).clone());
+                Outbound::Frame(ServerFrame::Event {
+                    id,
+                    stream,
+                    key,
+                    payload,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Retirement {
+    retired: AtomicBool,
+    waker: AtomicWaker,
+}
+
 #[doc(hidden)]
 #[derive(Clone)]
-pub enum SharedOutboundTx {
+pub struct SharedOutboundTx {
+    queue: QueueTx,
+    retirement: Arc<Retirement>,
+}
+
+#[derive(Clone)]
+enum QueueTx {
     Bounded(mpsc::Sender<SubscriptionItem>),
     Unbounded(mpsc::UnboundedSender<SubscriptionItem>),
 }
 
 impl SharedOutboundTx {
     fn try_send(&self, item: SubscriptionItem) -> Result<(), SendError> {
-        match self {
-            Self::Bounded(tx) => tx.try_send(item).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => SendError::Full,
-                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-            }),
-            Self::Unbounded(tx) => tx.send(item).map_err(|_| SendError::Closed),
+        if self.retirement.retired.load(Ordering::Acquire) {
+            return Err(SendError::Closed);
+        }
+        match &self.queue {
+            QueueTx::Bounded(tx) => tx.try_send(item).map_err(send_error),
+            QueueTx::Unbounded(tx) => tx.send(item).map_err(|_| SendError::Closed),
         }
     }
 }
 
-pub(crate) fn event_channel(depth: usize) -> (OutboundTx, OutboundRx<SubscriptionItem>) {
-    if depth == 0 {
+#[doc(hidden)]
+pub struct SharedOutboundRx(EventRx);
+
+pub(crate) struct EventRx {
+    queue: QueueRx,
+    retirement: Arc<Retirement>,
+}
+
+enum QueueRx {
+    Bounded(mpsc::Receiver<SubscriptionItem>),
+    Unbounded(mpsc::UnboundedReceiver<SubscriptionItem>),
+}
+
+impl EventRx {
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retirement.retired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<SubscriptionItem, TryRecvError> {
+        if self.is_retired() {
+            return Err(TryRecvError::Disconnected);
+        }
+        match &mut self.queue {
+            QueueRx::Bounded(rx) => rx.try_recv(),
+            QueueRx::Unbounded(rx) => rx.try_recv(),
+        }
+    }
+}
+
+impl Stream for EventRx {
+    type Item = SubscriptionItem;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.retirement.waker.register(cx.waker());
+        if this.is_retired() {
+            return Poll::Ready(None);
+        }
+        match &mut this.queue {
+            QueueRx::Bounded(rx) => rx.poll_recv(cx),
+            QueueRx::Unbounded(rx) => rx.poll_recv(cx),
+        }
+    }
+}
+
+pub(crate) fn event_channel(depth: usize) -> (OutboundTx, EventRx) {
+    let (tx, rx) = if depth == 0 {
         let (tx, rx) = mpsc::unbounded_channel();
-        (
-            OutboundTx::Shared(SharedOutboundTx::Unbounded(tx)),
-            OutboundRx::Unbounded(rx),
-        )
+        (QueueTx::Unbounded(tx), QueueRx::Unbounded(rx))
     } else {
         let (tx, rx) = mpsc::channel(depth);
-        (
-            OutboundTx::Shared(SharedOutboundTx::Bounded(tx)),
-            OutboundRx::Bounded(rx),
-        )
-    }
+        (QueueTx::Bounded(tx), QueueRx::Bounded(rx))
+    };
+    let retirement = Arc::new(Retirement::default());
+    (
+        OutboundTx::Shared(SharedOutboundTx {
+            queue: tx,
+            retirement: retirement.clone(),
+        }),
+        EventRx {
+            queue: rx,
+            retirement,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -237,7 +328,7 @@ mod tests {
     #[test]
     fn zero_depth_is_unbounded_and_never_full() {
         let (tx, _rx) = outbound_channel(0);
-        assert!(matches!(tx, OutboundTx::Unbounded(_)));
+        assert_eq!(tx.capacity(), None);
         // Far more than any bounded default, with nothing draining it.
         for _ in 0..10_000 {
             tx.try_send(frame())
@@ -247,7 +338,6 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_rx_is_a_stream_that_ends_when_senders_drop() {
-        use tokio_stream::StreamExt;
         let (tx, mut rx) = outbound_channel(4);
         tx.try_send(frame()).unwrap();
         assert!(matches!(rx.next().await, Some(Outbound::Frame(_))));
@@ -261,7 +351,7 @@ mod tests {
     #[tokio::test]
     async fn streammap_merges_per_sub_receivers_and_evicts_closed() {
         use std::collections::HashSet;
-        use tokio_stream::{StreamExt, StreamMap};
+        use tokio_stream::StreamMap;
 
         // The writer relies on exactly this: a dynamic set of per-sub
         // receivers merged fairly, with a sub auto-evicted when its
@@ -300,7 +390,7 @@ mod tests {
     #[test]
     fn nonzero_depth_is_bounded_and_fulls_at_capacity() {
         let (tx, _rx) = outbound_channel(2);
-        assert!(matches!(tx, OutboundTx::Bounded(_)));
+        assert_eq!(tx.capacity(), Some(2));
         tx.try_send(frame()).expect("1st fits");
         tx.try_send(frame()).expect("2nd fits");
         assert!(

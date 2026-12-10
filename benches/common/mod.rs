@@ -44,10 +44,7 @@ pub struct SubHandle(OutboundRx);
 
 impl SubHandle {
     pub fn drain(&mut self) {
-        match &mut self.0 {
-            OutboundRx::Bounded(rx) => while rx.try_recv().is_ok() {},
-            OutboundRx::Unbounded(rx) => while rx.try_recv().is_ok() {},
-        }
+        while self.0.try_recv().is_ok() {}
     }
 }
 

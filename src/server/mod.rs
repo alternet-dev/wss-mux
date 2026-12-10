@@ -4,7 +4,6 @@ pub mod relay;
 pub mod ws;
 
 use self::metrics::Metrics;
-use self::ws::SubscriptionReceivers;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,11 +17,11 @@ use axum::routing::{get, post};
 use axum::Router;
 use dashmap::DashMap;
 use jsonwebtoken::jwk::JwkSet;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
-use crate::connection::{event_channel, ConnId, Outbound, OutboundTx};
+use crate::connection::{event_channel, ConnId, EventRx, Outbound, OutboundTx};
 use crate::manifest::{Manifest, ManifestError};
 use crate::peers::PeerUrl;
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
@@ -37,12 +36,7 @@ pub struct AppState {
 struct Subscription {
     tx: OutboundTx,
     cap: usize,
-    managed: Option<ManagedSubscription>,
-}
-
-struct ManagedSubscription {
-    stream: String,
-    receivers: Option<Arc<SubscriptionReceivers>>,
+    stream: Option<String>,
 }
 
 pub(crate) struct MatchedSubscription {
@@ -75,6 +69,8 @@ struct Inner {
     // single writer (the refresher / tests via set_jwks). Empty until
     // the first successful fetch (OIDC disabled ⇒ stays empty, inert).
     jwks_tx: watch::Sender<Arc<JwkSet>>,
+    // Bound the amount of WebSocket verification submitted to the blocking pool.
+    ws_auth_slots: Arc<Semaphore>,
     registry: Registry,
     // Per-connection control channel: connection-level frames, typed
     // closes, and the keep-open `overflow` error (sent here because the
@@ -165,6 +161,9 @@ impl AppState {
                 handshake_verifier,
                 oidc_verifier,
                 jwks_tx,
+                ws_auth_slots: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism().map_or(1, |count| count.get()),
+                )),
                 registry: Registry::new(),
                 control: DashMap::new(),
                 sub_senders: DashMap::new(),
@@ -318,6 +317,19 @@ impl AppState {
     }
 
     /// The control sender for a connection, if it is still registered.
+    /// A WebSocket sender exposes the same send API as other channels.
+    /// Its raw queue and saturation signal are private to the connection.
+    ///
+    /// ```compile_fail
+    /// use wss_mux::{connection::OutboundTx, server::AppState};
+    ///
+    /// fn inspect_reply_queue(state: &AppState, conn_id: u64) {
+    ///     if let Some(OutboundTx::Control { tx, full }) = state.control_sender(conn_id) {
+    ///         drop(tx);
+    ///         full.notify_one();
+    ///     }
+    /// }
+    /// ```
     pub fn control_sender(&self, conn_id: ConnId) -> Option<OutboundTx> {
         self.inner.control.get(&conn_id).map(|e| e.clone())
     }
@@ -334,7 +346,7 @@ impl AppState {
                 Subscription {
                     tx,
                     cap,
-                    managed: None,
+                    stream: None,
                 },
             );
         }
@@ -353,7 +365,6 @@ impl AppState {
         binding: Binding,
         tx: OutboundTx,
         cap: usize,
-        receivers: Option<Arc<SubscriptionReceivers>>,
     ) {
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
@@ -363,10 +374,7 @@ impl AppState {
                 Subscription {
                     tx,
                     cap,
-                    managed: Some(ManagedSubscription {
-                        stream: stream.to_owned(),
-                        receivers,
-                    }),
+                    stream: Some(stream.to_owned()),
                 },
             );
             self.metrics().subscriptions_active.inc();
@@ -395,7 +403,7 @@ impl AppState {
 
     fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
         let subs = self.inner.sub_senders.get(&conn_id)?;
-        Some(subs.get(sub_id)?.managed.as_ref()?.stream.clone())
+        subs.get(sub_id)?.stream.clone()
     }
 
     pub(crate) fn live_subscriptions(&self, conn_id: ConnId) -> Vec<(String, String, usize)> {
@@ -403,28 +411,24 @@ impl AppState {
             return Vec::new();
         };
         subs.iter()
-            .filter_map(|(id, sub)| {
-                let managed = sub.managed.as_ref()?;
-                Some((id.clone(), managed.stream.clone(), sub.cap))
-            })
+            .filter_map(|(id, sub)| Some((id.clone(), sub.stream.clone()?, sub.cap)))
             .collect()
     }
 
-    pub(crate) fn resize_subscription(&self, conn_id: ConnId, sub_id: &str, cap: usize) {
-        let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
-            return;
-        };
-        let Some(sub) = subs.get_mut(sub_id) else {
-            return;
-        };
-        let Some(receivers) = sub.managed.as_ref().and_then(|sub| sub.receivers.as_ref()) else {
-            return;
-        };
+    pub(crate) fn resize_subscription(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        cap: usize,
+    ) -> Option<EventRx> {
+        let mut subs = self.inner.sub_senders.get_mut(&conn_id)?;
+        let sub = subs.get_mut(sub_id)?;
+        sub.stream.as_ref()?;
         let (tx, rx) = event_channel(cap);
-        // Replacing the receiver drops any events still queued there.
-        receivers.insert(sub_id.to_owned(), rx);
+        sub.tx.retire();
         sub.tx = tx;
         sub.cap = cap;
+        Some(rx)
     }
 
     /// Drop a subscription's sender. Server subscriptions also release
@@ -433,7 +437,7 @@ impl AppState {
         if let Some(stream) = self.subscription_stream(conn_id, sub_id) {
             self.discard_subscription(conn_id, sub_id, &stream, None, None);
         } else if let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) {
-            if subs.get(sub_id).is_some_and(|sub| sub.managed.is_none()) {
+            if subs.get(sub_id).is_some_and(|sub| sub.stream.is_none()) {
                 subs.remove(sub_id);
             }
         }
@@ -458,23 +462,24 @@ impl AppState {
             };
             if sender.is_some_and(|sender| !current.tx.same_channel(sender))
                 || current
-                    .managed
-                    .as_ref()
-                    .is_some_and(|sub| sub.stream != stream)
+                    .stream
+                    .as_deref()
+                    .is_some_and(|current| current != stream)
             {
                 return false;
             }
-            if let Some(managed) = subs.remove(sub_id).and_then(|sub| sub.managed) {
-                if let Some(receivers) = managed.receivers {
-                    receivers.remove(sub_id);
-                }
-                self.metrics().subscriptions_active.dec();
-            }
+            let removed = subs
+                .remove(sub_id)
+                .expect("subscription checked under the same guard");
             // Keep the overflow reply ordered before a new binding with this ID.
             if let Some(reply) = reply {
                 if let Some(control) = self.control_sender(conn_id) {
                     let _ = control.try_send(reply);
                 }
+            }
+            if removed.stream.is_some() {
+                removed.tx.retire();
+                self.metrics().subscriptions_active.dec();
             }
             true
         })
@@ -499,7 +504,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/events/batch", post(http::push_batch))
         .route("/events/:stream", get(http::sse_read))
         .route("/internal/relay", post(http::relay_receive))
-        .route("/stream", get(ws::ws_handler))
+        .route("/stream", get(ws::ws_route))
         .with_state(state)
 }
 

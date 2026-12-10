@@ -7,6 +7,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::ws::{
+    CloseFrame as AxumCloseFrame, Message as AxumMessage, WebSocket, WebSocketUpgrade,
+};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +17,8 @@ use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use tokio_stream::StreamMap;
 use tokio_tungstenite::tungstenite::error::CapacityError;
@@ -28,10 +32,11 @@ use tokio_tungstenite::WebSocketStream;
 use crate::auth::{audience_admits, AuthError, Claims};
 use crate::config::WS_REPLY_HEADROOM;
 use crate::connection::{
-    control_channel, event_channel, ConnId, Outbound, OutboundRx, OutboundTx, SubscriptionItem,
+    control_channel, event_channel, ConnId, EventRx, Outbound, OutboundRx, OutboundTx,
+    SubscriptionItem,
 };
 use crate::dispatcher::{dispatch, EventOrigin};
-use crate::envelope::{ClientFrame, ClientFrameKind, ClientMessage, EventEnvelope};
+use crate::envelope::{ClientFrame, ClientFrameKind, ClientMessage, EventEnvelope, ServerFrame};
 use crate::error::ProtocolError;
 use crate::manifest::Manifest;
 use crate::ratelimit::TokenBucket;
@@ -54,7 +59,126 @@ pub enum Codec {
     Cbor,
 }
 
-pub async fn ws_handler(State(state): State<AppState>, mut request: Request) -> Response {
+/// Handle an upgrade supplied by an Axum router.
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(codec) = negotiate_codec(&headers) else {
+        return missing_subprotocol();
+    };
+    let max = state.config().max_frame_bytes;
+    ws.protocols([SUBPROTOCOL_CBOR, SUBPROTOCOL])
+        .max_frame_size(max)
+        .max_message_size(max)
+        .on_upgrade(move |socket| async move {
+            let activity =
+                (!state.config().ping_interval.is_zero()).then(|| Mutex::new(Instant::now()));
+            let socket = AxumSocket {
+                socket,
+                activity: activity.as_ref(),
+            };
+            handle_socket(socket, state, codec, activity.as_ref()).await;
+        })
+}
+
+// Axum exposes complete messages. The built-in route also observes reads
+// while a fragmented message is being assembled.
+struct AxumSocket<'a> {
+    socket: WebSocket,
+    activity: Option<&'a Mutex<Instant>>,
+}
+
+impl Stream for AxumSocket<'_> {
+    type Item = Result<Message, WsError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.socket.poll_next_unpin(cx) {
+            Poll::Ready(Some(Ok(message))) => {
+                if let Some(last_read) = self.activity {
+                    *last_read.lock().unwrap() = Instant::now();
+                }
+                Poll::Ready(Some(Ok(from_axum_message(message))))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(axum_websocket_error(error)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Sink<Message> for AxumSocket<'_> {
+    type Error = WsError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        self.socket
+            .poll_ready_unpin(cx)
+            .map_err(axum_websocket_error)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), WsError> {
+        self.socket
+            .start_send_unpin(to_axum_message(message))
+            .map_err(axum_websocket_error)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        self.socket
+            .poll_flush_unpin(cx)
+            .map_err(axum_websocket_error)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        self.socket
+            .poll_close_unpin(cx)
+            .map_err(axum_websocket_error)
+    }
+}
+
+fn axum_websocket_error(error: axum::Error) -> WsError {
+    match error.into_inner().downcast::<WsError>() {
+        Ok(error) => *error,
+        Err(error) => WsError::Io(io::Error::other(error)),
+    }
+}
+
+fn from_axum_message(message: AxumMessage) -> Message {
+    match message {
+        AxumMessage::Text(text) => Message::Text(text),
+        AxumMessage::Binary(bytes) => Message::Binary(bytes),
+        AxumMessage::Ping(bytes) => Message::Ping(bytes),
+        AxumMessage::Pong(bytes) => Message::Pong(bytes),
+        AxumMessage::Close(frame) => Message::Close(frame.map(|frame| CloseFrame {
+            code: CloseCode::from(frame.code),
+            reason: frame.reason,
+        })),
+    }
+}
+
+fn to_axum_message(message: Message) -> AxumMessage {
+    match message {
+        Message::Text(text) => AxumMessage::Text(text),
+        Message::Binary(bytes) => AxumMessage::Binary(bytes),
+        Message::Ping(bytes) => AxumMessage::Ping(bytes),
+        Message::Pong(bytes) => AxumMessage::Pong(bytes),
+        Message::Close(frame) => AxumMessage::Close(frame.map(|frame| AxumCloseFrame {
+            code: frame.code.into(),
+            reason: frame.reason,
+        })),
+        Message::Frame(_) => unreachable!("the writer sends complete messages"),
+    }
+}
+
+fn missing_subprotocol() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        "subprotocol required: wss-mux or wss-mux.cbor",
+    )
+        .into_response()
+}
+
+pub(super) async fn ws_route(State(state): State<AppState>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -63,11 +187,7 @@ pub async fn ws_handler(State(state): State<AppState>, mut request: Request) -> 
         Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     };
     let Some(codec) = negotiate_codec(request.headers()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "subprotocol required: wss-mux or wss-mux.cbor",
-        )
-            .into_response();
+        return missing_subprotocol();
     };
     let Some(upgrade) = request
         .extensions_mut()
@@ -190,18 +310,31 @@ fn effective_cap(manifest: Option<&Manifest>, stream: &str, global: usize) -> us
 // Update the writer's live receivers in place so subscription churn
 // cannot build up a second queue of receiver registrations.
 #[derive(Default)]
-pub(crate) struct SubscriptionReceivers {
-    streams: Mutex<StreamMap<String, OutboundRx<SubscriptionItem>>>,
+struct SubscriptionReceivers {
+    streams: Mutex<StreamMap<String, EventRx>>,
     changed: Notify,
 }
 
 impl SubscriptionReceivers {
-    pub(super) fn insert(&self, id: String, rx: OutboundRx<SubscriptionItem>) {
-        self.streams.lock().unwrap().insert(id, rx);
+    fn insert(&self, id: String, rx: EventRx, limit: usize) {
+        let mut streams = self.streams.lock().unwrap();
+        if streams.len() >= limit {
+            // A writer stalled in a send has not polled away retired
+            // receivers. Reclaim those slots before admitting a new one.
+            let retired: Vec<_> = streams
+                .iter()
+                .filter(|(_, rx)| rx.is_retired())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in retired {
+                streams.remove(&id);
+            }
+        }
+        streams.insert(id, rx);
         self.changed.notify_one();
     }
 
-    pub(super) fn remove(&self, id: &str) {
+    fn remove(&self, id: &str) {
         self.streams.lock().unwrap().remove(id);
     }
 
@@ -220,6 +353,7 @@ impl SubscriptionReceivers {
 
 enum ReadEnd {
     Close(Outbound, Option<ConnectionLimit>),
+    AuthTimeout,
     PeerClose,
     Disconnected,
 }
@@ -228,24 +362,37 @@ impl ReadEnd {
     fn protocol_error(error: ProtocolError) -> Self {
         Self::Close(error.to_outbound(), None)
     }
-
-    fn auth_timeout() -> Self {
-        let close = ProtocolError::Unauthenticated { id: None }
-            .to_outbound_with_message("sign-in deadline exceeded");
-        Self::Close(close, Some(ConnectionLimit::AuthTimeout))
-    }
 }
 
 enum SocketEnd {
     Finished(Option<ConnectionLimit>),
+    AuthTimeout,
     PeerClose,
 }
 
 async fn handle_socket(
-    socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    socket: impl Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin,
     state: AppState,
     codec: Codec,
     activity: Option<&Mutex<Instant>>,
+) {
+    let auth_state = state.clone();
+    handle_socket_with_verifier(socket, state, codec, activity, move |token| {
+        match (auth_state.handshake_verifier(), auth_state.oidc_verifier()) {
+            (Some(v), _) => v.validate(&token),
+            (_, Some(o)) => o.validate(&token, &auth_state.jwks()),
+            (None, None) => Err(AuthError::Invalid("no token validator configured".into())),
+        }
+    })
+    .await;
+}
+
+async fn handle_socket_with_verifier(
+    socket: impl Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin,
+    state: AppState,
+    codec: Codec,
+    activity: Option<&Mutex<Instant>>,
+    validate: impl FnOnce(String) -> Result<Claims, AuthError> + Send + 'static,
 ) {
     let conn_id = state.next_conn_id();
     let cfg = state.config();
@@ -256,7 +403,7 @@ async fn handle_socket(
     state.metrics().connections_total.inc();
     state.metrics().connections_active.inc();
 
-    let receivers = Arc::new(SubscriptionReceivers::default());
+    let receivers = SubscriptionReceivers::default();
     let (mut sink, mut stream) = socket.split();
     let connection_limit = async {
         tokio::select! {
@@ -284,6 +431,7 @@ async fn handle_socket(
             },
             &receivers,
             codec,
+            validate,
         );
         let writer = writer_loop(
             &mut sink,
@@ -304,6 +452,7 @@ async fn handle_socket(
                         let _ = control_tx.try_send(close);
                         SocketEnd::Finished(writer.await.err().or(limit))
                     }
+                    ReadEnd::AuthTimeout => SocketEnd::AuthTimeout,
                     ReadEnd::PeerClose => SocketEnd::PeerClose,
                     ReadEnd::Disconnected => SocketEnd::Finished(None),
                 },
@@ -321,8 +470,26 @@ async fn handle_socket(
     let mut socket = sink
         .reunite(stream)
         .expect("socket halves came from the same split");
+    state.remove_connection(conn_id);
     let limit = match end {
         SocketEnd::Finished(limit) => limit,
+        SocketEnd::AuthTimeout => {
+            let Outbound::Close {
+                code,
+                reason,
+                frame,
+            } = (ProtocolError::Unauthenticated { id: None })
+                .to_outbound_with_message("sign-in deadline exceeded")
+            else {
+                unreachable!("unauthenticated ends the connection");
+            };
+            tokio::select! {
+                biased;
+                _ = &mut connection_limit => {}
+                _ = write_close(&mut socket, code, reason, frame, cfg.write_timeout, codec) => {}
+            }
+            Some(ConnectionLimit::AuthTimeout)
+        }
         SocketEnd::PeerClose => tokio::select! {
             biased;
             limit = &mut connection_limit => Some(limit),
@@ -337,7 +504,6 @@ async fn handle_socket(
         let _ = tokio::task::unconstrained(send).now_or_never();
     }
     drop(socket);
-    state.remove_connection(conn_id);
     if let Some(limit) = limit {
         state
             .metrics()
@@ -418,13 +584,7 @@ async fn writer_loop(
                 reason,
                 frame,
             } => {
-                if let Some(message) = frame.and_then(|frame| encode_frame(codec, &frame)) {
-                    if !write_message(writer, message, write_timeout).await? {
-                        return Ok(());
-                    }
-                }
-                write_message(writer, close_message(code, reason), write_timeout).await?;
-                return Ok(());
+                return write_close(writer, code, reason, frame, write_timeout, codec).await;
             }
         };
         if let Some(message) = message {
@@ -433,6 +593,23 @@ async fn writer_loop(
             }
         }
     }
+}
+
+async fn write_close(
+    writer: &mut (impl Sink<Message, Error = WsError> + Unpin),
+    code: u16,
+    reason: String,
+    frame: Option<ServerFrame>,
+    write_timeout: Duration,
+    codec: Codec,
+) -> Result<(), ConnectionLimit> {
+    if let Some(message) = frame.and_then(|frame| encode_frame(codec, &frame)) {
+        if !write_message(writer, message, write_timeout).await? {
+            return Ok(());
+        }
+    }
+    write_message(writer, close_message(code, reason), write_timeout).await?;
+    Ok(())
 }
 
 // The boolean distinguishes an open socket from a transport error.
@@ -492,11 +669,14 @@ fn reload_subscriptions(
     manifest: Option<&Manifest>,
     principals: &[String],
     revocations: &OutboundTx,
+    receivers: &SubscriptionReceivers,
 ) {
     for (id, stream, cap) in state.live_subscriptions(conn_id) {
         if let Some(reason) = revoke_reason(manifest, principals, &stream) {
             // Overflow may have already removed the binding and sent an error.
-            if state.discard_subscription(conn_id, &id, &stream, None, None) {
+            let revoked = state.discard_subscription(conn_id, &id, &stream, None, None);
+            receivers.remove(&id);
+            if revoked {
                 let error = match reason {
                     RevokeReason::UnknownStream => ProtocolError::UnknownStream { id },
                     RevokeReason::Unauthorized => ProtocolError::UnauthorizedSubscribe { id },
@@ -511,7 +691,9 @@ fn reload_subscriptions(
         } else {
             let new_cap = effective_cap(manifest, &stream, state.config().queue_depth);
             if new_cap != cap {
-                state.resize_subscription(conn_id, &id, new_cap);
+                if let Some(rx) = state.resize_subscription(conn_id, &id, new_cap) {
+                    receivers.insert(id, rx, state.config().max_subscriptions);
+                }
             }
         }
     }
@@ -522,11 +704,34 @@ enum SignInError {
     Token(AuthError),
 }
 
-fn authenticate_before_deadline(
-    validate: impl FnOnce() -> Result<Claims, AuthError>,
+async fn authenticate_before_deadline(
+    validate: impl FnOnce() -> Result<Claims, AuthError> + Send + 'static,
     deadline: Option<Instant>,
+    slots: &Arc<Semaphore>,
 ) -> Result<Claims, SignInError> {
-    let result = validate();
+    let validation = async {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore stays open");
+        let mut jobs = JoinSet::new();
+        jobs.spawn_blocking(move || {
+            let _permit = permit;
+            validate()
+        });
+        jobs.join_next()
+            .await
+            .expect("one verification job was submitted")
+            .unwrap_or_else(|error| Err(AuthError::Invalid(error.to_string())))
+    };
+    let result = if let Some(deadline) = deadline {
+        time::timeout_at(deadline, validation)
+            .await
+            .map_err(|_| SignInError::Deadline)?
+    } else {
+        validation.await
+    };
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(SignInError::Deadline);
     }
@@ -543,13 +748,15 @@ async fn reader_loop(
     conn_id: ConnId,
     state: &AppState,
     replies: Replies<'_>,
-    receivers: &Arc<SubscriptionReceivers>,
+    receivers: &SubscriptionReceivers,
     codec: Codec,
+    validate: impl FnOnce(String) -> Result<Claims, AuthError> + Send + 'static,
 ) -> ReadEnd {
     let mut signed_in: Option<Claims> = None;
     // Per-connection inbound limiter. `rate == 0` disables it entirely.
     let cfg = state.config();
     let auth_deadline = (!cfg.auth_timeout.is_zero()).then(|| Instant::now() + cfg.auth_timeout);
+    let mut validate = Some(validate);
     let mut rate_limiter = (cfg.inbound_rate_per_sec > 0).then(|| {
         TokenBucket::new(
             cfg.inbound_burst,
@@ -566,7 +773,7 @@ async fn reader_loop(
         let msg = tokio::select! {
             biased;
             _ = async { time::sleep_until(auth_deadline.unwrap()).await }, if signed_in.is_none() && auth_deadline.is_some() => {
-                break ReadEnd::auth_timeout();
+                break ReadEnd::AuthTimeout;
             }
             res = manifest_rx.changed(), if manifest_active => {
                 if res.is_err() {
@@ -581,6 +788,7 @@ async fn reader_loop(
                         snapshot.as_deref(),
                         &claims.principals,
                         replies.revocations,
+                        receivers,
                     );
                 }
                 continue;
@@ -657,18 +865,19 @@ async fn reader_loop(
 
         match (frame, signed_in.as_ref()) {
             (ClientFrame::Auth { token }, None) => {
-                // Issuer XOR handshake — exactly one verifier is set.
-                let validate = || match (state.handshake_verifier(), state.oidc_verifier()) {
-                    (Some(v), _) => v.validate(&token),
-                    (_, Some(o)) => o.validate(&token, &state.jwks()),
-                    (None, None) => Err(AuthError::Invalid("no token validator configured".into())),
-                };
-                match authenticate_before_deadline(validate, auth_deadline) {
+                let validate = validate.take().expect("first sign-in attempt");
+                match authenticate_before_deadline(
+                    move || validate(token),
+                    auth_deadline,
+                    &state.inner.ws_auth_slots,
+                )
+                .await
+                {
                     Ok(claims) => {
                         let claims = signed_in.insert(claims);
                         tracing::debug!(conn_id, sub = %claims.sub, "authenticated");
                     }
-                    Err(SignInError::Deadline) => break ReadEnd::auth_timeout(),
+                    Err(SignInError::Deadline) => break ReadEnd::AuthTimeout,
                     Err(SignInError::Token(err)) => {
                         break ReadEnd::protocol_error(match err {
                             AuthError::Expired => ProtocolError::ExpiredToken,
@@ -717,7 +926,7 @@ async fn reader_loop(
                     state.config().queue_depth,
                 );
                 let (sub_tx, sub_rx) = event_channel(cap);
-                receivers.insert(id.clone(), sub_rx);
+                receivers.insert(id.clone(), sub_rx, cfg.max_subscriptions);
                 state.register_event_sender(
                     &stream,
                     Binding {
@@ -727,11 +936,11 @@ async fn reader_loop(
                     },
                     sub_tx,
                     cap,
-                    Some(receivers.clone()),
                 );
             }
             (ClientFrame::Unsubscribe { id }, Some(_)) => {
                 state.remove_sub_sender(conn_id, &id);
+                receivers.remove(&id);
             }
             // WS publish shares the dispatch path with HTTP `POST /events`:
             // stream lookup + payload-cap check, then `dispatch` to the
@@ -829,13 +1038,25 @@ async fn reader_loop(
 mod tests {
     use super::*;
     use crate::config::{Config, HandshakeKeyConfig};
-    use crate::envelope::ServerFrame;
     use jsonwebtoken::{encode, EncodingKey, Header};
     use std::collections::HashSet;
     use std::path::Path;
 
     async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
         poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    async fn drive_until(connection: Pin<&mut impl Future<Output = ()>>, ready: impl Fn() -> bool) {
+        let wait = async {
+            while !ready() {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = connection => panic!("connection closed before reaching the expected state"),
+            result = time::timeout(Duration::from_secs(2), wait) => result.unwrap(),
+        }
     }
 
     fn config() -> Config {
@@ -972,7 +1193,10 @@ mod tests {
                 .send(encode_frame(Codec::Json, &subscribe).unwrap())
                 .await
                 .unwrap();
-            assert!(poll_once(connection.as_mut()).await.is_pending());
+            drive_until(connection.as_mut(), || {
+                state.registry().binding_count("events") == n + 1
+            })
+            .await;
         }
         assert_eq!(state.registry().binding_count("events"), max_subscriptions);
 
@@ -985,8 +1209,10 @@ mod tests {
             ordinary.try_send(padded_reply()).unwrap();
         }
         state.set_manifest(manifest("remaining"));
-        assert!(poll_once(connection.as_mut()).await.is_pending());
-        assert_eq!(state.registry().binding_count("events"), 0);
+        drive_until(connection.as_mut(), || {
+            state.registry().binding_count("events") == 0
+        })
+        .await;
         assert_eq!(ordinary.capacity(), Some(0));
 
         let read_replies = async {
@@ -1021,41 +1247,76 @@ mod tests {
             .send(encode_frame(Codec::Json, &subscribe).unwrap())
             .await
             .unwrap();
-        assert!(poll_once(connection.as_mut()).await.is_pending());
-        assert_eq!(state.registry().binding_count("remaining"), 1);
+        drive_until(connection.as_mut(), || {
+            state.registry().binding_count("remaining") == 1
+        })
+        .await;
     }
 
-    #[test]
-    fn sign_in_must_finish_before_the_deadline() {
-        let state = AppState::new(config());
-        let token = test_token();
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let result = authenticate_before_deadline(
-            || {
-                assert!(
-                    Instant::now() < deadline,
-                    "verification started after the deadline"
-                );
-                let claims = state
-                    .handshake_verifier()
-                    .unwrap()
-                    .validate(&token)
-                    .unwrap();
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                Ok(claims)
+    #[tokio::test]
+    async fn sign_in_must_finish_before_the_deadline() {
+        let mut cfg = config();
+        cfg.auth_timeout = Duration::from_millis(500);
+        cfg.ping_interval = Duration::ZERO;
+        let state = AppState::new(cfg);
+        let auth_state = state.clone();
+        let (server, client) = tokio::io::duplex(512);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (started, verification_started) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+
+        client
+            .send(
+                encode_frame(
+                    Codec::Json,
+                    &ClientFrame::Auth {
+                        token: test_token(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let connection = tokio::spawn(handle_socket_with_verifier(
+            server,
+            state.clone(),
+            Codec::Json,
+            None,
+            move |token| {
+                let claims = auth_state.handshake_verifier().unwrap().validate(&token);
+                started.send(()).unwrap();
+                let _ = wait_for_release.recv();
+                claims
             },
-            Some(deadline),
-        );
-
-        assert!(matches!(result, Err(SignInError::Deadline)));
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            verification_started.await.unwrap();
+            let message = client.next().await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ServerFrame>(message.to_text().unwrap()).unwrap(),
+                ServerFrame::Error { code, .. } if code == "unauthenticated"
+            ));
+            let Some(Ok(Message::Close(Some(close)))) = client.next().await else {
+                panic!("expected close while verification was still running");
+            };
+            assert_eq!(u16::from(close.code), 4401);
+            connection.await.unwrap();
+            assert_eq!(state.metrics().connections_active.get(), 0);
+            assert!(state.metrics().encode().contains("limit=\"auth_timeout\""));
+        })
+        .await
+        .expect("the sign-in deadline waited for verification to finish");
+        release.send(()).unwrap();
     }
 
     #[test]
-    fn reload_resize_cannot_restore_a_retired_subscription() {
+    fn retiring_a_subscription_does_not_wait_for_the_writer_map() {
         let state = AppState::new(config());
-        let receivers = Arc::new(SubscriptionReceivers::default());
+        let receivers = SubscriptionReceivers::default();
         let (tx, rx) = event_channel(1);
-        receivers.insert("s".into(), rx);
+        receivers.insert("s".into(), rx, 1);
         state.register_event_sender(
             "events",
             Binding {
@@ -1065,7 +1326,52 @@ mod tests {
             },
             tx,
             1,
-            Some(receivers.clone()),
+        );
+        let writer_map = receivers.streams.lock().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        let dispatch_state = state.clone();
+        let dispatch = std::thread::spawn(move || {
+            let push = || {
+                dispatch(
+                    &dispatch_state,
+                    EventEnvelope {
+                        stream: "events".into(),
+                        key: None,
+                        payload: serde_json::Value::Null,
+                    },
+                    EventOrigin::Producer,
+                )
+            };
+            assert_eq!(push().delivered, 1);
+            done.send(push().dropped_full).unwrap();
+        });
+        let result = result.recv_timeout(Duration::from_secs(1));
+        drop(writer_map);
+        dispatch.join().unwrap();
+        assert_eq!(result.expect("retirement waited for the writer map"), 1);
+        assert_eq!(state.metrics().subscriptions_active.get(), 0);
+        let (_next_tx, next_rx) = event_channel(1);
+        receivers.insert("next".into(), next_rx, 1);
+        let streams = receivers.streams.lock().unwrap();
+        assert_eq!(streams.len(), 1, "receiver slots must remain bounded");
+        assert!(streams.contains_key("next"));
+    }
+
+    #[tokio::test]
+    async fn reload_resize_cannot_restore_a_retired_subscription() {
+        let state = AppState::new(config());
+        let receivers = SubscriptionReceivers::default();
+        let (tx, rx) = event_channel(1);
+        receivers.insert("s".into(), rx, 1);
+        state.register_event_sender(
+            "events",
+            Binding {
+                conn_id: 1,
+                sub_id: "s".into(),
+                key: None,
+            },
+            tx,
+            1,
         );
 
         // Dispatch retires the subscription after reload sees it live.
@@ -1082,8 +1388,11 @@ mod tests {
             );
         }
         assert_eq!(state.registry().binding_count("events"), 0);
-        state.resize_subscription(1, "s", 2);
+        assert!(state.resize_subscription(1, "s", 2).is_none());
         assert!(state.sub_sender(1, "s").is_none());
+        let next = receivers.next();
+        tokio::pin!(next);
+        assert!(poll_once(next.as_mut()).await.is_pending());
         assert!(receivers.streams.lock().unwrap().is_empty());
     }
 }

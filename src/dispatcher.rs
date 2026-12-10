@@ -184,10 +184,7 @@ mod tests {
     impl OutboundRxHandle {
         fn try_drain(&mut self) -> Vec<Outbound> {
             let mut out = Vec::new();
-            while let Ok(v) = match &mut self.0 {
-                crate::connection::OutboundRx::Bounded(r) => r.try_recv(),
-                crate::connection::OutboundRx::Unbounded(r) => r.try_recv(),
-            } {
+            while let Ok(v) = self.0.try_recv() {
                 out.push(v);
             }
             out
@@ -255,8 +252,8 @@ mod tests {
         assert_eq!(id, "s1");
     }
 
-    #[tokio::test]
-    async fn websocket_fanout_shares_the_event_payload() {
+    #[test]
+    fn websocket_fanout_shares_the_event_payload() {
         let state = AppState::new(test_config(8));
         let subscribe = |conn, id: &str| {
             let (tx, rx) = event_channel(8);
@@ -269,7 +266,6 @@ mod tests {
                 },
                 tx,
                 8,
-                None,
             );
             rx
         };
@@ -285,13 +281,39 @@ mod tests {
             EventOrigin::Producer,
         );
         assert_eq!(stats.delivered, 2);
-        let Some(SubscriptionItem::Event { envelope: a, .. }) = a.recv().await else {
+        let Ok(SubscriptionItem::Event { envelope: a, .. }) = a.try_recv() else {
             panic!("first subscriber did not receive an event");
         };
-        let Some(SubscriptionItem::Event { envelope: b, .. }) = b.recv().await else {
+        let Ok(SubscriptionItem::Event { envelope: b, .. }) = b.try_recv() else {
             panic!("second subscriber did not receive an event");
         };
         assert!(Arc::ptr_eq(&a, &b), "fanout copied the envelope");
+    }
+
+    #[test]
+    fn library_fanout_retains_the_original_payload_until_consumed() {
+        let state = AppState::new(test_config(8));
+        let mut a = subscribe(&state, 1, "a", "events", 8);
+        let mut b = subscribe(&state, 2, "b", "events", 0);
+        let payload = serde_json::Value::String("shared event payload".into());
+        let original = payload.as_str().unwrap().as_ptr();
+        let stats = dispatch(
+            &state,
+            EventEnvelope {
+                stream: "events".into(),
+                key: None,
+                payload,
+            },
+            EventOrigin::Producer,
+        );
+        assert_eq!(stats.delivered, 2);
+        assert_eq!(a.try_drain().len(), 1);
+        let received = b.try_drain();
+        let [Outbound::Frame(ServerFrame::Event { id, payload, .. })] = received.as_slice() else {
+            panic!("expected one library event");
+        };
+        assert_eq!(id, "b");
+        assert_eq!(payload.as_str().unwrap().as_ptr(), original);
     }
 
     #[test]
@@ -308,7 +330,6 @@ mod tests {
                 },
                 tx,
                 8,
-                None,
             );
             rx
         };

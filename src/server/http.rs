@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::auth::{audience_admits, AuthError};
 use crate::config::Config;
 use crate::connection::{
-    event_channel, outbound_channel, ConnId, Outbound, OutboundRx, SubscriptionItem,
+    event_channel, outbound_channel, ConnId, EventRx, Outbound, OutboundRx, SubscriptionItem,
 };
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{EnvelopePaths, EventEnvelope, ServerFrame};
@@ -358,7 +358,6 @@ pub async fn sse_read(
         },
         sub_tx,
         cap,
-        None,
     );
 
     let sub = SseSubscription {
@@ -428,7 +427,7 @@ fn authenticate_read(
 pub struct SseSubscription {
     state: AppState,
     conn_id: ConnId,
-    sub_rx: OutboundRx<SubscriptionItem>,
+    sub_rx: EventRx,
     ctl_rx: OutboundRx,
     /// Set after emitting the final overflow event so the next poll
     /// returns `None` and the response stream ends.
@@ -444,9 +443,9 @@ impl Stream for SseSubscription {
             return Poll::Ready(None);
         }
 
-        // Control gets priority: an overflow on the control channel
-        // means this subscription has been dropped by the dispatcher;
-        // we want the SSE consumer to see *why* before the stream ends.
+        // Sample the event queue first so observing its retirement also
+        // observes the overflow reply published before retirement.
+        let event = Pin::new(&mut me.sub_rx).poll_next(cx);
         match Pin::new(&mut me.ctl_rx).poll_next(cx) {
             Poll::Ready(Some(Outbound::Frame(ServerFrame::Error { code, .. })))
                 if code == "overflow" =>
@@ -461,7 +460,7 @@ impl Stream for SseSubscription {
             Poll::Pending => {}
         }
 
-        match Pin::new(&mut me.sub_rx).poll_next(cx) {
+        match event {
             Poll::Ready(Some(SubscriptionItem::Event { envelope, .. })) => {
                 // SSE has one subscription per response and uses an empty id.
                 let json = serde_json::to_string(&envelope.frame("")).unwrap_or_default();

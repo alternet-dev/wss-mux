@@ -80,8 +80,11 @@ up the set of subscriptions matching the event's `stream` (and `key`,
 if narrowed) in the registry. Each subscription has its own bounded
 channel (sized at subscribe time from the stream's effective
 `queue_depth`). The dispatcher sends a reference to the shared event
-envelope over each server subscription's channel. A full channel
-overflows that subscription alone.
+envelope over each server subscription channel and each channel built
+with `outbound_channel`. WebSocket and SSE writers serialize directly
+from the envelope. Rust library receivers materialize an owned frame
+when they hand the event to the caller. A full channel overflows that
+subscription alone.
 
 The dispatcher does not block on slow consumers. A subscription that
 cannot reserve a slot has overflowed and is dropped on its own — the
@@ -115,8 +118,9 @@ Accepts WebSocket connections at `/stream`. For each connection:
   carries manifest revocations. A second carries closes, ordinary
   replies, and other keep-open errors.
 - The writer prioritizes control replies and uses a
-  `tokio_stream::StreamMap` to merge event queues fairly. The reader
-  updates the receiver set directly when subscriptions change.
+  `tokio_stream::StreamMap` to merge event queues fairly. The reader and
+  writer keep the receiver set inside the connection, and the
+  dispatcher signals retirement through the subscription's channel.
 
 When a subscription exceeds its send-queue depth, the server sends an
 `error` frame with `code: overflow` (carrying that subscription's
@@ -173,14 +177,17 @@ on it keep working, and the client may re-subscribe.
 - One Tokio task per WebSocket connection polls the reader and writer
   concurrently. A terminal socket error or connection limit cancels
   pending I/O and releases the connection's subscriptions.
+- WebSocket token verification runs on Tokio's blocking pool, with at
+  most one submitted job per available CPU. Time waiting for a worker
+  counts toward the sign-in deadline, and a connection can close while
+  its verifier is still running.
 - One shared `Arc<Registry>` (using a concurrent map like `DashMap`).
 - One `watch`-held `Arc<Manifest>` — immutable between `SIGHUP` reloads;
   a reload swaps the `Arc` atomically.
 - HTTP and WebSocket share the listen port (the HTTP server upgrades
   on the WebSocket path).
 
-No locks are held across awaits. No background tasks beyond the
-per-connection ones and any optional metric pushers.
+No locks are held across awaits.
 
 ## Memory bounds
 
