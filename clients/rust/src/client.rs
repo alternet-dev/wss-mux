@@ -291,6 +291,8 @@ impl ClientBuilder {
             url,
             get_token,
             reconnect: self.reconnect,
+            #[cfg(test)]
+            retry_backoff_sample: None,
             publish_settle: self.publish_settle,
             options: self.options,
             commands: inner.commands.clone(),
@@ -402,12 +404,14 @@ impl WssMuxClient {
     /// `publish` audience on the server; otherwise the call rejects
     /// with [`WssMuxError::Protocol`] (`unauthorized_publish`).
     ///
-    /// The server acknowledges publishes by absence. A matching error
-    /// frame received within the settle window rejects the publish with
-    /// the corresponding `Protocol` error. The publish succeeds when the
-    /// window elapses without a matching error. Once the drive takes the
-    /// publish from the queue to write it, a failed write or a disconnect
-    /// before settlement rejects it with [`WssMuxError::ConnectionClosed`].
+    /// The server acknowledges publishes by absence. The publish succeeds
+    /// after the settle window elapses if no matching error has been processed.
+    /// Readable replies have priority within a read burst, so a matching error
+    /// processed after the deadline and before settlement still rejects the
+    /// publish with the corresponding [`WssMuxError::Protocol`] error.
+    /// Once the drive takes the publish from the queue to write it, a failed
+    /// write or a disconnect before settlement rejects it with
+    /// [`WssMuxError::ConnectionClosed`].
     ///
     /// While the client stays open, a queued publish waits for a connection
     /// during an outage even if its caller stops waiting. [`Self::close`]
@@ -679,6 +683,8 @@ struct Drive {
     url: String,
     get_token: BoxedTokenSource,
     reconnect: ReconnectOptions,
+    #[cfg(test)]
+    retry_backoff_sample: Option<u64>,
     publish_settle: Duration,
     options: ClientOptions,
     commands: Arc<CommandQueue>,
@@ -1069,7 +1075,10 @@ impl Drive {
                         return None;
                     }
                     if sub.retries < MAX_SUBSCRIBE_RETRIES {
-                        let delay = backoff(sub.retries, &self.reconnect);
+                        let sample = random_backoff_sample();
+                        #[cfg(test)]
+                        let sample = self.retry_backoff_sample.unwrap_or(sample);
+                        let delay = backoff_at(sub.retries, &self.reconnect, sample);
                         sub.retries += 1;
                         let deadline = time::sleep(delay).deadline();
                         sub.retry_at = Some(deadline);
@@ -1335,8 +1344,12 @@ fn encode_frame(frame: &ClientFrame) -> Result<Message, WssMuxError> {
 }
 
 fn backoff(attempt: u32, opts: &ReconnectOptions) -> Duration {
+    backoff_at(attempt, opts, random_backoff_sample())
+}
+
+fn random_backoff_sample() -> u64 {
     // RandomState supplies a fresh keyed hash for each draw.
-    backoff_at(attempt, opts, RandomState::new().hash_one(0u8))
+    RandomState::new().hash_one(0u8)
 }
 
 fn backoff_at(attempt: u32, opts: &ReconnectOptions, sample: u64) -> Duration {
@@ -1463,6 +1476,136 @@ mod tests {
         })))
         .await
         .unwrap();
+    }
+
+    const TEST_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+    fn retry_test_drive() -> (WssMuxClient, Drive) {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.reconnect.initial_backoff = TEST_RETRY_DELAY;
+        drive.reconnect.max_backoff = TEST_RETRY_DELAY;
+        drive.retry_backoff_sample = Some(u64::MAX);
+        (client, drive)
+    }
+
+    async fn retry_test_frame(
+        ws: &mut WebSocketStream<DuplexStream>,
+        run: Pin<&mut impl Future>,
+    ) -> Value {
+        time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                frame = json_frame(ws) => frame,
+                _ = run => panic!("connection ended before the expected frame"),
+            }
+        })
+        .await
+        .expect("expected a subscription request")
+    }
+
+    async fn retry_test_subscribe(
+        client: &WssMuxClient,
+        ws: &mut WebSocketStream<DuplexStream>,
+        mut run: Pin<&mut impl Future>,
+    ) -> Subscription {
+        let mut subscribe = std::pin::pin!(client.subscribe("chat", Some("key")));
+        assert!(is_pending(subscribe.as_mut()).await);
+        let request = retry_test_frame(ws, run.as_mut()).await;
+        assert!(is_pending(run).await);
+        let sub = time::timeout(Duration::from_secs(2), subscribe)
+            .await
+            .expect("subscribe completed")
+            .unwrap();
+        assert_eq!(request["id"], sub.id());
+        sub
+    }
+
+    async fn throttle_subscription(ws: &mut WebSocketStream<DuplexStream>, sub: &Subscription) {
+        ws.send(Message::Text(
+            json!({
+                "type": "error", "code": "rate_limited", "id": sub.id(), "message": "try again",
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn throttled_subscription_waits_for_backoff_on_each_retry() {
+        let (client, mut drive) = retry_test_drive();
+        let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+        let sub = retry_test_subscribe(&client, &mut ws, run.as_mut()).await;
+        for _ in 0..MAX_SUBSCRIBE_RETRIES {
+            let sent_at = Instant::now();
+            throttle_subscription(&mut ws, &sub).await;
+            let request = retry_test_frame(&mut ws, run.as_mut()).await;
+            assert_eq!(request["type"], "subscribe");
+            assert_eq!(request["id"], sub.id());
+            assert!(
+                sent_at.elapsed() >= TEST_RETRY_DELAY,
+                "retry skipped backoff"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_throttled_subscription_cancels_its_pending_retry() {
+        let (client, mut drive) = retry_test_drive();
+        let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+        let sub = retry_test_subscribe(&client, &mut ws, run.as_mut()).await;
+        throttle_subscription(&mut ws, &sub).await;
+        assert!(is_pending(run.as_mut()).await);
+        assert!(ws.next().now_or_never().is_none(), "retry still pending");
+
+        let id = sub.id().to_owned();
+        drop(sub);
+        assert_eq!(
+            retry_test_frame(&mut ws, run.as_mut()).await,
+            json!({"type": "unsubscribe", "id": id})
+        );
+        let unexpected = time::timeout(TEST_RETRY_DELAY, async {
+            tokio::select! {
+                frame = ws.next() => frame,
+                _ = run => panic!("connection ended after unsubscribe"),
+            }
+        })
+        .await;
+        assert!(unexpected.is_err(), "unexpected frame: {unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn replay_cancels_the_previous_connections_pending_retry() {
+        let (client, mut drive) = retry_test_drive();
+        let sub = {
+            let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+            let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+            let sub = retry_test_subscribe(&client, &mut ws, run.as_mut()).await;
+            throttle_subscription(&mut ws, &sub).await;
+            assert!(is_pending(run.as_mut()).await);
+            assert!(ws.next().now_or_never().is_none(), "retry still pending");
+            peer_close(&mut ws).await;
+            assert!(matches!(
+                time::timeout(Duration::from_secs(2), run).await,
+                Ok(Err(WssMuxError::ConnectionClosed { code: 1012, .. }))
+            ));
+            sub
+        };
+
+        let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, true));
+        let replay = retry_test_frame(&mut ws, run.as_mut()).await;
+        assert_eq!(replay["type"], "subscribe");
+        assert_eq!(replay["id"], sub.id());
+        let sent_at = Instant::now();
+        throttle_subscription(&mut ws, &sub).await;
+        let retry = retry_test_frame(&mut ws, run.as_mut()).await;
+        assert_eq!(retry, replay);
+        assert!(
+            sent_at.elapsed() >= TEST_RETRY_DELAY,
+            "retry used the old timer"
+        );
     }
 
     #[tokio::test]

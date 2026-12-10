@@ -97,10 +97,11 @@ peer fanout. The connection's principals must intersect the stream's
 `publish` audience on the server; otherwise the call rejects with
 `WssMuxError::Protocol { code: ErrorCode::UnauthorizedPublish, .. }`.
 
-The server acknowledges publishes by absence. The publish returns `Ok(())`
-when the settle window (`publish_settle`, default 250 ms) elapses without a
-matching error frame. A matching error frame received within the window
-rejects the publish with the corresponding `Protocol` error.
+The server acknowledges publishes by absence. After the settle window
+(`publish_settle`, default 250 ms) elapses, the publish returns `Ok(())` if
+no matching error has been processed. Readable replies have priority within
+a read burst, so a matching error processed after the deadline and before
+settlement still rejects the publish with the corresponding `Protocol` error.
 
 While the client stays open, a queued publish waits for the next connection
 during an outage even if its caller stops waiting. An explicit `close()`

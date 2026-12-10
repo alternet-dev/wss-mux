@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
@@ -66,13 +67,16 @@ async fn connected(builder: ClientBuilder, listener: &TcpListener) -> (WssMuxCli
 }
 
 async fn frame(ws: &mut Socket) -> Value {
-    loop {
-        match within(ws.next()).await.unwrap().unwrap() {
-            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
-            Message::Ping(_) => within(ws.flush()).await.unwrap(),
-            other => panic!("expected a JSON frame, got {other:?}"),
+    within(async {
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(_) => ws.flush().await.unwrap(),
+                other => panic!("expected a JSON frame, got {other:?}"),
+            }
         }
-    }
+    })
+    .await
 }
 
 async fn send(ws: &mut Socket, frame: Value) {
@@ -167,69 +171,6 @@ async fn permanently_throttled_subscription_ends_after_eight_retries() {
     } if message == "try again" && id.as_deref() == Some(sub.id())));
     assert!(within(sub.recv()).await.is_none());
     assert!(timeout(Duration::from_millis(60), ws.next()).await.is_err());
-}
-
-fn retry_backoff() -> ReconnectOptions {
-    ReconnectOptions {
-        initial_backoff: Duration::from_millis(150),
-        max_backoff: Duration::from_millis(150),
-        ..reconnect(None)
-    }
-}
-
-#[tokio::test]
-async fn dropping_a_throttled_subscription_cancels_its_retry() {
-    let listener = listener().await;
-    let builder = builder(&listener).reconnect(retry_backoff());
-    let (client, mut ws) = connected(builder, &listener).await;
-    let sub = subscribed(&client, &mut ws, "chat").await;
-    let mut barrier = subscribed(&client, &mut ws, "barrier").await;
-    throttle(&mut ws, &sub).await;
-    event(&mut ws, &barrier, "barrier", 1).await;
-    assert_eq!(next_payload(&mut barrier).await, 1);
-    let id = sub.id().to_owned();
-    drop(sub);
-
-    // A retry may already have been sent before the drop reaches the drive task.
-    loop {
-        let request = frame(&mut ws).await;
-        assert_eq!(request["id"], id);
-        if request["type"] == "unsubscribe" {
-            break;
-        }
-        assert_eq!(request["type"], "subscribe");
-    }
-    assert!(timeout(retry_backoff().max_backoff, ws.next())
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn replay_cancels_the_previous_connections_pending_retry() {
-    let listener = listener().await;
-    let builder = builder(&listener).reconnect(retry_backoff());
-    let (client, mut ws) = connected(builder, &listener).await;
-    let mut sub = subscribed(&client, &mut ws, "chat").await;
-    // Deliver the throttle and close together, before the retry timer can fire.
-    ws.feed(Message::Text(
-        json!({
-            "type": "error", "code": "rate_limited", "id": sub.id(), "message": "try again",
-        })
-        .to_string(),
-    ))
-    .await
-    .unwrap();
-    disconnect(&mut ws, 1012).await;
-
-    let mut ws = accept(&listener).await;
-    let replay = frame(&mut ws).await;
-    assert_eq!(replay["type"], "subscribe");
-    assert_eq!(replay["id"], sub.id());
-    event(&mut ws, &sub, "chat", 42).await;
-    assert_eq!(next_payload(&mut sub).await, 42);
-    assert!(timeout(retry_backoff().max_backoff, ws.next())
-        .await
-        .is_err());
 }
 
 #[tokio::test]
@@ -441,18 +382,30 @@ async fn dropping_the_last_handle_interrupts_reconnect_backoff() {
 
 #[tokio::test]
 async fn close_cancels_a_stalled_token_refresh() {
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
     let listener = listener().await;
     let entered = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
     let builder = builder(&listener).get_token({
         let entered = entered.clone();
+        let dropped = dropped.clone();
         let mut first = true;
         move || {
             let entered = entered.clone();
+            let dropped = dropped.clone();
             let initial = std::mem::take(&mut first);
             async move {
                 if initial {
                     return Ok("test-token".into());
                 }
+                let _guard = NotifyOnDrop(dropped);
                 entered.notify_one();
                 pending().await
             }
@@ -461,7 +414,11 @@ async fn close_cancels_a_stalled_token_refresh() {
     let (client, mut ws) = connected(builder, &listener).await;
     disconnect(&mut ws, 4401).await;
     within(entered.notified()).await;
-    within(client.clone().close()).await.unwrap();
+    within(async {
+        client.clone().close().await.unwrap();
+        dropped.notified().await;
+    })
+    .await;
     assert_eq!(client.state(), ConnectionState::Closed);
 }
 
@@ -470,8 +427,20 @@ async fn close_cancels_a_stalled_connect() {
     let listener = listener().await;
     let (client, mut ws) = connected(builder(&listener), &listener).await;
     disconnect(&mut ws, 1012).await;
-    let _stalled = within(listener.accept()).await.unwrap();
-    within(client.clone().close()).await.unwrap();
+    let (mut stalled, _) = within(listener.accept()).await.unwrap();
+    let mut request_start = [0; 4];
+    within(stalled.read_exact(&mut request_start))
+        .await
+        .unwrap();
+    assert_eq!(&request_start, b"GET ");
+    within(async {
+        client.clone().close().await.unwrap();
+        // Drain the rest of the upgrade request and wait for TCP EOF.
+        tokio::io::copy(&mut stalled, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    })
+    .await;
     assert_eq!(client.state(), ConnectionState::Closed);
 }
 
@@ -581,7 +550,10 @@ async fn an_outage_keeps_queued_publishes_and_removes_dropped_subscribes() {
     assert_eq!(request["type"], "publish");
     assert_eq!(request["payload"], 1);
     let _sub = subscribed(&client, &mut ws, "kept").await;
-    let (result, request) = tokio::join!(client.publish("kept", None, json!(2)), frame(&mut ws));
+    let (result, request) = tokio::join!(
+        within(client.publish("kept", None, json!(2))),
+        frame(&mut ws)
+    );
     result.unwrap();
     assert_eq!(request["stream"], "kept");
     assert_eq!(request["payload"], 2);
@@ -590,7 +562,7 @@ async fn an_outage_keeps_queued_publishes_and_removes_dropped_subscribes() {
 #[tokio::test]
 async fn an_idle_connection_that_answers_pings_stays_ready() {
     let listener = listener().await;
-    let builder = builder(&listener).ping_interval(Duration::from_millis(40));
+    let builder = builder(&listener).ping_interval(Duration::from_millis(150));
     let (client, mut ws) = connected(builder, &listener).await;
     let states = client.state_changes();
     for _ in 0..4 {
