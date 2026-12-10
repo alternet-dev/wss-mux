@@ -510,55 +510,58 @@ async fn reconnect_replays_and_releases_calls_without_a_pong() {
 }
 
 #[tokio::test]
-async fn a_queued_publish_is_sent_after_the_caller_stops_waiting() {
+async fn a_cancelled_queued_publish_is_removed_from_a_ready_client() {
     let listener = listener().await;
     let (client, mut ws) = connected(builder(&listener), &listener).await;
-    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    let mut publish = Box::pin(client.publish("chat", None, json!(1)));
     assert!(is_pending(&mut publish).await);
     drop(publish);
 
-    let request = frame(&mut ws).await;
+    let (result, request) = tokio::join!(client.publish("chat", None, json!(42)), frame(&mut ws));
+    result.unwrap();
     assert_eq!(request["type"], "publish");
     assert_eq!(request["payload"], 42);
 }
 
 #[tokio::test]
-async fn dropping_the_last_handle_drains_a_queued_publish() {
-    let listener = listener().await;
-    let (client, mut ws) = connected(builder(&listener), &listener).await;
-    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
-    assert!(is_pending(&mut publish).await);
-    drop(publish);
-    let mut states = client.state_changes();
-    drop(client);
-
-    let request = frame(&mut ws).await;
-    assert_eq!(request["type"], "publish");
-    assert_eq!(request["payload"], 42);
-    within(states.wait_for(|state| *state == ConnectionState::Closed))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn dropping_the_last_handle_during_reconnect_drains_a_queued_publish() {
+async fn cancelled_calls_during_reconnect_are_not_sent_on_recovery() {
     let listener = listener().await;
     let (client, mut ws) = connected(builder(&listener), &listener).await;
     disconnect(&mut ws, 1012).await;
     let (stream, _) = within(listener.accept()).await.unwrap();
-    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+
+    let mut publish = Box::pin(client.publish("cancelled", None, json!(1)));
+    let mut subscribe = Box::pin(client.subscribe("cancelled", None));
     assert!(is_pending(&mut publish).await);
+    assert!(is_pending(&mut subscribe).await);
     drop(publish);
-    let mut states = client.state_changes();
-    drop(client);
+    drop(subscribe);
 
     let mut ws = within(tokio_tungstenite::accept_async(stream))
         .await
         .unwrap();
     assert_eq!(frame(&mut ws).await["type"], "auth");
-    let request = frame(&mut ws).await;
-    assert_eq!(request["type"], "publish");
-    assert_eq!(request["payload"], 42);
+    let _sub = subscribed(&client, &mut ws, "kept").await;
+    let (result, request) = tokio::join!(client.publish("kept", None, json!(2)), frame(&mut ws));
+    result.unwrap();
+    assert_eq!(request["stream"], "kept");
+    assert_eq!(request["payload"], 2);
+}
+
+#[tokio::test]
+async fn dropping_the_last_handle_after_cancelling_keeps_the_queue_empty() {
+    let listener = listener().await;
+    let (client, mut ws) = connected(builder(&listener), &listener).await;
+    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+    assert!(is_pending(&mut publish).await);
+    drop(publish);
+    let mut states = client.state_changes();
+    drop(client);
+
+    assert!(matches!(
+        within(ws.next()).await,
+        Some(Ok(Message::Close(_)))
+    ));
     within(states.wait_for(|state| *state == ConnectionState::Closed))
         .await
         .unwrap();

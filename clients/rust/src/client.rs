@@ -14,7 +14,7 @@
 //! `ClientBuilder::build` starts the drive task and waits for it to open
 //! the initial WebSocket and write auth.
 
-use std::collections::{hash_map::RandomState, BTreeSet, HashMap};
+use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashMap};
 use std::future::{poll_fn, Future};
 use std::hash::BuildHasher;
 use std::pin::Pin;
@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::{Stream, StreamExt};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -128,6 +128,7 @@ impl Default for ClientOptions {
     }
 }
 
+const COMMAND_CAPACITY: usize = 1024;
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
 const MAX_READ_BURST: usize = 32;
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
@@ -281,14 +282,12 @@ impl ClientBuilder {
             return Err(WssMuxError::Usage("invalid ping interval".into()));
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(ConnectionState::Idle);
         let inner = Arc::new(ClientInner {
-            cmd_tx,
+            commands: Arc::new(CommandQueue::new()),
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
             state_rx,
-            terminal_error: Mutex::new(None),
         });
 
         let drive = Drive {
@@ -297,7 +296,7 @@ impl ClientBuilder {
             reconnect: self.reconnect,
             publish_settle: self.publish_settle,
             options: self.options,
-            cmd_rx,
+            commands: inner.commands.clone(),
             client: Arc::downgrade(&inner),
             subscription_dropped: inner.subscription_dropped.clone(),
             cached_token: None,
@@ -318,12 +317,16 @@ pub struct WssMuxClient {
 }
 
 struct ClientInner {
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    commands: Arc<CommandQueue>,
     shutdown: Arc<Notify>,
     subscription_dropped: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
-    // Serialize command admission with publishing the terminal error.
-    terminal_error: Mutex<Option<WssMuxError>>,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.commands.close(WssMuxError::Closed);
+    }
 }
 
 impl WssMuxClient {
@@ -364,19 +367,25 @@ impl WssMuxClient {
     ///
     /// Returns a [`Subscription`] whose `recv()` yields incoming events
     /// (or per-sub errors). Dropping the subscription unsubscribes on
-    /// the server side. During an outage, calls wait for a connection.
+    /// the server side. Calls wait for queue space and a connection.
+    /// Dropping a queued call removes it from the queue.
     pub async fn subscribe(
         &self,
         stream: impl Into<String>,
         key: Option<&str>,
     ) -> Result<Subscription, WssMuxError> {
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.send_command(Command::Subscribe {
-            stream: stream.into(),
-            key: key.map(str::to_owned),
-            resp: resp_tx,
-        })?;
-        resp_rx.await.map_err(|_| self.terminal_error())?
+        self.inner
+            .commands
+            .call(
+                Command::Subscribe {
+                    stream: stream.into(),
+                    key: key.map(str::to_owned),
+                    resp: resp_tx,
+                },
+                resp_rx,
+            )
+            .await
     }
 
     /// Emit an event on `stream`. Identical downstream semantics to
@@ -391,7 +400,9 @@ impl WssMuxClient {
     /// id. If an error arrives in the window the future rejects with
     /// the matching `Protocol` error. If the connection drops while
     /// pending, it rejects with [`WssMuxError::ConnectionClosed`].
-    /// Once queued, a publish is sent even if its caller stops waiting.
+    /// Calls wait for queue space and a connection. Dropping a queued
+    /// call removes it from the queue. A write already in progress may
+    /// still reach the server.
     pub async fn publish(
         &self,
         stream: impl Into<String>,
@@ -399,33 +410,18 @@ impl WssMuxClient {
         payload: Value,
     ) -> Result<(), WssMuxError> {
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.send_command(Command::Publish {
-            stream: stream.into(),
-            key: key.map(str::to_owned),
-            payload,
-            resp: resp_tx,
-        })?;
-        resp_rx.await.map_err(|_| self.terminal_error())?
-    }
-
-    fn send_command(&self, command: Command) -> Result<(), WssMuxError> {
-        let terminal_error = self.inner.terminal_error.lock().unwrap();
-        if terminal_error.is_some() {
-            return Err(WssMuxError::Closed);
-        }
         self.inner
-            .cmd_tx
-            .send(command)
-            .map_err(|_| WssMuxError::Closed)
-    }
-
-    fn terminal_error(&self) -> WssMuxError {
-        self.inner
-            .terminal_error
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(WssMuxError::Closed)
+            .commands
+            .call(
+                Command::Publish {
+                    stream: stream.into(),
+                    key: key.map(str::to_owned),
+                    payload,
+                    resp: resp_tx,
+                },
+                resp_rx,
+            )
+            .await
     }
 
     /// Graceful close. After this call no more operations are accepted.
@@ -507,6 +503,111 @@ enum Command {
     },
 }
 
+struct CommandQueue {
+    slots: Arc<Semaphore>,
+    ready: Notify,
+    state: Mutex<CommandQueueState>,
+}
+
+#[derive(Default)]
+struct CommandQueueState {
+    // Sequence IDs preserve admission order and allow cancellation by ID.
+    pending: BTreeMap<u64, (Command, OwnedSemaphorePermit)>,
+    next_id: u64,
+    terminal_error: Option<WssMuxError>,
+}
+
+impl CommandQueue {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(COMMAND_CAPACITY)),
+            ready: Notify::new(),
+            state: Mutex::new(CommandQueueState::default()),
+        }
+    }
+
+    async fn call<T>(
+        &self,
+        command: Command,
+        response: oneshot::Receiver<Result<T, WssMuxError>>,
+    ) -> Result<T, WssMuxError> {
+        if self.slots.is_closed() {
+            return Err(WssMuxError::Closed);
+        }
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| self.terminal_error())?;
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = &state.terminal_error {
+                return Err(error.clone());
+            }
+            let id = state.next_id;
+            state.next_id += 1;
+            state.pending.insert(id, (command, slot));
+            id
+        };
+        let _queued = QueuedCall { queue: self, id };
+        self.ready.notify_one();
+        response.await.map_err(|_| self.terminal_error())?
+    }
+
+    async fn recv(&self) -> Option<Command> {
+        loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some((_, (command, _slot))) = state.pending.pop_first() {
+                    return Some(command);
+                }
+                if state.terminal_error.is_some() {
+                    return None;
+                }
+            }
+            // The drive is the only receiver. A notification sent before
+            // it starts waiting is stored for its next poll.
+            self.ready.notified().await;
+        }
+    }
+
+    fn close(&self, error: WssMuxError) {
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal_error.is_some() {
+                return;
+            }
+            state.terminal_error = Some(error);
+            self.slots.close();
+            std::mem::take(&mut state.pending)
+        };
+        self.ready.notify_one();
+        drop(pending);
+    }
+
+    fn terminal_error(&self) -> WssMuxError {
+        self.state
+            .lock()
+            .unwrap()
+            .terminal_error
+            .clone()
+            .unwrap_or(WssMuxError::Closed)
+    }
+}
+
+struct QueuedCall<'a> {
+    queue: &'a CommandQueue,
+    id: u64,
+}
+
+impl Drop for QueuedCall<'_> {
+    fn drop(&mut self) {
+        let pending = self.queue.state.lock().unwrap().pending.remove(&self.id);
+        drop(pending);
+    }
+}
+
 struct ActiveSub {
     stream: String,
     key: Option<String>,
@@ -579,7 +680,7 @@ struct Drive {
     reconnect: ReconnectOptions,
     publish_settle: Duration,
     options: ClientOptions,
-    cmd_rx: mpsc::UnboundedReceiver<Command>,
+    commands: Arc<CommandQueue>,
     client: Weak<ClientInner>,
     subscription_dropped: Arc<Notify>,
     cached_token: Option<String>,
@@ -590,6 +691,12 @@ struct Drive {
     pending_pubs: HashMap<PublishId, PublishResponse>,
     next_pub_counter: u64,
     state_tx: watch::Sender<ConnectionState>,
+}
+
+impl Drop for Drive {
+    fn drop(&mut self) {
+        self.commands.close(WssMuxError::Closed);
+    }
 }
 
 type IdTimers = FuturesUnordered<Pin<Box<dyn Future<Output = String> + Send>>>;
@@ -617,8 +724,7 @@ impl Drive {
     {
         let mut connection = Some(initial);
         // Explicit close takes precedence over queued work and can cancel
-        // any async network operation. Dropping the last sender lets the
-        // receiver drain admitted commands before closing.
+        // any async network operation.
         let result = tokio::select! {
             biased;
             _ = shutdown.notified() => Ok(()),
@@ -626,10 +732,7 @@ impl Drive {
         };
 
         let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
-        if let Some(client) = self.client.upgrade() {
-            *client.terminal_error.lock().unwrap() = Some(error.clone());
-        }
-        self.cmd_rx.close();
+        self.commands.close(error.clone());
         if result.is_ok() {
             self.set_state(ConnectionState::Closing);
             if let Some(mut conn) = connection.take() {
@@ -647,8 +750,6 @@ impl Drive {
                 sub.end(error.clone());
             }
         }
-        // Queued callers get the terminal error when their reply senders drop.
-        drop(self.cmd_rx);
         self.state_tx.send_replace(ConnectionState::Closed);
     }
 
@@ -675,7 +776,7 @@ impl Drive {
             self.fail_pending_publishes(&error);
 
             loop {
-                if self.cmd_rx.is_closed() && self.cmd_rx.is_empty() {
+                if self.commands.slots.is_closed() {
                     return Ok(());
                 }
                 match error {
@@ -702,7 +803,7 @@ impl Drive {
                 self.set_state(ConnectionState::Reconnecting);
                 self.subs.retain(|_, sub| sub.is_live());
                 time::sleep(backoff(attempt, &self.reconnect)).await;
-                if self.cmd_rx.is_closed() && self.cmd_rx.is_empty() {
+                if self.commands.slots.is_closed() {
                     return Ok(());
                 }
                 attempt = attempt.saturating_add(1);
@@ -821,7 +922,7 @@ impl Drive {
                         outgoing = Some(sub.subscribe(id)?);
                     }
                 }
-                cmd = self.cmd_rx.recv(), if can_write && replays.is_empty() => match cmd {
+                cmd = self.commands.recv(), if can_write && replays.is_empty() => match cmd {
                     Some(Command::Subscribe { stream, key, resp }) if !resp.is_closed() => {
                         let id = format!("sub-{}", self.next_sub_counter);
                         self.next_sub_counter += 1;
@@ -1405,40 +1506,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthy_queue_admits_calls_beyond_the_subscription_buffer_limit() {
-        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
-        drive.set_state(ConnectionState::Ready);
-        queue_publishes(&client).await;
-        let mut subscribe = std::pin::pin!(client.subscribe("chat", None));
+    async fn queued_calls_wait_for_capacity_and_reuse_cancelled_slots() {
+        let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Reconnecting);
+        let mut publishes = fill_command_queue(&client).await;
+        let queued = || drive.commands.state.lock().unwrap().pending.len();
+        let mut subscribe = Box::pin(client.subscribe("chat", None));
         assert!(is_pending(subscribe.as_mut()).await);
-        let mut publish = Box::pin(client.publish("chat", None, json!(42)));
-        assert!(is_pending(publish.as_mut()).await);
-        drop(publish);
+        assert_eq!(queued(), COMMAND_CAPACITY);
 
-        for _ in 0..1024 {
+        let cancelled_index = COMMAND_CAPACITY / 2;
+        drop(publishes.remove(cancelled_index));
+        assert_eq!(queued(), COMMAND_CAPACITY - 1);
+        assert!(is_pending(subscribe.as_mut()).await);
+        assert_eq!(queued(), COMMAND_CAPACITY);
+        drop(subscribe);
+        assert_eq!(queued(), COMMAND_CAPACITY - 1);
+
+        for index in (0..COMMAND_CAPACITY).filter(|&index| index != cancelled_index) {
             assert!(matches!(
-                drive.cmd_rx.try_recv(),
-                Ok(Command::Publish {
-                    payload: Value::Null,
-                    ..
-                })
+                drive.commands.recv().await,
+                Some(Command::Publish { payload, .. }) if payload == json!(index)
             ));
         }
-        assert!(matches!(
-            drive.cmd_rx.try_recv(),
-            Ok(Command::Subscribe { stream, .. }) if stream == "chat"
-        ));
-        assert!(matches!(
-            drive.cmd_rx.try_recv(),
-            Ok(Command::Publish { payload, .. }) if payload == json!(42)
-        ));
     }
 
-    async fn queue_publishes(client: &WssMuxClient) {
-        for _ in 0..1024 {
-            let mut publish = std::pin::pin!(client.publish("chat", None, Value::Null));
+    async fn fill_command_queue(
+        client: &WssMuxClient,
+    ) -> Vec<Pin<Box<impl Future<Output = Result<(), WssMuxError>> + '_>>> {
+        let mut publishes = Vec::new();
+        for index in 0..COMMAND_CAPACITY {
+            let mut publish = Box::pin(client.publish("chat", None, json!(index)));
             assert!(is_pending(publish.as_mut()).await);
+            publishes.push(publish);
+            tokio::task::yield_now().await;
         }
+        publishes
     }
 
     #[tokio::test]
@@ -1447,10 +1550,10 @@ mod tests {
         let (conn, peer) = with_failed_writes(&listener).await;
         let (client, mut drive) = test_drive(listener.local_addr().unwrap());
         drive.reconnect.max_attempts = Some(0);
-        queue_publishes(&client).await;
         let mut subscribe = std::pin::pin!(client.subscribe("chat", None));
-        let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
         assert!(is_pending(subscribe.as_mut()).await);
+        let _queued = fill_command_queue(&client).await;
+        let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
         assert!(is_pending(publish.as_mut()).await);
 
         // The drive can dequeue at most one command before the connection fails.
@@ -1477,6 +1580,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (conn, _peer) = with_failed_writes(&listener).await;
         let (client, drive) = test_drive(listener.local_addr().unwrap());
+        let _queued = fill_command_queue(&client).await;
         let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
         assert!(is_pending(publish.as_mut()).await);
         let mut close = std::pin::pin!(client.clone().close());
@@ -1489,6 +1593,28 @@ mod tests {
             publish.now_or_never(),
             Some(Err(WssMuxError::Closed))
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_finishes_an_in_progress_publish_write() {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        let (mut conn, mut ws) = backpressured_socket(Duration::from_secs(30)).await;
+        let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
+        let payload = json!("a".repeat(1024));
+        let mut publish = Box::pin(client.publish("chat", None, payload.clone()));
+        assert!(is_pending(publish.as_mut()).await);
+        assert!(is_pending(run.as_mut()).await);
+        drop(publish);
+        drop(client);
+
+        let (result, request) = time::timeout(Duration::from_secs(2), async {
+            tokio::join!(run, json_frame(&mut ws))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(request["type"], "publish");
+        assert_eq!(request["payload"], payload);
     }
 
     #[tokio::test]

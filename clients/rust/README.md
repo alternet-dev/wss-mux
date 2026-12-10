@@ -83,8 +83,10 @@ waiting on that connection. Heartbeat timing starts after the auth write.
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
-all events on the stream. During an outage, the call waits for a
-connection and sends the subscription when one is available.
+all events on the stream. The client queues up to 1,024 subscribe and
+publish calls combined. Calls wait for space when the queue is full
+and for a connection during an outage. Dropping a queued call frees its
+slot immediately.
 
 ### `client.publish(stream, key, payload) -> ()`
 
@@ -98,10 +100,11 @@ Ack-by-absence: the server does not send a success frame. The returned
 future resolves once the configured publish settle window
 (`publish_settle`, default 250 ms) elapses without an error frame
 matching the publish's id. Error frames inside the window reject with
-the matching `Protocol` error. Calls made during an outage wait for
-the next connection. The SDK sends queued publishes even if their callers
-stop waiting and drop the last client handle. A failed write or a
-disconnect during the settle window rejects with `WssMuxError::ConnectionClosed`.
+the matching `Protocol` error. Publishes share the same queue and wait
+for the next connection during an outage. Dropping a queued publish
+removes it. A write already in progress may still reach the server. A
+failed write or a disconnect during the settle window rejects with
+`WssMuxError::ConnectionClosed`.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
 
