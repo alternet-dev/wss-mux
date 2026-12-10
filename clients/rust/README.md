@@ -80,10 +80,6 @@ Authentication is acknowledged by absence. The drive task writes auth
 and enters `Ready`, then replays subscriptions and processes calls
 waiting on that connection. Heartbeat timing starts after the auth write.
 
-Subscribe and publish share a queue of 1,024 commands per client.
-When it fills, calls wait for space. Dropping a call while it waits
-for space cancels it.
-
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
@@ -103,9 +99,9 @@ future resolves once the configured publish settle window
 (`publish_settle`, default 250 ms) elapses without an error frame
 matching the publish's id. Error frames inside the window reject with
 the matching `Protocol` error. Calls made during an outage wait for
-the next connection. The SDK sends a queued publish even if its caller
-stops waiting. A failed write or a disconnect during the
-settle window rejects with `WssMuxError::ConnectionClosed`.
+the next connection. The SDK sends queued publishes even if their callers
+stop waiting and drop the last client handle. A failed write or a
+disconnect during the settle window rejects with `WssMuxError::ConnectionClosed`.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
 
@@ -130,10 +126,10 @@ replay.
 
 ### `client.close() -> ()`
 
-Graceful shutdown. Interrupts an in-progress token request, connect,
-or backoff. Sends a best-effort close frame on an open socket and
-returns within two seconds. If the drive cannot confirm shutdown in
-time, the call returns a transport error.
+Graceful shutdown. Takes priority over queued calls and interrupts an
+in-progress token request, connect, or backoff. Sends a best-effort close
+frame on an open socket and returns within two seconds. If the drive
+cannot confirm shutdown in time, the call returns a transport error.
 
 ### `client.state() -> ConnectionState`
 

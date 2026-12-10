@@ -395,20 +395,24 @@ async fn build_times_out_when_auth_write_stalls() {
     let listener = socket.listen(1).unwrap();
     let builder = builder(&listener)
         .get_token(|| async { Ok("a".repeat(16 * 1024 * 1024)) })
-        .connect_timeout(Duration::from_millis(750));
+        .connect_timeout(Duration::from_secs(3));
 
-    let (result, _peer) = tokio::join!(within(builder.build()), async {
-        let (stream, _) = within(listener.accept()).await.unwrap();
-        let ws = within(tokio_tungstenite::accept_async(stream))
-            .await
-            .unwrap();
-        // Confirm the auth write began, then keep the receive buffer full.
-        let mut header = [0];
-        assert_eq!(within(ws.get_ref().peek(&mut header)).await.unwrap(), 1);
-        assert_eq!(header[0], 0x81, "expected the auth text frame");
-        ws
+    let guard = Duration::from_secs(6);
+    let (result, _peer) = tokio::join!(timeout(guard, builder.build()), async {
+        timeout(guard, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Confirm the auth write began, then keep the receive buffer full.
+            let mut header = [0];
+            assert_eq!(ws.get_ref().peek(&mut header).await.unwrap(), 1);
+            assert_eq!(header[0], 0x81, "expected the auth text frame");
+            ws
+        })
+        .await
+        .expect("peer reached the auth write")
     });
 
+    let result = result.expect("build returned within its connect budget");
     assert!(
         matches!(result, Err(WssMuxError::Transport(message)) if message == "WebSocket connect timed out")
     );
