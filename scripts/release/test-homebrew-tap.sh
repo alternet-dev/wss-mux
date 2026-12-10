@@ -290,11 +290,18 @@ expect_invalid_formula 'an inline URL outside the renderer format'
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
-# Descriptions, the generated version read, and indentation do not set a tag.
-sed -e 's/^  desc .*/  desc "Print version information and the release url"/' -e 's/^  /    /' \
+# Descriptions, indentation, and version reads do not set a tag.
+sed -e 's/^  desc .*/  desc "Print version information and the release url"/' \
+  -e '/^  test do$/a\
+    expected_version = version
+' \
+  -e 's/assert_match version\.to_s/assert_match expected_version.to_s/' -e 's/^  /    /' \
   published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
-(cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
+if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
+  echo 'Expected the version check to accept the legacy version assertion' >&2
+  exit 1
+fi
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
 # Recover from a release candidate already in the tap with the same base version.
@@ -337,11 +344,15 @@ fi
 ruby -c "$tmp/wss-mux.rb" > /dev/null
 grep -Fq "Expected $tmp/wss-mux.rb to declare release v1.11.0." version-log
 
-# The render step validates the release tag across whatever targets the renderer emits.
-render_edit='/^    on_intel do$/,/^    end$/d; s/aarch64-unknown-linux-gnu\.tar\.gz/aarch64-unknown-linux-musl.tar.gz/'
-if ! RENDER_EDIT=$render_edit bash "$tmp/render.sh"; then
-  echo 'Expected the render step to accept matching release URLs after changing the target list' >&2
-  exit 1
-fi
-ruby -c "$tmp/wss-mux.rb" > /dev/null
-grep -Fq 'aarch64-unknown-linux-musl.tar.gz' "$tmp/wss-mux.rb"
+expect_invalid_render() {
+  if RENDER_EDIT=$1 bash "$tmp/render.sh" > version-log 2>&1; then
+    echo "Expected the render step to reject $2" >&2
+    exit 1
+  fi
+  grep -Fxq "Cannot determine the current version in $tmp/wss-mux.rb." version-log
+}
+
+expect_invalid_render '/url .*aarch64-unknown-linux-gnu\.tar\.gz/d' 'a missing ARM Linux URL'
+expect_invalid_render 's/on_arm do/on_intel do/' 'an ARM Linux URL in an Intel block'
+expect_invalid_render '$d' 'a formula missing its final end'
+expect_invalid_render 's/on_linux do/on_linx do/' 'an unknown platform block'
