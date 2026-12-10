@@ -447,7 +447,7 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
     },
   });
   random.mock.mockImplementation(() => 1);
-  await subscribeAndOpen(client, sockets);
+  const id = await subscribeAndOpen(client, sockets);
 
   for (const [attempt, delay] of [100, 200, 250].entries()) {
     sockets[attempt].close(CLOSE_UNAUTHENTICATED);
@@ -467,8 +467,11 @@ test("refused tokens increase the retry delay limit and exhaust maxAttempts", as
   assert.equal(sockets.length, 4);
 
   await client.close();
-  assert.equal(client.subscriptionCount, 0);
+  assert.equal(client.subscriptionCount, 1);
   assert.deepEqual(closedCounts, [1]);
+
+  await client.unsubscribe(id);
+  assert.equal(client.subscriptionCount, 0);
 });
 
 for (const signal of ["an event", "five seconds open"]) {
