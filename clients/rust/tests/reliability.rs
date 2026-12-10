@@ -403,6 +403,39 @@ async fn close_interrupts_reconnect_backoff() {
 }
 
 #[tokio::test]
+async fn close_finishes_while_an_observer_holds_a_state_borrow() {
+    let listener = listener().await;
+    let (client, _ws) = connected(builder(&listener), &listener).await;
+    let mut changes = client.state_changes();
+    let observer = changes.clone();
+    let (borrowed_tx, borrowed_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _state = observer.borrow();
+        borrowed_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_millis(2250));
+    });
+    borrowed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let start = std::time::Instant::now();
+    let (first, second) = tokio::join!(client.clone().close(), client.close());
+    let elapsed = start.elapsed();
+    let released_on_request = release_tx.send(()).is_ok();
+    holder.join().unwrap();
+
+    assert!(elapsed < Duration::from_secs(2), "close took {elapsed:?}");
+    assert!(
+        released_on_request,
+        "observer released before close finished"
+    );
+    first.unwrap();
+    second.unwrap();
+    within(changes.wait_for(|current| *current == ConnectionState::Closed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn dropping_the_last_handle_interrupts_reconnect_backoff() {
     let listener = listener().await;
     let builder = builder(&listener).reconnect(ReconnectOptions {
@@ -541,7 +574,7 @@ async fn a_ready_client_sends_a_queued_publish_after_the_caller_stops_waiting() 
 }
 
 #[tokio::test]
-async fn cancelled_calls_during_reconnect_are_not_sent_on_recovery() {
+async fn an_outage_keeps_queued_publishes_and_removes_dropped_subscribes() {
     let listener = listener().await;
     let (client, mut ws) = connected(builder(&listener), &listener).await;
     disconnect(&mut ws, 1012).await;
@@ -558,6 +591,9 @@ async fn cancelled_calls_during_reconnect_are_not_sent_on_recovery() {
         .await
         .unwrap();
     assert_eq!(frame(&mut ws).await["type"], "auth");
+    let request = frame(&mut ws).await;
+    assert_eq!(request["type"], "publish");
+    assert_eq!(request["payload"], 1);
     let _sub = subscribed(&client, &mut ws, "kept").await;
     let (result, request) = tokio::join!(client.publish("kept", None, json!(2)), frame(&mut ws));
     result.unwrap();
@@ -648,5 +684,7 @@ async fn fresh_state_receiver_waits_for_the_next_transition() {
     assert!(is_pending(changes.changed()).await);
     within(client.close()).await.unwrap();
     within(changes.changed()).await.unwrap();
-    assert_eq!(*changes.borrow(), ConnectionState::Closed);
+    within(changes.wait_for(|state| *state == ConnectionState::Closed))
+        .await
+        .unwrap();
 }

@@ -98,17 +98,16 @@ peer fanout. The connection's principals must intersect the stream's
 `WssMuxError::Protocol { code: ErrorCode::UnauthorizedPublish, .. }`.
 
 The server acknowledges publishes by absence. A matching error frame
-processed before settlement rejects the publish with the corresponding
-`Protocol` error. The drive can return `Ok(())` once the settle window
-(`publish_settle`, default 250 ms) elapses. It gives a due settle timer a
-turn after 32 consecutive reads, even if more frames are buffered.
+received within the settle window rejects the publish with the corresponding
+`Protocol` error. Once the window (`publish_settle`, default 250 ms)
+elapses, the client checks readable frames before returning `Ok(())`.
+This can extend the wait while incoming frames are buffered.
 
-A queued publish waits for the next connection during an outage. If its
-caller stops waiting while the client is `Ready`, it stays queued for
-sending. If its caller stops waiting during an outage, it is removed from
-the queue. After the last client handle is dropped, the client sends
-queued publishes on its current connection and does not reconnect for the
-rest. A write already in progress may still reach the server.
+A queued publish waits for the next connection during an outage, even
+if its caller stops waiting. After the last client handle is dropped,
+the client sends queued publishes on its current connection and does not
+reconnect for the rest. A write already in progress may still reach the
+server.
 
 Once the SDK takes a publish from the queue to write it, a failed write
 or a disconnect before settlement rejects with
@@ -143,6 +142,7 @@ Graceful shutdown. Takes priority over queued calls and interrupts an
 in-progress token request, connect, or backoff. Sends a best-effort close
 frame on an open socket and returns within two seconds. If the drive
 cannot confirm shutdown in time, the call returns a transport error.
+State observers can receive the `Closed` notification after `close()` returns.
 
 ### `client.state() -> ConnectionState`
 
@@ -173,8 +173,7 @@ drive task crosses two phases between two polls (e.g. the brief
 sees only the later one. For "always Ready or not" UI logic the
 coalescing is the right behavior; for transition-stream logging
 where every step matters, sample more often or accept that the
-sequence you see may be a sparse subset of the true path. The
-sender itself emits every transition unconditionally.
+sequence you see may be a sparse subset of the true path.
 
 ## Error handling
 
