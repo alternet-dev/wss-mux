@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use wss_mux::peers::{PeerUrl, Scheme};
@@ -38,6 +38,34 @@ async fn fake_peer() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (addr, posts, events)
+}
+
+/// Delays the first chunk so concurrent chunk requests would let the
+/// second request arrive first. A sequential sender must retain input order.
+async fn ordered_peer() -> (SocketAddr, Arc<Mutex<Vec<u64>>>) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let observed = received.clone();
+    let app = axum::Router::new().route(
+        "/internal/relay",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let observed = observed.clone();
+            async move {
+                let batch: RelayBatch = ciborium::from_reader(body.as_ref()).expect("relay CBOR");
+                let number = batch.events[0].payload["n"].as_u64().expect("event number");
+                if number == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                observed.lock().expect("received lock").push(number);
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    (addr, received)
 }
 
 #[tokio::test]
@@ -104,4 +132,140 @@ async fn coalescing_off_is_one_post_per_push() {
         5,
         "coalescing off ⇒ one POST per push (byte-identical to pre-v0.5)"
     );
+}
+
+#[tokio::test]
+async fn coalesced_chunks_preserve_order_per_peer() {
+    let (peer_addr, received) = ordered_peer().await;
+    let mut cfg = test_config();
+    cfg.relay_coalesce_ms = 10;
+    cfg.relay_coalesce_max_events = 1;
+    let state = AppState::new(cfg);
+    state.set_manifest(sample_manifest());
+    state.set_peers(vec![peer(peer_addr)]);
+    spawn_relay_flusher(state.clone());
+
+    let addr = spawn_server(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/events/batch"))
+        .header("Authorization", format!("Bearer {PUSH_TOKEN}"))
+        .json(&serde_json::json!({
+            "events": [
+                {"stream": "chat_messages", "payload": {"n": 0}},
+                {"stream": "chat_messages", "payload": {"n": 1}}
+            ]
+        }))
+        .send()
+        .await
+        .expect("batch push");
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if received.lock().expect("received lock").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both chunks relayed");
+    assert_eq!(*received.lock().expect("received lock"), vec![0, 1]);
+}
+
+/// Hold the first peer's response open. A direct push must wait before
+/// visiting the second peer. A coalesced flush visits both peers for this
+/// chunk, then waits before advancing either peer to the next chunk.
+async fn check_fanout_order(coalesce_ms: u64) {
+    use tokio::sync::{mpsc, Notify};
+    use tokio::time::timeout;
+    use wss_mux::envelope::EventEnvelope;
+    use wss_mux::server::relay::spawn_relay;
+
+    let release = Arc::new(Notify::new());
+    let mut peers = Vec::new();
+    let mut arrivals = Vec::new();
+    for index in 0..2 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let release = release.clone();
+        let app = axum::Router::new().route(
+            "/internal/relay",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let (tx, release) = (tx.clone(), release.clone());
+                async move {
+                    let batch: RelayBatch = ciborium::from_reader(body.as_ref()).unwrap();
+                    let first = batch.events[0].payload.as_u64().unwrap();
+                    tx.send(first).unwrap();
+                    if index == 0 && first == 0 {
+                        release.notified().await;
+                    }
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peers.push(peer(listener.local_addr().unwrap()));
+        arrivals.push(rx);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+
+    let mut cfg = test_config();
+    cfg.relay_coalesce_ms = coalesce_ms;
+    cfg.relay_coalesce_max_events = 1;
+    cfg.peers.relay_timeout = Duration::from_secs(5);
+    let state = AppState::new(cfg);
+    state.set_manifest(sample_manifest());
+    state.set_peers(peers);
+    spawn_relay_flusher(state.clone());
+    spawn_relay(
+        &state,
+        RelayBatch {
+            events: (0..2)
+                .map(|n| EventEnvelope {
+                    stream: "chat_messages".into(),
+                    key: None,
+                    payload: n.into(),
+                })
+                .collect(),
+        },
+    );
+
+    let deadline = Duration::from_secs(2);
+    assert_eq!(
+        timeout(deadline, arrivals[0].recv()).await.unwrap(),
+        Some(0)
+    );
+    if coalesce_ms > 0 {
+        assert_eq!(
+            timeout(deadline, arrivals[1].recv()).await.unwrap(),
+            Some(0)
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(150), arrivals[1].recv())
+            .await
+            .is_err(),
+        "fanout advanced while the first peer's response was pending"
+    );
+    release.notify_one();
+    if coalesce_ms > 0 {
+        for mut rx in arrivals {
+            assert_eq!(timeout(deadline, rx.recv()).await.unwrap(), Some(1));
+        }
+    } else {
+        assert_eq!(
+            timeout(deadline, arrivals[1].recv()).await.unwrap(),
+            Some(0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_fanout_waits_for_each_peer() {
+    check_fanout_order(0).await;
+}
+
+#[tokio::test]
+async fn coalesced_fanout_finishes_one_chunk_before_advancing() {
+    check_fanout_order(10).await;
 }

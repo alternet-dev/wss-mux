@@ -568,6 +568,81 @@ streams:
   staleness is worse than a gap, set `0` where dropping is never
   acceptable and you accept the memory tradeoff.
 
+### Per-stream selective relay
+
+A multi-instance deployment normally relays every producer event to
+every discovered peer. A stream whose subscribers are sparse across the
+fleet can opt into aggregate peer-interest filtering:
+
+```yaml
+version: 1
+streams:
+  - stream: tenant_events
+    subscribe: [tenant:*]
+    selective_relay: true
+```
+
+Absent or `false` keeps unconditional broadcast. Do not enable this
+automatically: first measure a sustained high
+`wss_mux_relay_events_unwanted_total` / `wss_mux_relay_events_relayed_total`
+ratio in the aggregate fleet workload, then use a representative load test,
+application knowledge, or external per-stream telemetry to choose a stream.
+The built-in counters are unlabeled. A new subscription can miss events until
+a later interest refresh completes or the current advertisement expires. The
+worker starts the next round after the configured interval or a manifest
+change, whichever comes first once the current round has completed. A removed
+subscription can cause temporary extra relay traffic. Missing interest data
+fails open to broadcast.
+Selective filtering requires HTTPS peer URLs and a fleet-shared
+`WSS_MUX_PEER_INTEREST_AUTH_TOKEN` distinct from the push token, SSE read
+token, and HS256 signing key. Use a dedicated address per instance.
+An unset or blank token or an HTTPS hostname without a single resolved
+address leaves peers on broadcast. To serve advertisements from a Rust
+embedder, pass a loopback listener behind the local TLS terminator to
+`wss_mux::server::build_server`. It returns an Axum server that accepts your
+shutdown future through `with_graceful_shutdown`.
+
+Start the peer refresher and relay flusher before serving. The refresher
+manages membership and outbound interest requests. The flusher drains the
+outbound queue when coalescing is enabled and returns immediately otherwise.
+Keep the refresher handle in the serving scope so it stops when serving
+finishes or the serving task is canceled. If the same `AppState` keeps
+serving, cached advertisements expire after `state.config().peers.dns_refresh`
+plus `state.config().peers.relay_timeout` and delivery returns to broadcast.
+
+```rust
+{
+    let _refresher = wss_mux::server::relay::spawn_peer_refresher_on(state.clone(), &listener)?;
+    wss_mux::server::relay::spawn_relay_flusher(state.clone());
+    wss_mux::server::build_server(listener, state)?
+        .with_graceful_shutdown(shutdown_signal)
+        .await?;
+}
+```
+
+For a fixed fleet the worker immediately publishes configured peers after
+excluding IP literals that match the listener's address and port. With an
+interest token and a selective stream, it checks same-port HTTPS hostnames
+each round. If all of a hostname's resolved addresses point at the listener,
+it skips the interest request and uses ordinary relay for that peer. Other
+lookup results are reused for HTTPS interest requests. Ordinary relay uses
+the relay client's normal DNS resolution.
+
+If you manage membership yourself, publish the other instances' destinations
+for all streams with `state.set_peers(peers)`. Run
+`wss_mux::server::relay::refresh_peer_interests_on(&state, &listener).await?`
+after peer or manifest changes. Passing the listening socket lets both
+refresh paths check whether an IPv6 wildcard also accepts IPv4 connections.
+If only the bound address is available, use `spawn_peer_refresher` or
+`refresh_peer_interests`. Those functions preserve IPv4 peers when given
+an IPv6 wildcard address. While selective relay is enabled, repeat refresh
+after each `state.config().peers.dns_refresh` interval. Await each refresh
+before scheduling the next. The function returns immediately when
+`WSS_MUX_PEER_RELAY=off`, which also disables event relay when the embedder
+supplies membership.
+The complete selection and operations model is in
+[docs/operations.md](operations.md#selective-relay-opt-in).
+
 ## Client SDKs
 
 The repo ships two first-party clients that hide the wire protocol
@@ -672,8 +747,8 @@ producer still pushes each event **once**, to any single instance:
 that instance dispatches to its own subscribers and relays the event
 to its discovered peers, so clients on every instance see it. This is
 **peer-relay** — built in, no producer-side broadcast, no external
-infrastructure. The producer contract is identical to the
-single-instance case.
+infrastructure. Streams may opt into selective peer relay as described
+above; the producer contract is identical to the single-instance case.
 
 Running a fleet is therefore an operations concern, not an embedding
 one. [docs/operations.md](operations.md) covers it end to end:
