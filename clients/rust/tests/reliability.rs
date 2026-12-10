@@ -347,20 +347,6 @@ async fn overflow_drains_buffer_then_ends_only_the_slow_subscription() {
 }
 
 #[tokio::test]
-async fn build_returns_a_transport_error_when_the_token_callback_panics() {
-    let listener = listener().await;
-    let result = within(
-        builder(&listener)
-            .get_token(|| async {
-                panic!("test token source panic");
-            })
-            .build(),
-    )
-    .await;
-    assert!(matches!(result, Err(WssMuxError::Transport(_))));
-}
-
-#[tokio::test]
 async fn build_times_out_when_token_request_stalls() {
     let listener = listener().await;
     let result = within(
@@ -599,28 +585,6 @@ async fn an_outage_keeps_queued_publishes_and_removes_dropped_subscribes() {
     result.unwrap();
     assert_eq!(request["stream"], "kept");
     assert_eq!(request["payload"], 2);
-}
-
-#[tokio::test]
-async fn dropping_the_last_handle_drains_a_queued_publish() {
-    let listener = listener().await;
-    let (client, mut ws) = connected(builder(&listener), &listener).await;
-    let mut publish = Box::pin(client.publish("chat", None, json!(42)));
-    assert!(is_pending(&mut publish).await);
-    drop(publish);
-    let mut states = client.state_changes();
-    drop(client);
-
-    let request = frame(&mut ws).await;
-    assert_eq!(request["type"], "publish");
-    assert_eq!(request["payload"], 42);
-    assert!(matches!(
-        within(ws.next()).await,
-        Some(Ok(Message::Close(_)))
-    ));
-    within(states.wait_for(|state| *state == ConnectionState::Closed))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

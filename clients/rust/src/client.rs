@@ -127,7 +127,6 @@ impl Default for ClientOptions {
 
 const MAX_SUBSCRIBE_RETRIES: u32 = 8;
 const MAX_READ_BURST: usize = 32;
-const PUBLISH_DRAIN_LIMIT: Duration = Duration::from_millis(50);
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
 const PEER_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
@@ -405,18 +404,15 @@ impl WssMuxClient {
     ///
     /// The server acknowledges publishes by absence. A matching error
     /// frame received within the settle window rejects the publish with
-    /// the corresponding `Protocol` error. After the window elapses,
-    /// the drive checks readable frames for up to 50 more milliseconds
-    /// before settling. Once the drive takes the publish from the queue
-    /// to write it, a failed write or a disconnect before settlement
-    /// rejects it with
-    /// [`WssMuxError::ConnectionClosed`].
+    /// the corresponding `Protocol` error. The publish succeeds when the
+    /// window elapses without a matching error. Once the drive takes the
+    /// publish from the queue to write it, a failed write or a disconnect
+    /// before settlement rejects it with [`WssMuxError::ConnectionClosed`].
     ///
-    /// A queued publish waits for a connection during an outage, even
-    /// if its caller stops waiting. After the last handle is dropped, the
-    /// client sends queued publishes on its current connection and does
-    /// not reconnect for the rest. [`Self::close`] discards queued
-    /// publishes. A write already in progress may still reach the server.
+    /// While the client stays open, a queued publish waits for a connection
+    /// during an outage even if its caller stops waiting. [`Self::close`]
+    /// discards queued publishes. A write already in progress may still
+    /// reach the server.
     pub async fn publish(
         &self,
         stream: impl Into<String>,
@@ -1238,16 +1234,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 *read_burst = 0;
             }
             // All publishes have the same settle window, so the earliest
-            // deadline is at the front. Prefer readable replies until a
-            // read yields or continuous traffic uses up the drain time.
+            // deadline is at the front. Give replies priority within a read
+            // burst, then check for due publishes before reading again.
             if let Some((timer, _)) = settles.front_mut() {
-                let cutoff = if pause_reads {
-                    Instant::now().checked_sub(PUBLISH_DRAIN_LIMIT)
-                } else {
-                    timer.as_mut().poll(cx).is_ready().then(Instant::now)
-                };
-                if let Some(cutoff) = cutoff.filter(|cutoff| timer.deadline() <= *cutoff) {
-                    return Poll::Ready(SocketActivity::SettleThrough(cutoff));
+                if timer.deadline() <= Instant::now() || timer.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(SocketActivity::SettleThrough(Instant::now()));
                 }
             }
             let Some(outgoing) = outgoing else {
@@ -1573,7 +1564,7 @@ mod tests {
         let mut blocked = std::pin::pin!(client.publish("chat", None, payload));
         assert!(is_pending(blocked.as_mut()).await);
         assert!(is_pending(run.as_mut()).await);
-        for _ in 0..(MAX_READ_BURST * 4) {
+        for _ in 1..MAX_READ_BURST {
             ws.feed(Message::Pong(Vec::new())).await.unwrap();
         }
         ws.send(Message::Text(
@@ -2012,10 +2003,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readable_frames_give_writes_a_turn_and_keep_publishes_pending_until_they_drain() {
+    async fn readable_frames_give_writes_a_turn_before_peer_close() {
         let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
-        let settle = Duration::from_millis(10);
-        drive.publish_settle = settle;
+        drive.publish_settle = Duration::from_secs(60);
         let (mut conn, mut ws) = duplex_socket(4096, Duration::from_secs(30)).await;
         let mut run = std::pin::pin!(drive.run_one_connection(&mut conn, false));
         let mut publish = std::pin::pin!(client.publish("chat", None, json!(42)));
@@ -2029,7 +2019,6 @@ mod tests {
             ws.feed(Message::Pong(Vec::new())).await.unwrap();
         }
         peer_close(&mut ws).await;
-        time::sleep(settle).await;
 
         let error = time::timeout(Duration::from_secs(2), run)
             .await
