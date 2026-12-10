@@ -40,13 +40,15 @@ impl Outbound {
 /// signal) builds the unbounded variant so a connection configured
 /// unlimited never sheds frames for depth.
 #[derive(Clone)]
-pub enum OutboundTx<T = Outbound> {
-    Bounded(mpsc::Sender<T>),
-    Unbounded(mpsc::UnboundedSender<T>),
+pub enum OutboundTx {
+    Bounded(mpsc::Sender<Outbound>),
+    Unbounded(mpsc::UnboundedSender<Outbound>),
     Control {
-        tx: mpsc::Sender<T>,
+        tx: mpsc::Sender<Outbound>,
         full: Arc<Notify>,
     },
+    #[doc(hidden)]
+    Shared(SharedOutboundTx),
 }
 
 /// Receiver half of [`OutboundTx`], drained by the writer task.
@@ -68,10 +70,6 @@ pub enum SendError {
 /// capacity. (`mpsc::channel(0)` would panic, so the branch is
 /// load-bearing, not just an optimization.)
 pub fn outbound_channel(depth: usize) -> (OutboundTx, OutboundRx) {
-    channel(depth)
-}
-
-fn channel<T>(depth: usize) -> (OutboundTx<T>, OutboundRx<T>) {
     if depth == 0 {
         let (tx, rx) = mpsc::unbounded_channel();
         (OutboundTx::Unbounded(tx), OutboundRx::Unbounded(rx))
@@ -86,21 +84,31 @@ pub(crate) fn control_channel(depth: usize, full: Arc<Notify>) -> (OutboundTx, O
     (OutboundTx::Control { tx, full }, OutboundRx::Bounded(rx))
 }
 
-impl<T> OutboundTx<T> {
+impl OutboundTx {
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Bounded(a), Self::Bounded(b)) => a.same_channel(b),
             (Self::Unbounded(a), Self::Unbounded(b)) => a.same_channel(b),
+            (Self::Control { tx: a, .. }, Self::Control { tx: b, .. }) => a.same_channel(b),
+            (
+                Self::Shared(SharedOutboundTx::Bounded(a)),
+                Self::Shared(SharedOutboundTx::Bounded(b)),
+            ) => a.same_channel(b),
+            (
+                Self::Shared(SharedOutboundTx::Unbounded(a)),
+                Self::Shared(SharedOutboundTx::Unbounded(b)),
+            ) => a.same_channel(b),
             _ => false,
         }
     }
 
     /// Non-blocking send. Never blocks the dispatcher; a bounded
     /// channel at capacity returns `SendError::Full`.
-    pub fn try_send(&self, item: T) -> Result<(), SendError> {
+    pub fn try_send(&self, item: Outbound) -> Result<(), SendError> {
         let tx = match self {
             Self::Bounded(tx) | Self::Control { tx, .. } => tx,
             Self::Unbounded(tx) => return tx.send(item).map_err(|_| SendError::Closed),
+            Self::Shared(tx) => return tx.try_send(SubscriptionItem::Frame(item)),
         };
         tx.try_send(item).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => {
@@ -119,6 +127,27 @@ impl<T> OutboundTx<T> {
         match self {
             Self::Bounded(tx) | Self::Control { tx, .. } => Some(tx.capacity()),
             Self::Unbounded(_) => None,
+            Self::Shared(SharedOutboundTx::Bounded(tx)) => Some(tx.capacity()),
+            Self::Shared(SharedOutboundTx::Unbounded(_)) => None,
+        }
+    }
+
+    pub(crate) fn try_send_event(
+        &self,
+        id: &str,
+        envelope: &Arc<EventEnvelope>,
+    ) -> Result<(), SendError> {
+        match self {
+            Self::Shared(tx) => tx.try_send(SubscriptionItem::Event {
+                id: id.to_owned(),
+                envelope: Arc::clone(envelope),
+            }),
+            _ => self.try_send(Outbound::Frame(ServerFrame::Event {
+                id: id.to_owned(),
+                stream: envelope.stream.clone(),
+                key: envelope.key.clone(),
+                payload: envelope.payload.clone(),
+            })),
         }
     }
 }
@@ -149,55 +178,47 @@ impl<T> Stream for OutboundRx<T> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedEvent {
-    pub id: String,
-    pub envelope: Arc<EventEnvelope>,
-}
-
-pub(crate) fn event_channel(depth: usize) -> (OutboundTx<QueuedEvent>, OutboundRx<QueuedEvent>) {
-    channel(depth)
-}
-
-#[derive(Clone)]
-pub(crate) enum SubscriptionSender {
-    Shared(OutboundTx<QueuedEvent>),
-    Frame(OutboundTx),
-}
-
-impl SubscriptionSender {
-    pub(crate) fn capacity(&self) -> Option<usize> {
-        match self {
-            Self::Shared(tx) => tx.capacity(),
-            Self::Frame(tx) => tx.capacity(),
-        }
-    }
-
-    pub(crate) fn same_channel(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Shared(a), Self::Shared(b)) => a.same_channel(b),
-            (Self::Frame(a), Self::Frame(b)) => a.same_channel(b),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn try_send_event(
-        &self,
+#[doc(hidden)]
+pub enum SubscriptionItem {
+    Event {
         id: String,
-        envelope: &Arc<EventEnvelope>,
-    ) -> Result<(), SendError> {
+        envelope: Arc<EventEnvelope>,
+    },
+    Frame(Outbound),
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum SharedOutboundTx {
+    Bounded(mpsc::Sender<SubscriptionItem>),
+    Unbounded(mpsc::UnboundedSender<SubscriptionItem>),
+}
+
+impl SharedOutboundTx {
+    fn try_send(&self, item: SubscriptionItem) -> Result<(), SendError> {
         match self {
-            Self::Shared(tx) => tx.try_send(QueuedEvent {
-                id,
-                envelope: Arc::clone(envelope),
+            Self::Bounded(tx) => tx.try_send(item).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => SendError::Full,
+                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
             }),
-            Self::Frame(tx) => tx.try_send(Outbound::Frame(ServerFrame::Event {
-                id,
-                stream: envelope.stream.clone(),
-                key: envelope.key.clone(),
-                payload: envelope.payload.clone(),
-            })),
+            Self::Unbounded(tx) => tx.send(item).map_err(|_| SendError::Closed),
         }
+    }
+}
+
+pub(crate) fn event_channel(depth: usize) -> (OutboundTx, OutboundRx<SubscriptionItem>) {
+    if depth == 0 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            OutboundTx::Shared(SharedOutboundTx::Unbounded(tx)),
+            OutboundRx::Unbounded(rx),
+        )
+    } else {
+        let (tx, rx) = mpsc::channel(depth);
+        (
+            OutboundTx::Shared(SharedOutboundTx::Bounded(tx)),
+            OutboundRx::Bounded(rx),
+        )
     }
 }
 

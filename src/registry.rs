@@ -21,30 +21,63 @@ impl Registry {
     }
 
     pub fn subscribe(&self, stream: &str, conn_id: ConnId, sub_id: SubId, key: Option<String>) {
-        self.streams
-            .entry(stream.to_string())
-            .or_default()
-            .push(Binding {
+        self.subscribe_with(
+            stream,
+            Binding {
                 conn_id,
                 sub_id,
                 key,
-            });
+            },
+            || {},
+        );
+    }
+
+    pub(crate) fn subscribe_with(&self, stream: &str, binding: Binding, register: impl FnOnce()) {
+        let mut bindings = self.streams.entry(stream.to_owned()).or_default();
+        register();
+        bindings.push(binding);
     }
 
     pub fn unsubscribe(&self, stream: &str, conn_id: ConnId, sub_id: &str) {
-        if let Some(mut entry) = self.streams.get_mut(stream) {
-            entry.retain(|b| !(b.conn_id == conn_id && b.sub_id == sub_id));
+        self.unsubscribe_if(stream, conn_id, sub_id, || true);
+    }
+
+    pub(crate) fn unsubscribe_if(
+        &self,
+        stream: &str,
+        conn_id: ConnId,
+        sub_id: &str,
+        remove: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut bindings = self.streams.get_mut(stream);
+        if !remove() {
+            return false;
         }
+        if let Some(bindings) = &mut bindings {
+            bindings.retain(|b| !(b.conn_id == conn_id && b.sub_id == sub_id));
+        }
+        true
     }
 
     pub fn matches(&self, stream: &str, event_key: Option<&str>) -> Vec<(ConnId, SubId)> {
+        self.map_matches(stream, event_key, |b| (b.conn_id, b.sub_id.clone()))
+    }
+
+    // Capture senders while the matched bindings are locked. Registration and
+    // retirement take the same registry lock before changing a managed sender.
+    pub(crate) fn map_matches<T>(
+        &self,
+        stream: &str,
+        event_key: Option<&str>,
+        map: impl FnMut(&Binding) -> T,
+    ) -> Vec<T> {
         let Some(bindings) = self.streams.get(stream) else {
             return Vec::new();
         };
         bindings
             .iter()
             .filter(|b| b.key.is_none() || b.key.as_deref() == event_key)
-            .map(|b| (b.conn_id, b.sub_id.clone()))
+            .map(map)
             .collect()
     }
 

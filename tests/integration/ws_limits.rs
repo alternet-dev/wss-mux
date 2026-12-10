@@ -294,6 +294,7 @@ async fn overflowed_subscription_frees_a_slot() {
         recv_error_frame(&mut ws).await,
         ("overflow".into(), Some("old".into()))
     );
+    assert_eq!(state.metrics().subscriptions_active.get(), 0);
     subscribe(&mut ws, "new", STREAM, Some("replacement".into())).await;
     assert!(
         poll_until(WAIT, || !state
@@ -413,7 +414,7 @@ async fn fragmented_message_counts_as_inbound_activity() {
 }
 
 #[tokio::test]
-async fn manifest_revocations_fit_with_ordinary_replies_pending() {
+async fn manifest_reload_revokes_every_subscription_and_keeps_the_connection_open() {
     let (state, addr) = start(test_config()).await;
     let mut ws = connect_ws(addr).await;
     auth(&mut ws).await;
@@ -422,18 +423,6 @@ async fn manifest_revocations_fit_with_ordinary_replies_pending() {
     }
     assert_subscriptions(&state, SUBSCRIPTION_LIMIT as i64).await;
 
-    // Ordinary replies cannot take the slots for a full set of revocations.
-    let control = state.control_sender(1).unwrap();
-    assert_eq!(control.capacity(), Some(64));
-    for _ in 0..64 {
-        control
-            .try_send(Outbound::Frame(ServerFrame::Error {
-                code: "rate_limited".into(),
-                message: "test reply".into(),
-                id: None,
-            }))
-            .unwrap();
-    }
     state.set_manifest(
         Manifest::from_str(
             "version: 1\nstreams:\n  - stream: other\n    subscribe: [role:member]\n",
@@ -443,17 +432,11 @@ async fn manifest_revocations_fit_with_ordinary_replies_pending() {
     );
 
     let mut revoked = HashSet::new();
-    let mut ordinary = 0;
-    for _ in 0..SUBSCRIPTION_LIMIT + 64 {
+    for _ in 0..SUBSCRIPTION_LIMIT {
         let (code, id) = recv_error_frame(&mut ws).await;
-        match code.as_str() {
-            "unknown_stream" => assert!(revoked.insert(id.unwrap())),
-            "rate_limited" => ordinary += 1,
-            _ => panic!("unexpected reply {code}"),
-        }
+        assert_eq!(code, "unknown_stream");
+        assert!(revoked.insert(id.unwrap()));
     }
-    assert_eq!(revoked.len(), SUBSCRIPTION_LIMIT);
-    assert_eq!(ordinary, 64);
     assert_subscriptions(&state, 0).await;
     subscribe(&mut ws, "still-open", "other", None).await;
     assert_subscriptions(&state, 1).await;

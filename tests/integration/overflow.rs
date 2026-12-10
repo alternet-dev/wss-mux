@@ -170,7 +170,7 @@ fn manifest_with_depth(depth: &str) -> Manifest {
 #[tokio::test]
 async fn sighup_queue_depth_change_resizes_an_existing_subscription() {
     let mut cfg = test_config();
-    cfg.queue_depth = 2;
+    cfg.queue_depth = 8;
     let state = AppState::new(cfg);
     state.set_manifest(manifest_with_depth("2"));
     let addr = spawn_server(state.clone()).await;
@@ -198,6 +198,9 @@ async fn sighup_queue_depth_change_resizes_an_existing_subscription() {
         })
         .await
     );
+    let (initial, depth) = state.sub_sender(1, "s1").expect("live subscription sender");
+    assert_eq!(depth, 2);
+    assert_eq!(initial.capacity(), Some(2));
     // A reply to a subsequent request confirms the reader processed
     // the manifest change before processing another client frame.
     state.set_manifest(manifest_with_depth("0"));
@@ -214,6 +217,15 @@ async fn sighup_queue_depth_change_resizes_an_existing_subscription() {
         recv_error_frame(&mut ws).await,
         ("unknown_stream".into(), Some("barrier".into()))
     );
+    let (resized, depth) = state
+        .sub_sender(1, "s1")
+        .expect("resized subscription sender");
+    assert_eq!(depth, 0);
+    assert_eq!(resized.capacity(), None);
+    assert!(matches!(
+        initial.try_send(wss_mux::connection::Outbound::normal_close()),
+        Err(wss_mux::connection::SendError::Closed)
+    ));
 
     // Dispatch in one burst before the writer can drain the queue.
     for i in 0..50 {

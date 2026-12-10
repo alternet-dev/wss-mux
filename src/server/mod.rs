@@ -4,7 +4,9 @@ pub mod relay;
 pub mod ws;
 
 use self::metrics::Metrics;
+use self::ws::SubscriptionReceivers;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,16 +22,33 @@ use tokio::sync::watch;
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
-use crate::connection::{ConnId, Outbound, OutboundTx, QueuedEvent, SubscriptionSender};
+use crate::connection::{event_channel, ConnId, Outbound, OutboundTx};
 use crate::manifest::{Manifest, ManifestError};
 use crate::peers::PeerUrl;
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
-use crate::registry::Registry;
+use crate::registry::{Binding, Registry};
 use crate::server::relay::RelayBatch;
 
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
+}
+
+struct Subscription {
+    tx: OutboundTx,
+    cap: usize,
+    managed: Option<ManagedSubscription>,
+}
+
+struct ManagedSubscription {
+    stream: String,
+    receivers: Option<Arc<SubscriptionReceivers>>,
+}
+
+pub(crate) struct MatchedSubscription {
+    pub conn_id: ConnId,
+    pub id: String,
+    pub sender: Option<(OutboundTx, usize)>,
 }
 
 struct Inner {
@@ -62,11 +81,9 @@ struct Inner {
     // overflowing subscription's own channel is the thing that's full).
     // WebSocket connections bound these ordinary replies.
     control: DashMap<ConnId, OutboundTx>,
-    // One channel per (connection, subscription) — the (c) model. Value
-    // is the sender plus the depth it was created with (`0` ⇒
-    // unbounded) for the send-queue-depth metric. The dispatcher sends
-    // events here; the writer drains a `StreamMap` of the receivers.
-    sub_senders: DashMap<(ConnId, String), (SubscriptionSender, usize)>,
+    // Each connection owns one entry per live subscription. The same
+    // map serves sender lookups and WebSocket subscription admission.
+    sub_senders: DashMap<ConnId, HashMap<String, Subscription>>,
     next_conn_id: AtomicU64,
     metrics: Metrics,
     // Relay coalescing queue. `Some` only when peer-relay is enabled
@@ -307,75 +324,119 @@ impl AppState {
 
     /// Register or replace a library subscriber's event sender.
     pub fn register_sub_sender(&self, conn_id: ConnId, sub_id: &str, tx: OutboundTx, cap: usize) {
-        self.inner.sub_senders.insert(
-            (conn_id, sub_id.to_owned()),
-            (SubscriptionSender::Frame(tx), cap),
-        );
+        let mut subs = self.inner.sub_senders.entry(conn_id).or_default();
+        if let Some(sub) = subs.get_mut(sub_id) {
+            sub.tx = tx;
+            sub.cap = cap;
+        } else {
+            subs.insert(
+                sub_id.to_owned(),
+                Subscription {
+                    tx,
+                    cap,
+                    managed: None,
+                },
+            );
+        }
     }
 
-    /// Look up an event sender registered through [Self::register_sub_sender].
+    /// Look up a live subscription's event sender and configured queue depth.
     pub fn sub_sender(&self, conn_id: ConnId, sub_id: &str) -> Option<(OutboundTx, usize)> {
-        match self.subscription_sender(conn_id, sub_id)? {
-            (SubscriptionSender::Frame(tx), cap) => Some((tx, cap)),
-            (SubscriptionSender::Shared(_), _) => None,
-        }
+        let subs = self.inner.sub_senders.get(&conn_id)?;
+        let sub = subs.get(sub_id)?;
+        Some((sub.tx.clone(), sub.cap))
     }
 
     pub(crate) fn register_event_sender(
         &self,
-        conn_id: ConnId,
-        sub_id: &str,
-        tx: OutboundTx<QueuedEvent>,
+        stream: &str,
+        binding: Binding,
+        tx: OutboundTx,
         cap: usize,
+        receivers: Option<Arc<SubscriptionReceivers>>,
     ) {
-        self.inner.sub_senders.insert(
-            (conn_id, sub_id.to_owned()),
-            (SubscriptionSender::Shared(tx), cap),
-        );
+        let conn_id = binding.conn_id;
+        let id = binding.sub_id.clone();
+        self.registry().subscribe_with(stream, binding, || {
+            self.inner.sub_senders.entry(conn_id).or_default().insert(
+                id,
+                Subscription {
+                    tx,
+                    cap,
+                    managed: Some(ManagedSubscription {
+                        stream: stream.to_owned(),
+                        receivers,
+                    }),
+                },
+            );
+            self.metrics().subscriptions_active.inc();
+        });
     }
 
-    pub(crate) fn subscription_sender(
+    pub(crate) fn matching_subscriptions(
         &self,
-        conn_id: ConnId,
-        sub_id: &str,
-    ) -> Option<(SubscriptionSender, usize)> {
+        stream: &str,
+        key: Option<&str>,
+    ) -> Vec<MatchedSubscription> {
+        self.registry()
+            .map_matches(stream, key, |binding| MatchedSubscription {
+                conn_id: binding.conn_id,
+                id: binding.sub_id.clone(),
+                sender: self.sub_sender(binding.conn_id, &binding.sub_id),
+            })
+    }
+
+    pub(crate) fn subscription_status(&self, conn_id: ConnId, sub_id: &str) -> (bool, usize) {
         self.inner
             .sub_senders
-            .get(&(conn_id, sub_id.to_owned()))
-            .map(|entry| entry.clone())
+            .get(&conn_id)
+            .map_or((false, 0), |subs| (subs.contains_key(sub_id), subs.len()))
     }
 
-    pub(crate) fn replace_event_sender(
-        &self,
-        conn_id: ConnId,
-        sub_id: &str,
-        tx: OutboundTx<QueuedEvent>,
-        cap: usize,
-    ) -> bool {
-        if let Some(mut sender) = self
-            .inner
-            .sub_senders
-            .get_mut(&(conn_id, sub_id.to_owned()))
-        {
-            *sender = (SubscriptionSender::Shared(tx), cap);
-            true
-        } else {
-            false
-        }
+    fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
+        let subs = self.inner.sub_senders.get(&conn_id)?;
+        Some(subs.get(sub_id)?.managed.as_ref()?.stream.clone())
     }
 
-    /// Drop a subscription's sender (unsubscribe / revoke / overflow).
-    /// Dropping it ends the receiver, so the writer evicts that
-    /// subscription from its `StreamMap` on the next poll.
+    pub(crate) fn live_subscriptions(&self, conn_id: ConnId) -> Vec<(String, String, usize)> {
+        let Some(subs) = self.inner.sub_senders.get(&conn_id) else {
+            return Vec::new();
+        };
+        subs.iter()
+            .filter_map(|(id, sub)| {
+                let managed = sub.managed.as_ref()?;
+                Some((id.clone(), managed.stream.clone(), sub.cap))
+            })
+            .collect()
+    }
+
+    pub(crate) fn resize_subscription(&self, conn_id: ConnId, sub_id: &str, cap: usize) {
+        let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
+            return;
+        };
+        let Some(sub) = subs.get_mut(sub_id) else {
+            return;
+        };
+        let Some(receivers) = sub.managed.as_ref().and_then(|sub| sub.receivers.as_ref()) else {
+            return;
+        };
+        let (tx, rx) = event_channel(cap);
+        // Replacing the receiver drops any events still queued there.
+        receivers.insert(sub_id.to_owned(), rx);
+        sub.tx = tx;
+        sub.cap = cap;
+    }
+
+    /// Drop a subscription's sender. Server subscriptions also release
+    /// their registry binding and active-subscription count.
     pub fn remove_sub_sender(&self, conn_id: ConnId, sub_id: &str) {
-        self.remove_live_sub_sender(conn_id, sub_id);
-    }
-
-    pub(crate) fn remove_live_sub_sender(&self, conn_id: ConnId, sub_id: &str) -> bool {
-        self.inner
-            .sub_senders
-            .remove(&(conn_id, sub_id.to_owned()))
-            .is_some()
+        if let Some(stream) = self.subscription_stream(conn_id, sub_id) {
+            self.discard_subscription(conn_id, sub_id, &stream, None, None);
+        } else if let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) {
+            if subs.get(sub_id).is_some_and(|sub| sub.managed.is_none()) {
+                subs.remove(sub_id);
+            }
+        }
     }
 
     /// Retire the channel observed by a dispatch. A subscription may
@@ -385,31 +446,47 @@ impl AppState {
         conn_id: ConnId,
         sub_id: &str,
         stream: &str,
-        sender: &SubscriptionSender,
+        sender: Option<&OutboundTx>,
         reply: Option<Outbound>,
-    ) {
-        self.inner
-            .sub_senders
-            .remove_if(&(conn_id, sub_id.to_string()), |_, (current, _)| {
-                if !current.same_channel(sender) {
-                    return false;
+    ) -> bool {
+        self.registry().unsubscribe_if(stream, conn_id, sub_id, || {
+            let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
+                return false;
+            };
+            let Some(current) = subs.get(sub_id) else {
+                return false;
+            };
+            if sender.is_some_and(|sender| !current.tx.same_channel(sender))
+                || current
+                    .managed
+                    .as_ref()
+                    .is_some_and(|sub| sub.stream != stream)
+            {
+                return false;
+            }
+            if let Some(managed) = subs.remove(sub_id).and_then(|sub| sub.managed) {
+                if let Some(receivers) = managed.receivers {
+                    receivers.remove(sub_id);
                 }
-                self.registry().unsubscribe(stream, conn_id, sub_id);
-                if let Some(reply) = reply {
-                    if let Some(control) = self.control_sender(conn_id) {
-                        let _ = control.try_send(reply);
-                    }
+                self.metrics().subscriptions_active.dec();
+            }
+            // Keep the overflow reply ordered before a new binding with this ID.
+            if let Some(reply) = reply {
+                if let Some(control) = self.control_sender(conn_id) {
+                    let _ = control.try_send(reply);
                 }
-                true
-            });
+            }
+            true
+        })
     }
 
-    /// Tear the connection down: drop its control sender and every
-    /// per-subscription sender. With all senders gone, the writer's
-    /// control channel and `StreamMap` all close and it exits.
+    /// Drop a connection's control sender and all of its subscription senders.
     pub fn remove_connection(&self, conn_id: ConnId) {
         self.inner.control.remove(&conn_id);
-        self.inner.sub_senders.retain(|(c, _), _| *c != conn_id);
+        for (id, stream, _) in self.live_subscriptions(conn_id) {
+            self.discard_subscription(conn_id, &id, &stream, None, None);
+        }
+        self.inner.sub_senders.remove(&conn_id);
     }
 }
 

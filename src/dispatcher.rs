@@ -32,9 +32,7 @@ pub struct DispatchStats {
 /// untouched.
 pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) -> DispatchStats {
     let mut stats = DispatchStats::default();
-    let matches = state
-        .registry()
-        .matches(&envelope.stream, envelope.key.as_deref());
+    let matches = state.matching_subscriptions(&envelope.stream, envelope.key.as_deref());
 
     if matches.is_empty() {
         state
@@ -55,8 +53,10 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
     };
     let envelope = Arc::new(envelope);
 
-    for (conn_id, sub_id) in matches {
-        let Some((sender, cap)) = state.subscription_sender(conn_id, &sub_id) else {
+    for matched in matches {
+        let conn_id = matched.conn_id;
+        let sub_id = matched.id;
+        let Some((sender, cap)) = matched.sender else {
             // No live channel for this subscription (torn down, or not
             // yet registered with the writer) — treat as closed.
             stats.dropped_closed += 1;
@@ -81,7 +81,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
             }
         }
 
-        match sender.try_send_event(sub_id.clone(), &envelope) {
+        match sender.try_send_event(&sub_id, &envelope) {
             Ok(()) => {
                 stats.delivered += 1;
                 state
@@ -101,7 +101,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
                     conn_id,
                     &sub_id,
                     &envelope.stream,
-                    &sender,
+                    Some(&sender),
                     Some(reply),
                 );
                 stats.dropped_full += 1;
@@ -116,7 +116,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
             Err(SendError::Closed) => {
                 // Receiver gone (writer evicted it / connection tearing
                 // down). Drop the stale entry; count as closed.
-                state.discard_subscription(conn_id, &sub_id, &envelope.stream, &sender, None);
+                state.discard_subscription(conn_id, &sub_id, &envelope.stream, Some(&sender), None);
                 stats.dropped_closed += 1;
                 state
                     .metrics()
@@ -135,8 +135,9 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::connection::{event_channel, outbound_channel, Outbound};
+    use crate::connection::{event_channel, outbound_channel, Outbound, SubscriptionItem};
     use crate::envelope::ServerFrame;
+    use crate::registry::Binding;
     use serde_json::json;
 
     fn test_config(queue_depth: usize) -> Config {
@@ -259,10 +260,17 @@ mod tests {
         let state = AppState::new(test_config(8));
         let subscribe = |conn, id: &str| {
             let (tx, rx) = event_channel(8);
-            state.register_event_sender(conn, id, tx, 8);
-            state
-                .registry()
-                .subscribe("chat_messages", conn, id.into(), None);
+            state.register_event_sender(
+                "chat_messages",
+                Binding {
+                    conn_id: conn,
+                    sub_id: id.into(),
+                    key: None,
+                },
+                tx,
+                8,
+                None,
+            );
             rx
         };
         let mut a = subscribe(1, "a");
@@ -277,11 +285,67 @@ mod tests {
             EventOrigin::Producer,
         );
         assert_eq!(stats.delivered, 2);
-        let a = a.recv().await.unwrap();
-        let b = b.recv().await.unwrap();
-        assert!(
-            Arc::ptr_eq(&a.envelope, &b.envelope),
-            "fanout copied the envelope"
+        let Some(SubscriptionItem::Event { envelope: a, .. }) = a.recv().await else {
+            panic!("first subscriber did not receive an event");
+        };
+        let Some(SubscriptionItem::Event { envelope: b, .. }) = b.recv().await else {
+            panic!("second subscriber did not receive an event");
+        };
+        assert!(Arc::ptr_eq(&a, &b), "fanout copied the envelope");
+    }
+
+    #[test]
+    fn a_matched_sender_cannot_route_to_a_reused_subscription_id() {
+        let state = AppState::new(test_config(8));
+        let register = |key: &str| {
+            let (tx, rx) = event_channel(8);
+            state.register_event_sender(
+                "chat_messages",
+                Binding {
+                    conn_id: 1,
+                    sub_id: "same-id".into(),
+                    key: Some(key.into()),
+                },
+                tx,
+                8,
+                None,
+            );
+            rx
+        };
+        let old_rx = register("old-key");
+        let matched = state
+            .matching_subscriptions("chat_messages", Some("old-key"))
+            .pop()
+            .unwrap();
+        state.remove_sub_sender(1, "same-id");
+        drop(old_rx);
+        let _new_rx = register("new-key");
+
+        let (sender, _) = matched.sender.unwrap();
+        let mut event = env("chat_messages");
+        event.key = Some("old-key".into());
+        assert!(matches!(
+            sender.try_send_event(&matched.id, &Arc::new(event)),
+            Err(SendError::Closed)
+        ));
+        assert!(!state.discard_subscription(
+            matched.conn_id,
+            &matched.id,
+            "chat_messages",
+            Some(&sender),
+            None
+        ));
+        assert_eq!(
+            state.sub_sender(1, "same-id").unwrap().0.capacity(),
+            Some(8)
+        );
+        assert_eq!(state.metrics().subscriptions_active.get(), 1);
+        assert_eq!(
+            state
+                .registry()
+                .matches("chat_messages", Some("new-key"))
+                .len(),
+            1
         );
     }
 

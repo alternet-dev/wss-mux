@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -29,13 +28,14 @@ use tokio_tungstenite::WebSocketStream;
 use crate::auth::{audience_admits, AuthError, Claims};
 use crate::config::WS_REPLY_HEADROOM;
 use crate::connection::{
-    control_channel, event_channel, ConnId, Outbound, OutboundRx, OutboundTx, QueuedEvent,
+    control_channel, event_channel, ConnId, Outbound, OutboundRx, OutboundTx, SubscriptionItem,
 };
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{ClientFrame, ClientFrameKind, ClientMessage, EventEnvelope};
 use crate::error::ProtocolError;
 use crate::manifest::Manifest;
 use crate::ratelimit::TokenBucket;
+use crate::registry::Binding;
 use crate::server::metrics::{
     ConnectionLimit, ConnectionLimitLabel, RevokeReason, RevokeReasonLabel,
 };
@@ -190,22 +190,22 @@ fn effective_cap(manifest: Option<&Manifest>, stream: &str, global: usize) -> us
 // Update the writer's live receivers in place so subscription churn
 // cannot build up a second queue of receiver registrations.
 #[derive(Default)]
-struct SubscriptionReceivers {
-    streams: Mutex<StreamMap<String, OutboundRx<QueuedEvent>>>,
+pub(crate) struct SubscriptionReceivers {
+    streams: Mutex<StreamMap<String, OutboundRx<SubscriptionItem>>>,
     changed: Notify,
 }
 
 impl SubscriptionReceivers {
-    fn insert(&self, id: String, rx: OutboundRx<QueuedEvent>) {
+    pub(super) fn insert(&self, id: String, rx: OutboundRx<SubscriptionItem>) {
         self.streams.lock().unwrap().insert(id, rx);
         self.changed.notify_one();
     }
 
-    fn remove(&self, id: &str) {
+    pub(super) fn remove(&self, id: &str) {
         self.streams.lock().unwrap().remove(id);
     }
 
-    async fn next(&self) -> QueuedEvent {
+    async fn next(&self) -> SubscriptionItem {
         loop {
             tokio::select! {
                 _ = self.changed.notified() => {}
@@ -236,6 +236,11 @@ impl ReadEnd {
     }
 }
 
+enum SocketEnd {
+    Finished(Option<ConnectionLimit>),
+    PeerClose,
+}
+
 async fn handle_socket(
     socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     state: AppState,
@@ -251,13 +256,26 @@ async fn handle_socket(
     state.metrics().connections_total.inc();
     state.metrics().connections_active.inc();
 
-    let receivers = SubscriptionReceivers::default();
-    let mut subs = HashMap::new();
-    let (mut sink, stream) = socket.split();
-    let mut peer_closed = false;
-    let limit = {
+    let receivers = Arc::new(SubscriptionReceivers::default());
+    let (mut sink, mut stream) = socket.split();
+    let connection_limit = async {
+        tokio::select! {
+            biased;
+            _ = reply_full.notified() => ConnectionLimit::ReplyQueue,
+            _ = async {
+                if let Some(activity) = activity {
+                    wait_for_inactivity(activity, cfg.ping_interval).await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => ConnectionLimit::PingTimeout,
+        }
+    };
+    tokio::pin!(connection_limit);
+
+    let end = {
         let reader = reader_loop(
-            stream,
+            &mut stream,
             conn_id,
             &state,
             Replies {
@@ -265,7 +283,6 @@ async fn handle_socket(
                 revocations: &revocation_tx,
             },
             &receivers,
-            &mut subs,
             codec,
         );
         let writer = writer_loop(
@@ -281,46 +298,46 @@ async fn handle_socket(
         let run = async {
             tokio::select! {
                 biased;
-                result = &mut writer => result.err(),
+                result = &mut writer => SocketEnd::Finished(result.err()),
                 end = &mut reader => match end {
                     ReadEnd::Close(close, limit) => {
                         let _ = control_tx.try_send(close);
-                        writer.await.err().or(limit)
+                        SocketEnd::Finished(writer.await.err().or(limit))
                     }
-                    ReadEnd::PeerClose => {
-                        peer_closed = true;
-                        None
-                    }
-                    ReadEnd::Disconnected => None,
+                    ReadEnd::PeerClose => SocketEnd::PeerClose,
+                    ReadEnd::Disconnected => SocketEnd::Finished(None),
                 },
-                _ = async {
-                    wait_for_inactivity(activity.unwrap(), cfg.ping_interval).await
-                }, if activity.is_some() => Some(ConnectionLimit::PingTimeout),
             }
         };
-        // Keep the overload signal armed even while a typed close drains.
+        // Connection limits stay armed during a pending write or typed close.
         tokio::select! {
             biased;
-            _ = reply_full.notified() => Some(ConnectionLimit::ReplyQueue),
-            limit = run => limit,
+            limit = &mut connection_limit => SocketEnd::Finished(Some(limit)),
+            end = run => end,
         }
+    };
+    // Cancel both halves before flushing Tungstenite's queued close. A split
+    // sink can still hold a writer frame that the closing socket won't accept.
+    let mut socket = sink
+        .reunite(stream)
+        .expect("socket halves came from the same split");
+    let limit = match end {
+        SocketEnd::Finished(limit) => limit,
+        SocketEnd::PeerClose => tokio::select! {
+            biased;
+            limit = &mut connection_limit => Some(limit),
+            result = write_with_deadline(socket.flush(), cfg.write_timeout) => result.err(),
+        },
     };
 
     if limit == Some(ConnectionLimit::ReplyQueue) {
         // The queue may have filled during a stalled write. Flush the
         // policy close if immediately writable, then drop the socket.
-        let send = sink.send(close_message(1008, "reply_queue".into()));
+        let send = socket.send(close_message(1008, "reply_queue".into()));
         let _ = tokio::task::unconstrained(send).now_or_never();
-    } else if peer_closed {
-        // Tungstenite has already queued the response to the peer's close.
-        let _ = sink.flush().now_or_never();
     }
-    drop(sink);
+    drop(socket);
     state.remove_connection(conn_id);
-    for (id, (stream, _)) in subs {
-        state.registry().unsubscribe(&stream, conn_id, &id);
-        state.metrics().subscriptions_active.dec();
-    }
     if let Some(limit) = limit {
         state
             .metrics()
@@ -381,7 +398,12 @@ async fn writer_loop(
                 None => return Ok(()),
             },
             event = subs.next() => {
-                if let Some(message) = encode_frame(codec, &event.envelope.frame(&event.id)) {
+                let message = match event {
+                    SubscriptionItem::Event { id, envelope } => encode_frame(codec, &envelope.frame(&id)),
+                    SubscriptionItem::Frame(Outbound::Frame(frame)) => encode_frame(codec, &frame),
+                    SubscriptionItem::Frame(Outbound::Close { .. }) => None,
+                };
+                if let Some(message) = message {
                     if !write_message(writer, message, write_timeout).await? {
                         return Ok(());
                     }
@@ -419,11 +441,17 @@ async fn write_message(
     message: Message,
     deadline: Duration,
 ) -> Result<bool, ConnectionLimit> {
-    let send = writer.send(message);
+    write_with_deadline(writer.send(message), deadline).await
+}
+
+async fn write_with_deadline(
+    write: impl Future<Output = Result<(), WsError>>,
+    deadline: Duration,
+) -> Result<bool, ConnectionLimit> {
     let result = if deadline.is_zero() {
-        send.await
+        write.await
     } else {
-        time::timeout(deadline, send)
+        time::timeout(deadline, write)
             .await
             .map_err(|_| ConnectionLimit::WriteTimeout)?
     };
@@ -458,57 +486,20 @@ fn revoke_reason(
     }
 }
 
-fn prune_retired_subscriptions(
-    state: &AppState,
-    conn_id: ConnId,
-    receivers: &SubscriptionReceivers,
-    subs: &mut HashMap<String, (String, usize)>,
-) {
-    subs.retain(|id, _| {
-        if state.subscription_sender(conn_id, id).is_some() {
-            return true;
-        }
-        receivers.remove(id);
-        state.metrics().subscriptions_active.dec();
-        false
-    });
-}
-
-fn resize_subscription(
-    state: &AppState,
-    conn_id: ConnId,
-    receivers: &SubscriptionReceivers,
-    id: &str,
-    cap: usize,
-) -> bool {
-    let (tx, rx) = event_channel(cap);
-    if state.replace_event_sender(conn_id, id, tx, cap) {
-        receivers.insert(id.to_owned(), rx);
-        true
-    } else {
-        false
-    }
-}
-
 fn reload_subscriptions(
     state: &AppState,
     conn_id: ConnId,
-    receivers: &SubscriptionReceivers,
-    subs: &mut HashMap<String, (String, usize)>,
     manifest: Option<&Manifest>,
     principals: &[String],
     revocations: &OutboundTx,
 ) {
-    subs.retain(|id, (stream, cap)| {
-        if let Some(reason) = revoke_reason(manifest, principals, stream) {
+    for (id, stream, cap) in state.live_subscriptions(conn_id) {
+        if let Some(reason) = revoke_reason(manifest, principals, &stream) {
             // Overflow may have already removed the binding and sent an error.
-            if state.remove_live_sub_sender(conn_id, id) {
-                state.registry().unsubscribe(stream, conn_id, id);
+            if state.discard_subscription(conn_id, &id, &stream, None, None) {
                 let error = match reason {
-                    RevokeReason::UnknownStream => ProtocolError::UnknownStream { id: id.clone() },
-                    RevokeReason::Unauthorized => {
-                        ProtocolError::UnauthorizedSubscribe { id: id.clone() }
-                    }
+                    RevokeReason::UnknownStream => ProtocolError::UnknownStream { id },
+                    RevokeReason::Unauthorized => ProtocolError::UnauthorizedSubscribe { id },
                 };
                 let _ = revocations.try_send(error.to_outbound());
                 state
@@ -518,21 +509,28 @@ fn reload_subscriptions(
                     .inc();
             }
         } else {
-            let new_cap = effective_cap(manifest, stream, state.config().queue_depth);
-            if new_cap == *cap {
-                if state.subscription_sender(conn_id, id).is_some() {
-                    return true;
-                }
-            } else if resize_subscription(state, conn_id, receivers, id, new_cap) {
-                // Replacing the receiver drops any events still queued there.
-                *cap = new_cap;
-                return true;
+            let new_cap = effective_cap(manifest, &stream, state.config().queue_depth);
+            if new_cap != cap {
+                state.resize_subscription(conn_id, &id, new_cap);
             }
         }
-        receivers.remove(id);
-        state.metrics().subscriptions_active.dec();
-        false
-    });
+    }
+}
+
+enum SignInError {
+    Deadline,
+    Token(AuthError),
+}
+
+fn authenticate_before_deadline(
+    validate: impl FnOnce() -> Result<Claims, AuthError>,
+    deadline: Option<Instant>,
+) -> Result<Claims, SignInError> {
+    let result = validate();
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(SignInError::Deadline);
+    }
+    result.map_err(SignInError::Token)
 }
 
 struct Replies<'a> {
@@ -545,8 +543,7 @@ async fn reader_loop(
     conn_id: ConnId,
     state: &AppState,
     replies: Replies<'_>,
-    receivers: &SubscriptionReceivers,
-    subs: &mut HashMap<String, (String, usize)>,
+    receivers: &Arc<SubscriptionReceivers>,
     codec: Codec,
 ) -> ReadEnd {
     let mut signed_in: Option<Claims> = None;
@@ -581,8 +578,6 @@ async fn reader_loop(
                     reload_subscriptions(
                         state,
                         conn_id,
-                        receivers,
-                        subs,
                         snapshot.as_deref(),
                         &claims.principals,
                         replies.revocations,
@@ -663,24 +658,22 @@ async fn reader_loop(
         match (frame, signed_in.as_ref()) {
             (ClientFrame::Auth { token }, None) => {
                 // Issuer XOR handshake — exactly one verifier is set.
-                let auth_result = match (state.handshake_verifier(), state.oidc_verifier()) {
+                let validate = || match (state.handshake_verifier(), state.oidc_verifier()) {
                     (Some(v), _) => v.validate(&token),
                     (_, Some(o)) => o.validate(&token, &state.jwks()),
                     (None, None) => Err(AuthError::Invalid("no token validator configured".into())),
                 };
-                if auth_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    break ReadEnd::auth_timeout();
-                }
-                match auth_result {
+                match authenticate_before_deadline(validate, auth_deadline) {
                     Ok(claims) => {
                         let claims = signed_in.insert(claims);
                         tracing::debug!(conn_id, sub = %claims.sub, "authenticated");
                     }
-                    Err(AuthError::Expired) => {
-                        break ReadEnd::protocol_error(ProtocolError::ExpiredToken);
-                    }
-                    Err(AuthError::Invalid(_)) => {
-                        break ReadEnd::protocol_error(ProtocolError::Unauthenticated { id: None });
+                    Err(SignInError::Deadline) => break ReadEnd::auth_timeout(),
+                    Err(SignInError::Token(err)) => {
+                        break ReadEnd::protocol_error(match err {
+                            AuthError::Expired => ProtocolError::ExpiredToken,
+                            AuthError::Invalid(_) => ProtocolError::Unauthenticated { id: None },
+                        });
                     }
                 }
             }
@@ -700,16 +693,14 @@ async fn reader_loop(
                         .try_send(ProtocolError::UnauthorizedSubscribe { id }.to_outbound());
                     continue;
                 }
-                if subs.len() >= cfg.max_subscriptions || subs.contains_key(&id) {
-                    prune_retired_subscriptions(state, conn_id, receivers, subs);
-                }
-                if subs.contains_key(&id) {
+                let (duplicate, count) = state.subscription_status(conn_id, &id);
+                if duplicate {
                     let _ = replies
                         .ordinary
                         .try_send(ProtocolError::DuplicateSubscriptionId { id }.to_outbound());
                     continue;
                 }
-                if subs.len() >= cfg.max_subscriptions {
+                if count >= cfg.max_subscriptions {
                     let reply =
                         ProtocolError::RateLimited { id: Some(id) }.to_outbound_with_message(
                             format!("subscription limit of {} exceeded", cfg.max_subscriptions),
@@ -726,21 +717,21 @@ async fn reader_loop(
                     state.config().queue_depth,
                 );
                 let (sub_tx, sub_rx) = event_channel(cap);
-                state.register_event_sender(conn_id, &id, sub_tx, cap);
                 receivers.insert(id.clone(), sub_rx);
-                state
-                    .registry()
-                    .subscribe(&stream, conn_id, id.clone(), key.clone());
-                state.metrics().subscriptions_active.inc();
-                subs.insert(id, (stream, cap));
+                state.register_event_sender(
+                    &stream,
+                    Binding {
+                        conn_id,
+                        sub_id: id,
+                        key,
+                    },
+                    sub_tx,
+                    cap,
+                    Some(receivers.clone()),
+                );
             }
             (ClientFrame::Unsubscribe { id }, Some(_)) => {
-                if let Some((stream, _)) = subs.remove(&id) {
-                    state.remove_sub_sender(conn_id, &id);
-                    receivers.remove(&id);
-                    state.registry().unsubscribe(&stream, conn_id, &id);
-                    state.metrics().subscriptions_active.dec();
-                }
+                state.remove_sub_sender(conn_id, &id);
             }
             // WS publish shares the dispatch path with HTTP `POST /events`:
             // stream lookup + payload-cap check, then `dispatch` to the
@@ -838,8 +829,14 @@ async fn reader_loop(
 mod tests {
     use super::*;
     use crate::config::{Config, HandshakeKeyConfig};
-    use crate::connection::outbound_channel;
+    use crate::envelope::ServerFrame;
     use jsonwebtoken::{encode, EncodingKey, Header};
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
 
     fn config() -> Config {
         Config::new(
@@ -852,71 +849,227 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn sign_in_must_finish_before_the_deadline() {
-        let mut cfg = config();
-        cfg.auth_timeout = Duration::from_millis(100);
-        let state = AppState::new(cfg);
+    fn test_token() -> String {
         let iat = jsonwebtoken::get_current_timestamp();
-        let claims = Claims {
-            iss: "test".into(),
-            sub: "test".into(),
-            exp: iat + 60,
-            iat,
-            principals: vec![],
-        };
-        let token = encode(
+        encode(
             &Header::default(),
-            &claims,
+            &Claims {
+                iss: "test".into(),
+                sub: "test".into(),
+                exp: iat + 60,
+                iat,
+                principals: vec!["role:member".into()],
+            },
             &EncodingKey::from_secret(b"test-handshake"),
         )
-        .unwrap();
-        let mut auth = Some(Message::Text(
-            serde_json::to_string(&ClientFrame::Auth { token }).unwrap(),
-        ));
-        let input = futures_util::stream::poll_fn(|_| {
-            if auth.is_some() {
-                // Resolve the input read after the deadline within one poll.
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            Poll::Ready(auth.take().map(Ok))
-        });
-        let (control, _replies) = outbound_channel(8);
+        .unwrap()
+    }
 
-        let end = reader_loop(
-            input,
-            1,
-            &state,
-            Replies {
-                ordinary: &control,
-                revocations: &control,
-            },
-            &SubscriptionReceivers::default(),
-            &mut HashMap::new(),
-            Codec::Json,
-        )
-        .await;
+    #[tokio::test]
+    async fn idle_deadline_stays_armed_while_a_typed_close_waits() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::ZERO;
+        cfg.ping_interval = Duration::from_millis(100);
+        let state = AppState::new(cfg);
+        let (server, client) = tokio::io::duplex(64);
+        let last_read = Mutex::new(Instant::now());
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, Some(&last_read));
+        tokio::pin!(connection);
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        let ordinary = state.control_sender(1).unwrap();
+        ordinary.try_send(padded_reply()).unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        client
+            .send(Message::Text("bad frame".into()))
+            .await
+            .unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM - 1));
 
-        assert!(matches!(
-            end,
-            ReadEnd::Close(
-                Outbound::Close { code: 4401, .. },
-                Some(ConnectionLimit::AuthTimeout)
+        time::timeout(Duration::from_secs(1), &mut connection)
+            .await
+            .expect("idle socket still registered while a close waits");
+        assert_eq!(state.metrics().connections_active.get(), 0);
+        assert!(state.metrics().encode().contains("limit=\"ping_timeout\""));
+    }
+
+    #[tokio::test]
+    async fn normal_close_waits_for_the_socket_to_accept_the_acknowledgment() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::from_secs(1);
+        cfg.ping_interval = Duration::ZERO;
+        let state = AppState::new(cfg);
+        let (server, client) = tokio::io::duplex(16);
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let pending = Message::Text("x".repeat(14));
+        server.send(pending.clone()).await.unwrap();
+        let connection = handle_socket(server, state, Codec::Json, None);
+        tokio::pin!(connection);
+
+        let close = close_message(1000, "done".into());
+        client.send(close.clone()).await.unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(client.next().await.unwrap().unwrap(), pending);
+        connection.await;
+        assert_eq!(client.next().await.unwrap().unwrap(), close);
+    }
+
+    fn padded_reply() -> Outbound {
+        Outbound::Frame(ServerFrame::Error {
+            code: "rate_limited".into(),
+            message: "x".repeat(1024),
+            id: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn all_manifest_revocations_fit_while_the_ordinary_queue_stays_full() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::ZERO;
+        cfg.ping_interval = Duration::ZERO;
+        cfg.inbound_rate_per_sec = 0;
+        let max_subscriptions = cfg.max_subscriptions;
+        let state = AppState::new(cfg);
+        let manifest = |stream| {
+            Manifest::from_str(
+                &format!(
+                    "version: 1\nstreams:\n  - stream: {stream}\n    subscribe: [role:member]\n"
+                ),
+                Path::new("test.yaml"),
             )
-        ));
+            .unwrap()
+        };
+        state.set_manifest(manifest("events"));
+        let (server, client) = tokio::io::duplex(512);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        tokio::pin!(connection);
+
+        client
+            .send(
+                encode_frame(
+                    Codec::Json,
+                    &ClientFrame::Auth {
+                        token: test_token(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        for n in 0..max_subscriptions {
+            let subscribe = ClientFrame::Subscribe {
+                id: n.to_string(),
+                stream: "events".into(),
+                key: None,
+            };
+            client
+                .send(encode_frame(Codec::Json, &subscribe).unwrap())
+                .await
+                .unwrap();
+            assert!(poll_once(connection.as_mut()).await.is_pending());
+        }
+        assert_eq!(state.registry().binding_count("events"), max_subscriptions);
+
+        // Hold the writer inside one write before filling all ordinary reply slots.
+        let ordinary = state.control_sender(1).unwrap();
+        ordinary.try_send(padded_reply()).unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(ordinary.capacity(), Some(WS_REPLY_HEADROOM));
+        for _ in 0..WS_REPLY_HEADROOM {
+            ordinary.try_send(padded_reply()).unwrap();
+        }
+        state.set_manifest(manifest("remaining"));
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(state.registry().binding_count("events"), 0);
+        assert_eq!(ordinary.capacity(), Some(0));
+
+        let read_replies = async {
+            let mut revoked = HashSet::new();
+            let mut ordinary = 0;
+            for _ in 0..max_subscriptions + WS_REPLY_HEADROOM + 1 {
+                let message = client.next().await.unwrap().unwrap();
+                let ServerFrame::Error { code, id, .. } =
+                    serde_json::from_str(message.to_text().unwrap()).unwrap()
+                else {
+                    panic!("expected a control reply");
+                };
+                match code.as_str() {
+                    "unknown_stream" => assert!(revoked.insert(id.unwrap())),
+                    "rate_limited" => ordinary += 1,
+                    _ => panic!("unexpected error code {code}"),
+                }
+            }
+            assert_eq!(revoked.len(), max_subscriptions);
+            assert_eq!(ordinary, WS_REPLY_HEADROOM + 1);
+        };
+        tokio::select! {
+            _ = &mut connection => panic!("connection closed during manifest reload"),
+            result = time::timeout(Duration::from_secs(2), read_replies) => result.unwrap(),
+        }
+        let subscribe = ClientFrame::Subscribe {
+            id: "still-open".into(),
+            stream: "remaining".into(),
+            key: None,
+        };
+        client
+            .send(encode_frame(Codec::Json, &subscribe).unwrap())
+            .await
+            .unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        assert_eq!(state.registry().binding_count("remaining"), 1);
+    }
+
+    #[test]
+    fn sign_in_must_finish_before_the_deadline() {
+        let state = AppState::new(config());
+        let token = test_token();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let result = authenticate_before_deadline(
+            || {
+                assert!(
+                    Instant::now() < deadline,
+                    "verification started after the deadline"
+                );
+                let claims = state
+                    .handshake_verifier()
+                    .unwrap()
+                    .validate(&token)
+                    .unwrap();
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                Ok(claims)
+            },
+            Some(deadline),
+        );
+
+        assert!(matches!(result, Err(SignInError::Deadline)));
     }
 
     #[test]
     fn reload_resize_cannot_restore_a_retired_subscription() {
         let state = AppState::new(config());
-        let receivers = SubscriptionReceivers::default();
+        let receivers = Arc::new(SubscriptionReceivers::default());
         let (tx, rx) = event_channel(1);
-        state.register_event_sender(1, "s", tx, 1);
         receivers.insert("s".into(), rx);
-        state.registry().subscribe("events", 1, "s".into(), None);
+        state.register_event_sender(
+            "events",
+            Binding {
+                conn_id: 1,
+                sub_id: "s".into(),
+                key: None,
+            },
+            tx,
+            1,
+            Some(receivers.clone()),
+        );
 
         // Dispatch retires the subscription after reload sees it live.
-        assert!(state.subscription_sender(1, "s").is_some());
+        assert!(state.sub_sender(1, "s").is_some());
         for _ in 0..2 {
             dispatch(
                 &state,
@@ -929,7 +1082,8 @@ mod tests {
             );
         }
         assert_eq!(state.registry().binding_count("events"), 0);
-        assert!(!resize_subscription(&state, 1, &receivers, "s", 2));
-        assert!(state.subscription_sender(1, "s").is_none());
+        state.resize_subscription(1, "s", 2);
+        assert!(state.sub_sender(1, "s").is_none());
+        assert!(receivers.streams.lock().unwrap().is_empty());
     }
 }
