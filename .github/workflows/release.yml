@@ -334,19 +334,36 @@ jobs:
   homebrew-tap:
     needs: github-release
     runs-on: ubuntu-latest
+    concurrency:
+      group: wss-mux-homebrew-formula
+      queue: max
     permissions:
       contents: read
     env:
       REF_NAME: ${{ github.ref_name }}
       REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout tap
+        uses: actions/checkout@v4
+        with:
+          repository: alternet-dev/homebrew-tap
+          path: tap
+          persist-credentials: false
+
+      - name: Checkout release source
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: source
           persist-credentials: false
 
+      - name: Check formula version
+        id: formula-version
+        working-directory: tap
+        run: ruby ../source/scripts/release/check-homebrew-formula.rb Formula/wss-mux.rb
+
       - name: Render formula
+        if: steps.formula-version.outputs.update == 'true'
         run: |
           set -euo pipefail
           bash source/scripts/release/render-homebrew-formula.sh \
@@ -354,6 +371,7 @@ jobs:
             > "$RUNNER_TEMP/wss-mux.rb"
 
       - name: Mint tap-write token
+        if: steps.formula-version.outputs.update == 'true'
         id: app-token
         uses: actions/create-github-app-token@v2
         with:
@@ -363,6 +381,7 @@ jobs:
           repositories: homebrew-tap
 
       - name: Resolve App bot user id
+        if: steps.formula-version.outputs.update == 'true'
         id: bot
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -372,16 +391,11 @@ jobs:
           user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout tap
-        uses: actions/checkout@v4
-        with:
-          repository: alternet-dev/homebrew-tap
-          token: ${{ steps.app-token.outputs.token }}
-          path: tap
-
       - name: Commit + push to tap
+        if: steps.formula-version.outputs.update == 'true'
         working-directory: tap
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
         run: |
@@ -395,5 +409,5 @@ jobs:
             exit 0
           fi
           git commit -m "wss-mux $REF_NAME"
-          # If another update wins the push, rerun from the new tap tip.
-          git push
+          # A concurrent push outside this job requires a fresh version check on retry.
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push
