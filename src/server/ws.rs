@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::future::{pending, poll_fn, Future};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -88,22 +89,9 @@ pub(super) async fn ws_route(State(state): State<AppState>, mut request: Request
             Codec::Cbor => SUBPROTOCOL_CBOR,
         }),
     );
-    let max = state.config().max_frame_bytes;
-    let config = WebSocketConfig {
-        max_frame_size: Some(max),
-        max_message_size: Some(max),
-        ..WebSocketConfig::default()
-    };
     tokio::spawn(async move {
         if let Ok(upgraded) = upgrade.await {
-            let activity =
-                (!state.config().ping_interval.is_zero()).then(|| Mutex::new(Instant::now()));
-            let io = ActivityIo {
-                inner: TokioIo::new(upgraded),
-                last_read: activity.as_ref(),
-            };
-            let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
-            handle_socket(socket, state, codec, activity.as_ref()).await;
+            handle_socket(TokioIo::new(upgraded), state, codec).await;
         }
     });
     response
@@ -111,12 +99,13 @@ pub(super) async fn ws_route(State(state): State<AppState>, mut request: Request
 
 // The codec can consume multiple fragments before producing one message.
 // Record inbound activity at the transport so every read counts.
-struct ActivityIo<'a, T> {
+struct SocketIo<'a, T> {
     inner: T,
     last_read: Option<&'a Mutex<Instant>>,
+    reading: &'a AtomicBool,
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<'_, T> {
+impl<T: AsyncRead + Unpin> AsyncRead for SocketIo<'_, T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -134,17 +123,27 @@ impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<'_, T> {
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<'_, T> {
+impl<T: AsyncWrite + Unpin> AsyncWrite for SocketIo<'_, T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+        let this = self.get_mut();
+        // Tungstenite also tries to flush control replies while reading.
+        // Only the writer may send them, under its write deadline.
+        if this.reading.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_write(cx, bytes)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        if this.reading.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -268,18 +267,11 @@ impl From<SendError> for SocketEnd {
 struct SocketOutput {
     replies: ControlTx,
     receivers: SubscriptionReceivers,
-    pong_pending: Notify,
-    pong_flushed: Notify,
 }
 
-async fn handle_socket(
-    socket: impl Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin,
-    state: AppState,
-    codec: Codec,
-    activity: Option<&Mutex<Instant>>,
-) {
+async fn handle_socket(io: impl AsyncRead + AsyncWrite + Unpin, state: AppState, codec: Codec) {
     let auth_state = state.clone();
-    handle_socket_with_verifier(socket, state, codec, activity, move |token| {
+    handle_socket_with_verifier(io, state, codec, move |token| {
         match (auth_state.handshake_verifier(), auth_state.oidc_verifier()) {
             (Some(v), _) => v.validate(&token),
             (_, Some(o)) => o.validate(&token, &auth_state.jwks()),
@@ -290,13 +282,25 @@ async fn handle_socket(
 }
 
 async fn handle_socket_with_verifier(
-    socket: impl Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin,
+    io: impl AsyncRead + AsyncWrite + Unpin,
     state: AppState,
     codec: Codec,
-    activity: Option<&Mutex<Instant>>,
     validate: impl FnOnce(String) -> Result<Claims, AuthError> + Send + 'static,
 ) {
     let cfg = state.config();
+    let activity = (!cfg.ping_interval.is_zero()).then(|| Mutex::new(Instant::now()));
+    let reading = AtomicBool::new(false);
+    let io = SocketIo {
+        inner: io,
+        last_read: activity.as_ref(),
+        reading: &reading,
+    };
+    let config = WebSocketConfig {
+        max_frame_size: Some(cfg.max_frame_bytes),
+        max_message_size: Some(cfg.max_frame_bytes),
+        ..WebSocketConfig::default()
+    };
+    let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
     let reply_full = Arc::new(Notify::new());
     let (control_tx, control_rx) = control_channel(
         cfg.max_subscriptions + WS_REPLY_HEADROOM,
@@ -309,8 +313,6 @@ async fn handle_socket_with_verifier(
     let output = SocketOutput {
         replies: control_tx,
         receivers: SubscriptionReceivers::default(),
-        pong_pending: Notify::new(),
-        pong_flushed: Notify::new(),
     };
     let (mut sink, mut stream) = socket.split();
     let connection_limit = async {
@@ -318,7 +320,7 @@ async fn handle_socket_with_verifier(
             biased;
             _ = reply_full.notified() => ConnectionLimit::ReplyQueue,
             _ = async {
-                if let Some(activity) = activity {
+                if let Some(activity) = activity.as_ref() {
                     wait_for_inactivity(activity, cfg.ping_interval).await;
                 } else {
                     pending::<()>().await;
@@ -329,7 +331,13 @@ async fn handle_socket_with_verifier(
     tokio::pin!(connection_limit);
 
     let end = {
-        let reader = reader_loop(&mut stream, conn_id, &state, &output, codec, validate);
+        let read = futures_util::stream::poll_fn(|cx| {
+            reading.store(true, Ordering::Relaxed);
+            let result = stream.poll_next_unpin(cx);
+            reading.store(false, Ordering::Relaxed);
+            result
+        });
+        let reader = reader_loop(read, conn_id, &state, &output, codec, validate);
         let writer = writer_loop(
             &mut sink,
             control_rx,
@@ -461,13 +469,6 @@ async fn writer_loop(
     loop {
         let outbound = tokio::select! {
             biased;
-            _ = output.pong_pending.notified() => {
-                if !write_with_deadline(writer.flush(), write_timeout).await? {
-                    return Ok(());
-                }
-                output.pong_flushed.notify_one();
-                continue;
-            }
             _ = async { pings.as_mut().unwrap().tick().await }, if pings.is_some() => {
                 if !write_message(writer, Message::Ping(Vec::new()), write_timeout).await? {
                     return Ok(());
@@ -490,6 +491,12 @@ async fn writer_loop(
         };
         let message = match outbound {
             Outbound::Error(reply) => encode_frame(codec, &ServerFrame::from(reply)),
+            Outbound::FlushPong => {
+                if !write_with_deadline(writer.flush(), write_timeout).await? {
+                    return Ok(());
+                }
+                continue;
+            }
             Outbound::Close {
                 code,
                 reason,
@@ -675,7 +682,6 @@ async fn reader_loop(
     // SIGHUP swap, not the value already in place when this task starts.
     let mut manifest_rx = state.subscribe_manifest();
     let mut manifest_active = true;
-    let mut awaiting_pong = false;
     let replies = &output.replies;
     let receivers = &output.receivers;
     Ok(loop {
@@ -702,11 +708,7 @@ async fn reader_loop(
                 }
                 continue;
             }
-            _ = output.pong_flushed.notified(), if awaiting_pong => {
-                awaiting_pong = false;
-                continue;
-            }
-            msg = reader.next(), if !awaiting_pong => match msg {
+            msg = reader.next() => match msg {
                 Some(m) => m,
                 None => break ReadEnd::Disconnected,
             }
@@ -731,11 +733,10 @@ async fn reader_loop(
                 break ReadEnd::protocol_error(ProtocolError::BadFrame)
             }
             Message::Close(_) => break ReadEnd::PeerClose,
-            // Tungstenite queues the matching Pong during the read. Pause
-            // reads so only the writer can flush it, under its deadline.
+            // Tungstenite queues the Pong. Reserve a reply slot and keep
+            // reading so inbound traffic still refreshes the idle deadline.
             Message::Ping(_) => {
-                awaiting_pong = true;
-                output.pong_pending.notify_one();
+                replies.try_send(Outbound::FlushPong)?;
                 continue;
             }
             Message::Pong(_) | Message::Frame(_) => continue,
@@ -1020,12 +1021,15 @@ mod tests {
         cfg.ping_interval = Duration::ZERO;
         let state = AppState::new(cfg);
         allow_events(&state);
-        let (server, client) = tokio::io::duplex(512);
-        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (mut server, client) = tokio::io::duplex(512);
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         // Fill the outbound transport before the writer starts.
-        server.send(Message::Text("x".repeat(508))).await.unwrap();
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        WebSocketStream::from_raw_socket(&mut server, Role::Server, None)
+            .await
+            .send(Message::Text("x".repeat(508)))
+            .await
+            .unwrap();
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         sign_in_and_subscribe(&mut client).await;
         drive_until(connection.as_mut(), || {
@@ -1051,14 +1055,8 @@ mod tests {
         let state = AppState::new(cfg);
         allow_events(&state);
         let (server, client) = tokio::io::duplex(512);
-        let last_read = Mutex::new(Instant::now());
-        let server = ActivityIo {
-            inner: server,
-            last_read: Some(&last_read),
-        };
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, Some(&last_read));
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         sign_in_and_subscribe(&mut client).await;
         drive_until(connection.as_mut(), || {
@@ -1101,9 +1099,8 @@ mod tests {
         let limit = cfg.max_subscriptions + WS_REPLY_HEADROOM;
         let state = AppState::new(cfg);
         let (server, client) = tokio::io::duplex(512);
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         assert!(poll_once(connection.as_mut()).await.is_pending());
 
@@ -1133,9 +1130,8 @@ mod tests {
         let state = AppState::new(cfg);
         allow_events(&state);
         let (server, client) = tokio::io::duplex(512);
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         sign_in_and_subscribe(&mut client).await;
         drive_until(connection.as_mut(), || {
@@ -1196,10 +1192,8 @@ mod tests {
         let state = AppState::new(cfg);
         allow_events(&state);
         let (server, client) = tokio::io::duplex(512);
-        let last_read = Mutex::new(Instant::now());
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, Some(&last_read));
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         sign_in_and_subscribe(&mut client).await;
         drive_until(connection.as_mut(), || {
@@ -1234,12 +1228,15 @@ mod tests {
         cfg.write_timeout = Duration::from_secs(1);
         cfg.ping_interval = Duration::ZERO;
         let state = AppState::new(cfg);
-        let (server, client) = tokio::io::duplex(16);
-        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (mut server, client) = tokio::io::duplex(16);
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let pending = Message::Text("x".repeat(14));
-        server.send(pending.clone()).await.unwrap();
-        let connection = handle_socket(server, state, Codec::Json, None);
+        WebSocketStream::from_raw_socket(&mut server, Role::Server, None)
+            .await
+            .send(pending.clone())
+            .await
+            .unwrap();
+        let connection = handle_socket(server, state, Codec::Json);
         tokio::pin!(connection);
 
         let close = close_message(1000, "done".into());
@@ -1266,9 +1263,8 @@ mod tests {
         let limit = cfg.max_subscriptions + WS_REPLY_HEADROOM;
         let state = AppState::new(cfg);
         let (server, client) = tokio::io::duplex(512);
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
         assert!(poll_once(connection.as_mut()).await.is_pending());
 
@@ -1320,11 +1316,6 @@ mod tests {
         cfg.max_frame_bytes = FRAME_LIMIT;
         cfg.write_timeout = Duration::ZERO;
         cfg.ping_interval = Duration::ZERO;
-        let size_limits = WebSocketConfig {
-            max_frame_size: Some(cfg.max_frame_bytes),
-            max_message_size: Some(cfg.max_frame_bytes),
-            ..WebSocketConfig::default()
-        };
         let state = AppState::new(cfg);
         state.set_manifest(
             Manifest::from_str(
@@ -1334,10 +1325,8 @@ mod tests {
             .unwrap(),
         );
         let (server, client) = tokio::io::duplex(1024);
-        let server =
-            WebSocketStream::from_raw_socket(server, Role::Server, Some(size_limits)).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
 
         for frame in [
@@ -1403,9 +1392,8 @@ mod tests {
         };
         state.set_manifest(manifest("events"));
         let (server, client) = tokio::io::duplex(512);
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        let connection = handle_socket(server, state.clone(), Codec::Json);
         tokio::pin!(connection);
 
         client
@@ -1499,7 +1487,6 @@ mod tests {
         let state = AppState::new(cfg);
         let auth_state = state.clone();
         let (server, client) = tokio::io::duplex(512);
-        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let (started, verification_started) = tokio::sync::oneshot::channel();
         let (release, wait_for_release) = std::sync::mpsc::channel();
@@ -1521,7 +1508,6 @@ mod tests {
             server,
             state.clone(),
             Codec::Json,
-            None,
             move |token| {
                 let claims = auth_state.handshake_verifier().unwrap().validate(&token);
                 started.send(()).unwrap();

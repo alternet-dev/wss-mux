@@ -18,6 +18,7 @@ pub type ConnId = u64;
 #[derive(Debug, Clone)]
 pub(crate) enum Outbound {
     Error(ErrorReply),
+    FlushPong,
     Close {
         code: u16,
         reason: String,
