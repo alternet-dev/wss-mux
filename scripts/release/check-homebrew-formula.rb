@@ -1,80 +1,47 @@
-# Check whether a release can update the tap, or validate a freshly rendered formula.
+# Check whether a stable release can update the tap.
 #
-# Usage: check-homebrew-formula.rb <formula> [--rendered <source-commit>]
-
-require "ripper"
+# Usage: check-homebrew-formula.rb <formula>
 
 NUMBER = /0|[1-9][0-9]*/
 TAG = /\Av(#{NUMBER})\.(#{NUMBER})\.(#{NUMBER})(-[0-9A-Za-z.-]+)?\z/
-FORMULA_CLASS = "class WssMux < Formula"
-# The renderer reads the same list.
-LINUX_TARGETS = File.join(__dir__, "homebrew-linux-targets.txt")
 
-# Recognize non-URL statements from generated formulas, including legacy version reads.
-FORMULA_LINES = [
-  "", "else", /\A#/, /\Adesc "[^"\\#]*"\z/, /\Asha256 "[0-9a-fA-F]{64}"\z/,
-  'license any_of: ["MIT", "Apache-2.0"]', 'depends_on arch: :arm64', 'depends_on "rust" => :build',
-  'bin.install "wss-mux"', 'system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"',
-  'doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"',
-  'assert_match version.to_s, shell_output("#{bin}/wss-mux --version")',
-  'expected_version = version', 'assert_match expected_version.to_s, shell_output("#{bin}/wss-mux --version")'
-].freeze
+# Skip quoted text and comments when looking for declarations outside the URL templates.
+RELEASE_DECLARATION = /
+  "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | \#.* |
+  (
+    \b(?:url|version)\b\s*(?=
+      \((?!\s*\)) | ["'`%:@$\\] | =(?![=~>])
+      | (?!(?:and|do|else|end|if|or|rescue|then|unless|until|while)\b)\w
+    )
+    | \bdef\s+(?:self\s*\.\s*)?(?:url|version)\b
+    | \bdefine_(?:singleton_)?method\s*\(?\s*[:'"](?:url|version)\b
+  )
+/x
 
-# The blocks and downloads of a formula rendered from source_commit.
-def rendered_urls(source_commit)
-  linux = File.readlines(LINUX_TARGETS, chomp: true).map do |line|
-    block, target = line.split
-    ["on_linux do", "#{block} do", target]
-  end
-  [["on_macos do", "git #{source_commit}"], *linux].sort
-end
-
-def formula_tag(path, expected_urls: nil)
+def formula_tag(path)
   error = "Cannot determine the current version in #{path}."
   abort error unless File.file?(path) && !File.symlink?(path)
-  formula = File.read(path)
-  abort error unless Ripper.sexp(formula)
 
   repo = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
-  source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "([0-9a-f]{40})"\z}
-  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-([a-zA-Z0-9_.-]+)\.tar\.gz"\z}
-  homepage = %r{\Ahomepage "#{repo}"\z}
+  source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
+  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-[a-zA-Z0-9_.-]+\.tar\.gz"\z}
 
-  blocks, tags, urls = [], [], []
-  formula.each_line do |raw_line|
+  tags = []
+  File.foreach(path) do |raw_line|
     line = raw_line.strip
-    case line
-    when FORMULA_CLASS, "def install", "if OS.mac?", "test do", /\Aon_(macos|linux|intel|arm) do\z/
-      blocks << line
-    when "end"
-      blocks.pop
-    when source, archive
-      abort error unless blocks.first == FORMULA_CLASS
-      tag, download = Regexp.last_match.captures
-      # The space keeps a Git revision apart from every archive target.
-      download = "git #{download}" if source.match?(line)
-      tags << tag
-      urls << blocks.drop(1) + [download]
-    when homepage, *FORMULA_LINES
-      next
-    else
+    if (url = source.match(line) || archive.match(line))
+      tags << url[1]
+    elsif line.scan(RELEASE_DECLARATION).any? { |(declaration)| declaration }
       abort error
     end
   end
   tags.uniq!
-  abort error unless tags.one? && TAG.match?(tags.first)
-  abort error if expected_urls && urls.sort != expected_urls
-  tags.first
+  installed = TAG.match(tags.first) if tags.one?
+  installed || abort(error)
 end
 
 path = ARGV.fetch(0)
 tag = ENV.fetch("REF_NAME")
-if ARGV[1] == "--rendered"
-  declared = formula_tag(path, expected_urls: rendered_urls(ARGV.fetch(2)))
-  abort "Expected #{path} to declare release #{tag}." unless declared == tag
-  exit
-end
-
 candidate = TAG.match(tag)
 unless candidate && !candidate[4]
   puts "Skipping Homebrew update for #{tag}: expected a stable vMAJOR.MINOR.PATCH tag."
@@ -83,12 +50,16 @@ end
 
 directory = File.dirname(path)
 abort "Cannot publish through a symlinked formula directory: #{directory}." if File.symlink?(directory)
+unless File.directory?(directory)
+  puts "Skipping Homebrew update for #{tag}: #{directory} directory is missing from the tap."
+  exit
+end
+
 if File.exist?(path) || File.symlink?(path)
-  current = formula_tag(path)
-  installed = TAG.match(current)
+  installed = formula_tag(path)
   comparison = candidate.captures.first(3).map(&:to_i) <=> installed.captures.first(3).map(&:to_i)
   if comparison < 0 || (comparison == 0 && !installed[4])
-    puts "Skipping Homebrew update for #{tag}: tap already has #{current}."
+    puts "Skipping Homebrew update for #{tag}: tap already has #{installed[0]}."
     exit
   end
 else

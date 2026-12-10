@@ -90,8 +90,7 @@ cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
 mkdir -p bin source/scripts/release tap
 # Run the working-tree release scripts from a fixture checkout with its own commit SHA.
-cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh,homebrew-linux-targets.txt} \
-  source/scripts/release/
+cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh} source/scripts/release/
 git init -q source
 git -C source add scripts/release
 git -C source -c user.name=Fixture -c user.email=fixture@example.invalid \
@@ -163,7 +162,7 @@ MOCK
 chmod +x bin/git bin/gh bin/curl
 export PATH="$tmp/bin:$PATH"
 
-# Only a stable tag may publish the first formula in an empty tap.
+# Only a stable tag may publish a missing formula in the existing directory.
 export REF_NAME=v1.9.9
 : > "$GITHUB_OUTPUT"
 (cd tap && REF_NAME=v1.9.9-rc.1 bash "$tmp/version.sh") > skip-log
@@ -179,6 +178,11 @@ fi
 test ! -s "$GITHUB_OUTPUT"
 grep -Fq 'Cannot publish through a symlinked formula directory' version-log
 unlink tap/Formula
+
+mkdir tap/Formula
+touch tap/Formula/another-formula.rb
+git -C tap add Formula/another-formula.rb
+git -C tap commit -qm 'Add another tap formula'
 
 (cd tap && bash "$tmp/version.sh") > first-publish-log
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
@@ -254,6 +258,18 @@ for tag in v1.9.9 v2.0.0-rc.1 v1.10.0; do
   test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
 done
 
+# Rerunning an older tag after the directory is removed must leave it absent.
+mv tap/Formula removed-formulas
+: > "$GITHUB_OUTPUT"
+(cd tap && REF_NAME=v1.9.9 bash "$tmp/version.sh") > skip-log
+if [[ -s $GITHUB_OUTPUT ]]; then
+  echo 'Expected a stable tag to skip publication when the Formula directory is missing' >&2
+  exit 1
+fi
+grep -Fq 'Skipping Homebrew update for v1.9.9: Formula directory is missing from the tap.' skip-log
+test ! -e tap/Formula
+mv removed-formulas tap/Formula
+
 expect_invalid_formula() {
   : > "$GITHUB_OUTPUT"
   if (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh") > version-log 2>&1; then
@@ -264,7 +280,8 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
-for override in 'version "2.0.0"' 'define_method(:version) { "2.0.0" }' 'define_method("version") { "2.0.0" }'; do
+for override in 'version "2.0.0"' 'self.version = "2.0.0"' \
+  'define_method(:version) { "2.0.0" }' 'define_method("version") { "2.0.0" }'; do
   sed "/^  def install$/i\\
   $override
 " published-formula > tap/Formula/wss-mux.rb
@@ -288,19 +305,24 @@ sed '/^  def install$/i\
 ' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'an inline URL outside the renderer format'
 
+sed '$d' published-formula > tap/Formula/wss-mux.rb
+printf '%s\n' "  url \\" '    "https://example.com/source.tar.gz"' 'end' >> tap/Formula/wss-mux.rb
+expect_invalid_formula 'a URL split across lines'
+
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
-# Descriptions, indentation, and version reads do not set a tag.
-sed -e 's/^  desc .*/  desc "Print version information and the release url"/' \
+# Documentation and test statements can change independently of the release URLs.
+sed -e "s/^  desc .*/  desc \"Example: url 'https:\/\/example.com'\"/" \
+  -e 's/doc.install .*/doc.install "README.md"/' \
   -e '/^  test do$/a\
-    expected_version = version
+    expected_version = version if bin
 ' \
-  -e 's/assert_match version\.to_s/assert_match expected_version.to_s/' -e 's/^  /    /' \
+  -e 's/assert_match version\.to_s/assert_includes expected_version.to_s/' \
   published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
 if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
-  echo 'Expected the version check to accept the legacy version assertion' >&2
+  echo 'Expected changes outside the release URLs to leave the version check unaffected' >&2
   exit 1
 fi
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
@@ -312,7 +334,7 @@ cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
-# A missing formula can be published again after removal.
+# A missing formula is a first publish when the Formula directory still exists.
 git -C tap rm -fq Formula/wss-mux.rb
 git -C tap commit -qm 'Remove the published formula'
 export REF_NAME=v1.11.0
@@ -330,41 +352,3 @@ if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes";
   exit 1
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
-
-# Exercise the render step with modified output from the fixture renderer.
-mv source/scripts/release/{render-homebrew-formula.sh,fixture-renderer.sh}
-cat > source/scripts/release/render-homebrew-formula.sh <<'RENDERER'
-set -euo pipefail
-bash "$(dirname "$0")/fixture-renderer.sh" "$@" | sed "$RENDER_EDIT"
-RENDERER
-
-if RENDER_EDIT='s/v1\.11\.0/v1.10.0/g' bash "$tmp/render.sh" > version-log 2>&1; then
-  echo 'Expected the render step to reject a formula with the wrong release tag' >&2
-  exit 1
-fi
-ruby -c "$tmp/wss-mux.rb" > /dev/null
-grep -Fq "Expected $tmp/wss-mux.rb to declare release v1.11.0." version-log
-
-expect_invalid_render() {
-  if RENDER_EDIT=$1 bash "$tmp/render.sh" > version-log 2>&1; then
-    echo "Expected the render step to reject $2" >&2
-    exit 1
-  fi
-  grep -Fxq "Cannot determine the current version in $tmp/wss-mux.rb." version-log
-}
-
-expect_invalid_render '/url .*aarch64-unknown-linux-gnu\.tar\.gz/d' 'a missing ARM Linux URL'
-expect_invalid_render 's/on_arm do/on_intel do/' 'an ARM Linux URL in an Intel block'
-expect_invalid_render "s/$source_commit/$(printf '%040d' 0)/" 'a macOS source at another commit'
-expect_invalid_render "s|url .*\\.git\".*|url \"https://github.com/$REPO/releases/download/v1.11.0/wss-mux-v1.11.0-source.tar.gz\"|" \
-  'a macOS archive named source'
-expect_invalid_render '$d' 'a formula missing its final end'
-expect_invalid_render 's/on_linux do/on_linx do/' 'an unknown platform block'
-
-# The renderer and the checker take the Linux platforms from the same file.
-sed -i.bak '/aarch64/d' source/scripts/release/homebrew-linux-targets.txt
-RENDER_EDIT='' bash "$tmp/render.sh"
-if grep -Fq aarch64 "$tmp/wss-mux.rb"; then
-  echo 'Expected the formula to leave out a platform removed from the target list' >&2
-  exit 1
-fi

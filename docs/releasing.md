@@ -46,17 +46,13 @@ Actions reruns use the original workflow revision, not the current default
 branch. A Homebrew job from before the version check was added can
 overwrite a newer formula. Use the next qualifying stable release.
 
-The version check logs a skip for non-stable tags and tags at or below the
-current version. When `Formula/wss-mux.rb` is absent, the job treats the
-stable tag as a first publish.
+The version check logs a skip for non-stable tags, tags at or below the
+current version, and a missing `Formula` directory. When the directory
+exists and `Formula/wss-mux.rb` is absent, the job treats a stable tag as
+a first publish.
 
-The job reads the tag from generated URL declarations. It stops before
-requesting tap write access if the formula path or directory is a symlink,
-the formula has invalid Ruby syntax or an unrecognized statement, or the
-release URLs are missing or disagree on the tag. The job uses the checker
-and renderer from the release workflow's commit. The rendered formula must
-pin the macOS source to that commit and declare an archive for each platform
-in `scripts/release/homebrew-linux-targets.txt`. Every URL must specify the
-requested tag.
-[Source and Linux archive URL templates](https://github.com/alternet-dev/wss-mux/blob/d47c63c2709a6625971a288651123fbeef8f4470/scripts/release/render-homebrew-formula.sh#L45-L59).
-[Legacy macOS archive URL template](https://github.com/alternet-dev/wss-mux/blob/726aeacb09810fa94a820b156c1a7e55c49210d7/scripts/release/render-homebrew-formula.sh#L38-L54).
+The job reads the installed tag from the formula's release URL lines. It
+stops before requesting tap write access if the formula path or directory
+is a symlink, if a URL or version declaration differs from the renderer's
+URL formats, or if the release URLs are missing or disagree on the tag.
+The check accepts the archive URLs used by the previous macOS formula.

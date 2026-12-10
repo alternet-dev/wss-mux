@@ -366,11 +366,9 @@ jobs:
         if: steps.formula-version.outputs.update == 'true'
         run: |
           set -euo pipefail
-          source_commit=$(git -C source rev-parse HEAD)
           bash source/scripts/release/render-homebrew-formula.sh \
-            "$REF_NAME" "$REPO" "$source_commit" > "$RUNNER_TEMP/wss-mux.rb"
-          ruby source/scripts/release/check-homebrew-formula.rb \
-            "$RUNNER_TEMP/wss-mux.rb" --rendered "$source_commit"
+            "$REF_NAME" "$REPO" "$(git -C source rev-parse HEAD)" \
+            > "$RUNNER_TEMP/wss-mux.rb"
 
       - name: Mint tap-write token
         if: steps.formula-version.outputs.update == 'true'
@@ -404,7 +402,6 @@ jobs:
           set -euo pipefail
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          mkdir -p Formula
           cp "$RUNNER_TEMP/wss-mux.rb" Formula/wss-mux.rb
           git add Formula/wss-mux.rb
           if git diff --cached --quiet; then

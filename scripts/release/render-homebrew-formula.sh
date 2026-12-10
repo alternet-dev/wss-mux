@@ -33,14 +33,8 @@ fetch_sha() {
   printf '%s\n' "$sha"
 }
 
-# The formula checker reads the same list.
-LINUX_BLOCKS=$(
-  while read -r block target; do
-    sha=$(fetch_sha "$target") || exit 1
-    printf '    %s do\n      url "%s"\n      sha256 "%s"\n    end\n' \
-      "$block" "${BASE_URL}/wss-mux-${TAG_PATH}-${target}.tar.gz" "$sha"
-  done < "$(dirname "$0")/homebrew-linux-targets.txt"
-)
+SHA_LINUX_X86=$(fetch_sha x86_64-unknown-linux-gnu)
+SHA_LINUX_ARM=$(fetch_sha aarch64-unknown-linux-gnu)
 
 cat <<EOF
 class WssMux < Formula
@@ -55,7 +49,14 @@ class WssMux < Formula
   end
 
   on_linux do
-${LINUX_BLOCKS}
+    on_intel do
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "${SHA_LINUX_X86}"
+    end
+    on_arm do
+      url "${BASE_URL}/wss-mux-${TAG_PATH}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "${SHA_LINUX_ARM}"
+    end
   end
 
   def install
