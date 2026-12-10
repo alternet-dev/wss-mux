@@ -64,15 +64,17 @@ pub fn state_with_subs(
         let conn_id = i as u64;
         let sub_id = format!("s{i}");
         let key = keyed.then(|| format!("key-{i}"));
-        let rx = state.subscribe(
-            stream,
-            Binding {
-                conn_id,
-                sub_id,
-                key,
-            },
-            cap,
-        );
+        let rx = state
+            .subscribe(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id,
+                    key,
+                },
+                cap,
+            )
+            .unwrap();
         handles.push(SubHandle(rx));
     }
     (state, handles)

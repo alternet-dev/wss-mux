@@ -791,13 +791,7 @@ async fn reader_loop(
                     continue;
                 }
                 let (duplicate, count) = state.subscription_status(conn_id, &id);
-                if duplicate {
-                    let _ = replies
-                        .ordinary
-                        .try_send(ProtocolError::DuplicateSubscriptionId { id }.to_outbound());
-                    continue;
-                }
-                if count >= cfg.max_subscriptions {
+                if !duplicate && count >= cfg.max_subscriptions {
                     let reply =
                         ProtocolError::RateLimited { id: Some(id) }.to_outbound_with_message(
                             format!("subscription limit of {} exceeded", cfg.max_subscriptions),
@@ -813,15 +807,17 @@ async fn reader_loop(
                     &stream,
                     state.config().queue_depth,
                 );
-                let sub_rx = state.subscribe(
-                    &stream,
-                    Binding {
-                        conn_id,
-                        sub_id: id.clone(),
-                        key,
-                    },
-                    cap,
-                );
+                let binding = Binding {
+                    conn_id,
+                    sub_id: id.clone(),
+                    key,
+                };
+                let Some(sub_rx) = state.subscribe(&stream, binding, cap) else {
+                    let _ = replies
+                        .ordinary
+                        .try_send(ProtocolError::DuplicateSubscriptionId { id }.to_outbound());
+                    continue;
+                };
                 receivers.insert(id, sub_rx, cfg.max_subscriptions);
             }
             (ClientFrame::Unsubscribe { id }, Some(_)) => {
@@ -1269,15 +1265,17 @@ mod tests {
     fn retiring_a_subscription_does_not_wait_for_the_writer_map() {
         let state = AppState::new(config());
         let receivers = SubscriptionReceivers::default();
-        let rx = state.subscribe(
-            "events",
-            Binding {
-                conn_id: 1,
-                sub_id: "s".into(),
-                key: None,
-            },
-            1,
-        );
+        let rx = state
+            .subscribe(
+                "events",
+                Binding {
+                    conn_id: 1,
+                    sub_id: "s".into(),
+                    key: None,
+                },
+                1,
+            )
+            .unwrap();
         receivers.insert("s".into(), rx, 1);
         let writer_map = receivers.streams.lock().unwrap();
         let (done, result) = std::sync::mpsc::channel();
@@ -1302,15 +1300,17 @@ mod tests {
         dispatch.join().unwrap();
         assert_eq!(result.expect("retirement waited for the writer map"), 1);
         assert_eq!(state.metrics().subscriptions_active.get(), 0);
-        let next_rx = state.subscribe(
-            "events",
-            Binding {
-                conn_id: 1,
-                sub_id: "next".into(),
-                key: None,
-            },
-            1,
-        );
+        let next_rx = state
+            .subscribe(
+                "events",
+                Binding {
+                    conn_id: 1,
+                    sub_id: "next".into(),
+                    key: None,
+                },
+                1,
+            )
+            .unwrap();
         receivers.insert("next".into(), next_rx, 1);
         let streams = receivers.streams.lock().unwrap();
         assert_eq!(streams.len(), 1, "receiver slots must remain bounded");
@@ -1321,15 +1321,17 @@ mod tests {
     async fn reload_resize_cannot_restore_a_retired_subscription() {
         let state = AppState::new(config());
         let receivers = SubscriptionReceivers::default();
-        let rx = state.subscribe(
-            "events",
-            Binding {
-                conn_id: 1,
-                sub_id: "s".into(),
-                key: None,
-            },
-            1,
-        );
+        let rx = state
+            .subscribe(
+                "events",
+                Binding {
+                    conn_id: 1,
+                    sub_id: "s".into(),
+                    key: None,
+                },
+                1,
+            )
+            .unwrap();
         receivers.insert("s".into(), rx, 1);
 
         // Dispatch retires the subscription after reload sees it live.

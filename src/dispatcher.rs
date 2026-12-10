@@ -162,15 +162,17 @@ mod tests {
     }
 
     fn subscribe(state: &AppState, conn: u64, sub: &str, stream: &str, cap: usize) -> OutboundRx {
-        state.subscribe(
-            stream,
-            Binding {
-                conn_id: conn,
-                sub_id: sub.into(),
-                key: None,
-            },
-            cap,
-        )
+        state
+            .subscribe(
+                stream,
+                Binding {
+                    conn_id: conn,
+                    sub_id: sub.into(),
+                    key: None,
+                },
+                cap,
+            )
+            .unwrap()
     }
 
     #[test]
@@ -258,15 +260,17 @@ mod tests {
     fn a_matched_sender_cannot_route_to_a_reused_subscription_id() {
         let state = AppState::new(test_config(8));
         let register = |key: &str| {
-            state.subscribe(
-                "chat_messages",
-                Binding {
-                    conn_id: 1,
-                    sub_id: "same-id".into(),
-                    key: Some(key.into()),
-                },
-                8,
-            )
+            state
+                .subscribe(
+                    "chat_messages",
+                    Binding {
+                        conn_id: 1,
+                        sub_id: "same-id".into(),
+                        key: Some(key.into()),
+                    },
+                    8,
+                )
+                .unwrap()
         };
         let old_rx = register("old-key");
         let matched = state

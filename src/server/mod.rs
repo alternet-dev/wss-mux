@@ -5,7 +5,7 @@ mod ws;
 
 use self::metrics::Metrics;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -567,23 +567,28 @@ impl AppState {
     }
 
     /// Register a binding with a new event queue and return its receiver.
-    /// The caller supplies an unused subscription ID for the connection.
-    pub fn subscribe(&self, stream: &str, binding: Binding, cap: usize) -> OutboundRx {
+    /// Returns `None` and changes nothing when the connection already has a
+    /// subscription with this ID, on any stream.
+    pub fn subscribe(&self, stream: &str, binding: Binding, cap: usize) -> Option<OutboundRx> {
         let (tx, rx) = event_channel(cap);
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
-        self.inner.registry.subscribe_with(stream, binding, || {
-            self.inner.sub_senders.entry(conn_id).or_default().insert(
-                id,
-                Subscription {
-                    tx,
-                    cap,
-                    stream: stream.to_owned(),
-                },
-            );
+        let registered = self.inner.registry.subscribe_if(stream, binding, || {
+            // Callers on different streams hold different registry locks, so
+            // check and claim the ID under the connection's map guard.
+            let mut subs = self.inner.sub_senders.entry(conn_id).or_default();
+            let Entry::Vacant(slot) = subs.entry(id) else {
+                return false;
+            };
+            slot.insert(Subscription {
+                tx,
+                cap,
+                stream: stream.to_owned(),
+            });
             self.metrics().subscriptions_active.inc();
+            true
         });
-        rx
+        registered.then_some(rx)
     }
 
     pub(crate) fn matching_subscriptions(
@@ -724,6 +729,10 @@ pub fn build_server(listener: TcpListener, state: AppState) -> std::io::Result<S
 
 /// Build the application router, including the WebSocket upgrade at `/stream`.
 /// To embed this server in another Axum application, merge this router into it.
+/// The router also handles `GET` on `/health`, `/ready`, `/metrics`, and
+/// `/events/:stream`, and `POST` on `/events`, `/events/batch`, and
+/// `/internal/relay`. Axum panics when merged routes overlap, so remove or move
+/// the host's own handlers for these routes and `GET /stream` before merging.
 /// Use [`build_server`] for a loopback backend behind a same-host peer TLS terminator.
 ///
 /// ```compile_fail
@@ -790,15 +799,17 @@ mod tests {
         assert!(state.control_sender(1).is_some());
 
         let subscribe = |id: &str, cap| {
-            state.subscribe(
-                "events",
-                Binding {
-                    conn_id: 1,
-                    sub_id: id.into(),
-                    key: None,
-                },
-                cap,
-            )
+            state
+                .subscribe(
+                    "events",
+                    Binding {
+                        conn_id: 1,
+                        sub_id: id.into(),
+                        key: None,
+                    },
+                    cap,
+                )
+                .unwrap()
         };
         let _rx = subscribe("s1", 8);
         assert!(matches!(state.sub_sender(1, "s1"), Some((_, 8))));
@@ -811,6 +822,56 @@ mod tests {
         state.remove_connection(1);
         assert!(state.control_sender(1).is_none());
         assert!(state.sub_sender(1, "s2").is_none());
+    }
+
+    #[test]
+    fn concurrent_callers_cannot_share_a_subscription_id() {
+        use crate::dispatcher::{dispatch, EventOrigin};
+
+        let state = AppState::new(cfg());
+        for conn_id in 0..100 {
+            for streams in [["first", "second"], ["first", "first"]] {
+                let start = std::sync::Barrier::new(2);
+                let subscribe = |stream| {
+                    start.wait();
+                    let binding = Binding {
+                        conn_id,
+                        sub_id: "s".into(),
+                        key: None,
+                    };
+                    Some((stream, state.subscribe(stream, binding, 8)?))
+                };
+                let mut registered: Vec<(&str, OutboundRx)> = std::thread::scope(|scope| {
+                    streams
+                        .map(|stream| scope.spawn(move || subscribe(stream)))
+                        .into_iter()
+                        .filter_map(|caller| caller.join().unwrap())
+                        .collect()
+                });
+                assert_eq!(registered.len(), 1, "both callers registered the same ID");
+                assert_eq!(state.metrics().subscriptions_active.get(), 1);
+
+                for stream in ["first", "second"] {
+                    dispatch(
+                        &state,
+                        EventEnvelope {
+                            stream: stream.into(),
+                            key: None,
+                            payload: serde_json::Value::Null,
+                        },
+                        EventOrigin::Producer,
+                    );
+                }
+                let (stream, mut rx) = registered.pop().unwrap();
+                assert_eq!(rx.try_recv().unwrap().envelope().stream, stream);
+                assert!(rx.try_recv().is_err(), "expected one event from {stream}");
+
+                state.remove_sub_sender(conn_id, "s");
+                assert_eq!(state.registry().binding_count("first"), 0);
+                assert_eq!(state.registry().binding_count("second"), 0);
+                assert_eq!(state.metrics().subscriptions_active.get(), 0);
+            }
+        }
     }
 
     #[test]

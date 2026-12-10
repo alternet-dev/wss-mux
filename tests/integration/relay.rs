@@ -21,15 +21,17 @@ use crate::common::{
 const PEER_INTEREST_TOKEN: &str = "test-peer-interest-token";
 
 fn add_interest_subscription(state: &AppState, stream: &str, key: Option<String>) -> OutboundRx {
-    state.subscribe(
-        stream,
-        Binding {
-            conn_id: state.next_conn_id(),
-            sub_id: "sub".into(),
-            key,
-        },
-        1,
-    )
+    state
+        .subscribe(
+            stream,
+            Binding {
+                conn_id: state.next_conn_id(),
+                sub_id: "sub".into(),
+                key,
+            },
+            1,
+        )
+        .unwrap()
 }
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
@@ -890,6 +892,7 @@ async fn static_startup_broadcast_delivers_once_to_local_and_remote_subscribers(
             }
         }
         assert_no_more_events(&mut client_a, Duration::from_millis(400)).await;
+        assert_no_more_events(&mut client_b, Duration::from_millis(400)).await;
         server.abort();
     }
 }

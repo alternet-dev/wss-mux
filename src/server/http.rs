@@ -394,15 +394,17 @@ pub async fn sse_read(
     let (ctl_tx, ctl_rx) = control_channel(0, None);
 
     state.register_control(conn_id, ctl_tx);
-    let sub_rx = state.subscribe(
-        &stream_name,
-        crate::registry::Binding {
-            conn_id,
-            sub_id,
-            key: query.key,
-        },
-        cap,
-    );
+    let sub_rx = state
+        .subscribe(
+            &stream_name,
+            crate::registry::Binding {
+                conn_id,
+                sub_id,
+                key: query.key,
+            },
+            cap,
+        )
+        .expect("a new connection has no subscriptions");
 
     let sub = SseSubscription {
         state: state.clone(),

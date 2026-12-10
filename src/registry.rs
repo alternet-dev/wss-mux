@@ -30,10 +30,18 @@ impl Registry {
         Self::default()
     }
 
-    pub(crate) fn subscribe_with(&self, stream: &str, binding: Binding, register: impl FnOnce()) {
+    pub(crate) fn subscribe_if(
+        &self,
+        stream: &str,
+        binding: Binding,
+        register: impl FnOnce() -> bool,
+    ) -> bool {
         let mut bindings = self.streams.entry(stream.to_owned()).or_default();
-        register();
+        if !register() {
+            return false;
+        }
         bindings.push(binding);
+        true
     }
 
     pub(crate) fn unsubscribe_if(
@@ -139,14 +147,14 @@ mod tests {
         sub_id: &str,
         key: Option<&str>,
     ) {
-        registry.subscribe_with(
+        registry.subscribe_if(
             stream,
             Binding {
                 conn_id,
                 sub_id: sub_id.into(),
                 key: key.map(str::to_owned),
             },
-            || {},
+            || true,
         );
     }
 
