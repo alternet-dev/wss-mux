@@ -141,6 +141,7 @@ All configuration is environment variables, read once at startup.
 | Var | Default | Meaning |
 |---|---|---|
 | `WSS_MUX_PUSH_AUTH_TOKEN` | — (required) | shared bearer secret for `POST /events*` |
+| `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push token, SSE read token, and HS256 signing key |
 | `WSS_MUX_HANDSHAKE_SIGNING_KEY` | — | HS256 client-token secret; optional if an Ed25519 key is set |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY` | — | Ed25519 (EdDSA) client-token public key, inline PEM |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE` | — | path to the Ed25519 public-key PEM file (alternative to inline) |
@@ -168,7 +169,7 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | namespace override; else auto-read from the ServiceAccount |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | cluster DNS domain |
 | `WSS_MUX_PEER_DNS` | — | full peer FQDN override (skips composition) |
-| `WSS_MUX_PEERS` | — | static peer CSV for a fixed fleet (no DNS) |
+| `WSS_MUX_PEERS` | — | static peer CSV. Active selective relay resolves HTTPS hostnames each round for interest refresh. |
 | `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | peer re-resolution interval |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | per-relay request timeout |
 | `WSS_MUX_PEER_CA_FILE` | — | private CA to trust for `https://` peers |
@@ -213,7 +214,15 @@ Operational notes:
   to discovered peers so every subscriber sees it, with zero new
   infrastructure. Active by default, inert with no resolvable peers
   (byte-identical to single-instance). The conventional Kubernetes
-  deploy needs no peer configuration at all.
+  deploy needs no peer configuration at all. Streams with sparse peer
+  interest can opt into `selective_relay: true` in the manifest; the
+  default remains unconditional broadcast. Selective filtering also
+  requires HTTPS peers and a fleet-shared `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`
+  distinct from the push token, SSE read token, and HS256 signing key.
+  Each receiver runs behind a same-host TLS terminator with a loopback
+  backend. See
+  [docs/operations.md](docs/operations.md#selective-relay-opt-in) for
+  the data gate and staleness tradeoff.
 
 The envelope-path and rate-limit knobs are detailed in
 [docs/embedding.md](docs/embedding.md); running multiple instances is

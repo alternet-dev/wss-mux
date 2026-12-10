@@ -94,6 +94,11 @@ pub struct OidcConfig {
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub push_auth_token: String,
+    /// Optional bearer secret dedicated to internal peer-interest
+    /// advertisements. Keeping it distinct from the producer and SSE
+    /// read tokens protects aggregate subscription keys.
+    /// Unset disables interest snapshots and relay fails open.
+    pub peer_interest_auth_token: Option<String>,
     pub handshake_keys: HandshakeKeyConfig,
     /// OIDC validation, when `WSS_MUX_OIDC_ISSUER` is set (mutually
     /// exclusive with `handshake_keys`).
@@ -273,6 +278,11 @@ pub enum ConfigError {
          WSS_MUX_PUSH_OVERLOAD_RATE is enabled"
     )]
     InvalidPushOverloadBurst,
+    #[error(
+        "WSS_MUX_PEER_INTEREST_AUTH_TOKEN must differ from WSS_MUX_PUSH_AUTH_TOKEN, \
+         WSS_MUX_READ_AUTH_TOKEN, and WSS_MUX_HANDSHAKE_SIGNING_KEY"
+    )]
+    ReusedPeerInterestToken,
     #[error("invalid WSS_MUX_PEERS: {0}")]
     InvalidPeers(#[source] peers::PeerUrlError),
     #[error(
@@ -280,6 +290,10 @@ pub enum ConfigError {
          true/false, yes/no, on/off, 1/0)"
     )]
     InvalidBool { var: &'static str, value: String },
+}
+
+fn non_blank(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 impl Config {
@@ -300,6 +314,7 @@ impl Config {
                 .parse()
                 .expect("DEFAULT_LISTEN_ADDR is a valid socket address"),
             push_auth_token,
+            peer_interest_auth_token: None,
             handshake_keys,
             oidc: None,
             manifest_path,
@@ -325,6 +340,22 @@ impl Config {
         }
     }
 
+    pub(crate) fn normalize_peer_interest_token(&mut self) -> Result<(), ConfigError> {
+        self.peer_interest_auth_token = non_blank(self.peer_interest_auth_token.take());
+        if self
+            .peer_interest_auth_token
+            .as_deref()
+            .is_some_and(|token| {
+                token == self.push_auth_token.trim()
+                    || Some(token) == self.read_auth_token.as_deref().map(str::trim)
+                    || Some(token) == self.handshake_keys.hs256_secret.as_deref().map(str::trim)
+            })
+        {
+            return Err(ConfigError::ReusedPeerInterestToken);
+        }
+        Ok(())
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_getter(|k| std::env::var(k).ok())
     }
@@ -344,6 +375,7 @@ impl Config {
 
         let push_auth_token = get("WSS_MUX_PUSH_AUTH_TOKEN")
             .ok_or(ConfigError::Missing("WSS_MUX_PUSH_AUTH_TOKEN"))?;
+        let peer_interest_auth_token = get("WSS_MUX_PEER_INTEREST_AUTH_TOKEN");
 
         let hs256_secret = get("WSS_MUX_HANDSHAKE_SIGNING_KEY");
         let ed25519_public_pem = match get("WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY") {
@@ -480,10 +512,6 @@ impl Config {
             burst
         };
 
-        let non_blank = |v: Option<String>| -> Option<String> {
-            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        };
-
         // Auth method: OIDC issuer XOR handshake key(s). Both ⇒ error
         // (one trust root); neither ⇒ error (no way to validate).
         let oidc_issuer = non_blank(get("WSS_MUX_OIDC_ISSUER"));
@@ -562,9 +590,10 @@ impl Config {
             client_key: non_blank(get("WSS_MUX_PEER_CLIENT_KEY")).map(PathBuf::from),
         };
 
-        Ok(Config {
+        let mut config = Config {
             listen_addr,
             push_auth_token,
+            peer_interest_auth_token,
             handshake_keys,
             oidc,
             manifest_path,
@@ -587,7 +616,9 @@ impl Config {
             relay_coalesce_max_events,
             relay_queue_depth,
             peers,
-        })
+        };
+        config.normalize_peer_interest_token()?;
+        Ok(config)
     }
 }
 
@@ -631,6 +662,37 @@ mod tests {
         assert_eq!(cfg.envelope_stream_path, "stream");
         assert_eq!(cfg.envelope_key_path, "key");
         assert_eq!(cfg.envelope_payload_path, "payload");
+        assert!(cfg.peer_interest_auth_token.is_none());
+    }
+
+    #[test]
+    fn peer_interest_token_is_optional_and_trims_blank_values() {
+        let mut configured = minimal();
+        configured.push(("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " peer-secret "));
+        assert_eq!(
+            Config::from_getter(env(&configured))
+                .expect("config")
+                .peer_interest_auth_token
+                .as_deref(),
+            Some("peer-secret")
+        );
+
+        let mut blank = minimal();
+        blank.push(("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", "  "));
+        assert!(Config::from_getter(env(&blank))
+            .expect("config")
+            .peer_interest_auth_token
+            .is_none());
+    }
+
+    #[test]
+    fn rejects_producer_token_as_interest_token() {
+        let mut vars = minimal();
+        vars.push(("WSS_MUX_PEER_INTEREST_AUTH_TOKEN", " push-secret "));
+        assert!(matches!(
+            Config::from_getter(env(&vars)),
+            Err(ConfigError::ReusedPeerInterestToken)
+        ));
     }
 
     #[test]

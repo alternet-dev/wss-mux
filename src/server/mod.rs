@@ -5,27 +5,85 @@ pub mod ws;
 
 use self::metrics::Metrics;
 
+use std::collections::{BTreeSet, HashSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{connect_info::IntoMakeServiceWithConnectInfo, ConnectInfo, State};
 use axum::http::StatusCode;
+use axum::middleware::AddExtension;
 use axum::routing::{get, post};
 use axum::Router;
 use dashmap::DashMap;
 use jsonwebtoken::jwk::JwkSet;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
 use crate::connection::{ConnId, OutboundTx};
+use crate::envelope::EventEnvelope;
 use crate::manifest::{Manifest, ManifestError};
-use crate::peers::PeerUrl;
+use crate::peers::{
+    PeerClientSettings, PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses,
+};
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::Registry;
-use crate::server::relay::RelayBatch;
+use crate::server::relay::{InterestSnapshot, RelayBatch};
+
+struct CachedPeerInterest {
+    snapshot: InterestSnapshot,
+    requested_streams: BTreeSet<String>,
+    address: SocketAddr,
+    client: reqwest::Client,
+    received_at: tokio::time::Instant,
+}
+
+impl CachedPeerInterest {
+    fn new(
+        snapshot: InterestSnapshot,
+        requested_streams: &[String],
+        address: SocketAddr,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            snapshot: snapshot.sanitize(requested_streams),
+            requested_streams: requested_streams.iter().cloned().collect(),
+            address,
+            client,
+            received_at: tokio::time::Instant::now(),
+        }
+    }
+
+    /// `None` means the stream was outside the request or the receiver
+    /// opted out, so use ordinary broadcast rather than selective routing.
+    fn wants(&self, event: &EventEnvelope) -> Option<bool> {
+        if !self.requested_streams.contains(&event.stream) {
+            return None;
+        }
+        self.snapshot.wants(event)
+    }
+}
+
+#[derive(Clone, Default)]
+struct RelayRouting {
+    peers: Arc<Vec<PeerUrl>>,
+    selective_streams: BTreeSet<String>,
+    static_interest_addresses: StaticInterestAddresses,
+}
+
+impl RelayRouting {
+    fn accepts_interest(&self, peer: &PeerUrl, address: SocketAddr) -> bool {
+        self.static_interest_addresses
+            .get(peer)
+            .map_or(true, |known| {
+                *known == StaticInterestAddress::Remote(address)
+            })
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,12 +96,19 @@ struct Inner {
     // borrow() read on the dispatch/subscribe path and a change signal
     // connections subscribe to for re-validation.
     manifest_tx: watch::Sender<Option<Arc<Manifest>>>,
-    // Discovered peer set, refreshed by the discovery task. Same
-    // watch pattern as the manifest: cheap borrow() on the relay path,
-    // single writer (the refresh task / tests via set_peers).
-    peers_tx: watch::Sender<Arc<Vec<PeerUrl>>>,
-    // Built once at startup from PeerConfig (timeout + optional TLS).
+    // Each send takes one snapshot of membership and manifest opt-ins.
+    routing: watch::Sender<Arc<RelayRouting>>,
+    // Latest aggregate interest for each peer URL, paired with the
+    // client bound to the address that advertised it. Missing or expired
+    // interest falls back to broadcast on selective streams.
+    peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
+    // Coordinates publication between background and manual refresh rounds.
+    interest_refresh_generation: Mutex<u64>,
+    // All peer clients use the TLS material loaded at startup. DNS-pinned
+    // clients are built during refresh and live alongside their snapshots.
     relay_client: reqwest::Client,
+    interest_client: Option<reqwest::Client>,
+    peer_client_settings: PeerClientSettings,
     // Built once at startup from the configured handshake key(s); a
     // bad key fails startup loudly. `None` when OIDC is configured
     // (issuer XOR handshake — there is no handshake key to build).
@@ -52,7 +117,7 @@ struct Inner {
     // `handshake_verifier` is `None` — issuer XOR handshake).
     oidc_verifier: Option<OidcVerifier>,
     // Cached OIDC JWKS, refreshed by `spawn_oidc_jwks_refresher`. Same
-    // watch pattern as `peers_tx`: cheap borrow() on the validate path,
+    // watch pattern as the manifest: cheap borrow() on the validate path,
     // single writer (the refresher / tests via set_jwks). Empty until
     // the first successful fetch (OIDC disabled ⇒ stays empty, inert).
     jwks_tx: watch::Sender<Arc<JwkSet>>,
@@ -90,8 +155,15 @@ impl AppState {
     /// Fallible constructor: builds the relay HTTP client from the peer
     /// TLS config, so a bad CA/cert path fails startup loudly rather
     /// than silently degrading.
-    pub fn try_new(config: Config) -> anyhow::Result<Self> {
-        let relay_client = crate::peers::build_relay_client(&config.peers)?;
+    pub fn try_new(mut config: Config) -> anyhow::Result<Self> {
+        config.normalize_peer_interest_token()?;
+        let peer_client_settings = PeerClientSettings::load(&config.peers)?;
+        let relay_client = peer_client_settings.build_relay_client()?;
+        let interest_client = config
+            .peer_interest_auth_token
+            .as_ref()
+            .map(|_| peer_client_settings.build_interest_client(None))
+            .transpose()?;
         // OIDC is mutually exclusive with the handshake key: build the
         // handshake verifier only when OIDC is not configured.
         let handshake_verifier = if config.oidc.is_none() {
@@ -104,7 +176,7 @@ impl AppState {
         };
         let oidc_verifier = config.oidc.as_ref().map(OidcVerifier::from_config);
         let (manifest_tx, _) = watch::channel(None);
-        let (peers_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (routing, _) = watch::channel(Arc::default());
         let (jwks_tx, _) = watch::channel(Arc::new(JwkSet { keys: Vec::new() }));
         let (relay_tx, relay_rx) = if config.peers.relay_enabled && config.relay_coalesce_ms > 0 {
             let (tx, rx) = tokio::sync::mpsc::channel(config.relay_queue_depth.max(1));
@@ -142,8 +214,12 @@ impl AppState {
             inner: Arc::new(Inner {
                 config,
                 manifest_tx,
-                peers_tx,
+                routing,
+                peer_interests: DashMap::new(),
+                interest_refresh_generation: Mutex::new(0),
                 relay_client,
+                interest_client,
+                peer_client_settings,
                 handshake_verifier,
                 oidc_verifier,
                 jwks_tx,
@@ -163,7 +239,7 @@ impl AppState {
     /// Infallible constructor for tests and call sites with a known-good
     /// (default/plaintext) peer config.
     pub fn new(config: Config) -> Self {
-        Self::try_new(config).expect("relay client build (default peer config is always valid)")
+        Self::try_new(config).expect("invalid server configuration")
     }
 
     pub fn metrics(&self) -> &Metrics {
@@ -200,12 +276,22 @@ impl AppState {
     }
 
     /// Install/replace the manifest. Called once at startup and again on
-    /// each successful SIGHUP reload. `send_replace` never errors even with
-    /// no receivers.
+    /// each successful SIGHUP reload.
     pub fn set_manifest(&self, manifest: Manifest) {
-        self.inner
-            .manifest_tx
-            .send_replace(Some(Arc::new(manifest)));
+        self.inner.manifest_tx.send_modify(|current| {
+            if self.interest_client().is_some() {
+                let streams = manifest
+                    .streams
+                    .iter()
+                    .filter(|stream| stream.selective_relay)
+                    .map(|stream| stream.name.clone())
+                    .collect();
+                self.inner.routing.send_modify(|routing| {
+                    Arc::make_mut(routing).selective_streams = streams;
+                });
+            }
+            *current = Some(Arc::new(manifest));
+        });
     }
 
     /// A receiver connections `select!` on to re-validate their
@@ -217,15 +303,126 @@ impl AppState {
     /// Current peer-set snapshot. Cheap `Arc` clone, independent of a
     /// concurrent discovery refresh.
     pub fn peers(&self) -> Arc<Vec<PeerUrl>> {
-        self.inner.peers_tx.borrow().clone()
+        self.inner.routing.borrow().peers.clone()
     }
 
     /// Replace the peer set (discovery refresh task, or tests). Also
     /// publishes the `wss_mux_peers_known` gauge so it tracks the live
     /// set from a single place.
     pub fn set_peers(&self, peers: Vec<PeerUrl>) {
-        self.inner.metrics.peers_known.set(peers.len() as i64);
-        self.inner.peers_tx.send_replace(Arc::new(peers));
+        self.inner.routing.send_if_modified(|current| {
+            if current.peers.as_slice() == peers {
+                return false;
+            }
+            let current = Arc::make_mut(current);
+            if !self.inner.peer_interests.is_empty()
+                || !current.static_interest_addresses.is_empty()
+            {
+                let live: HashSet<_> = peers.iter().collect();
+                self.inner
+                    .peer_interests
+                    .retain(|peer, _| live.contains(peer));
+                current
+                    .static_interest_addresses
+                    .retain(|peer, _| live.contains(peer));
+            }
+            self.inner.metrics.peers_known.set(peers.len() as i64);
+            current.peers = Arc::new(peers);
+            true
+        });
+    }
+
+    fn set_static_interest_address(&self, peer: &PeerUrl, address: Option<StaticInterestAddress>) {
+        self.inner.routing.send_if_modified(|current| {
+            if current.static_interest_addresses.get(peer).copied() == address
+                || !current.peers.contains(peer)
+            {
+                return false;
+            }
+            let current = Arc::make_mut(current);
+            if let Some(address) = address {
+                current
+                    .static_interest_addresses
+                    .insert(peer.clone(), address);
+            } else {
+                current.static_interest_addresses.remove(peer);
+            }
+            let stale = self
+                .inner
+                .peer_interests
+                .get(peer)
+                .is_some_and(|interest| !current.accepts_interest(peer, interest.address));
+            if stale {
+                self.inner.peer_interests.remove(peer);
+            }
+            true
+        });
+    }
+
+    fn relay_routing(&self) -> Arc<RelayRouting> {
+        self.inner.routing.borrow().clone()
+    }
+
+    /// Install a peer's latest valid aggregate-interest snapshot, or
+    /// remove it when refresh failed so selective routing fails open.
+    fn set_peer_interest(&self, peer: &PeerUrl, interest: Option<CachedPeerInterest>) {
+        if let Some(entry) = interest.filter(|_| peer.scheme == Scheme::Https) {
+            // Hold the routing read lock through insertion so a completed
+            // request cannot restore interest for a removed peer or stale pin.
+            let routing = self.inner.routing.borrow();
+            if routing.peers.contains(peer) && routing.accepts_interest(peer, entry.address) {
+                self.inner
+                    .peer_interests
+                    .insert(peer.clone(), Arc::new(entry));
+            }
+        } else {
+            self.inner.peer_interests.remove(peer);
+        }
+    }
+
+    fn peer_interest(&self, peer: &PeerUrl) -> Option<Arc<CachedPeerInterest>> {
+        let peers = &self.config().peers;
+        // Give the next refresh one request timeout after its scheduled interval.
+        let max_age = peers.dns_refresh.saturating_add(peers.relay_timeout);
+        self.inner
+            .peer_interests
+            .get(peer)
+            .filter(|entry| entry.received_at.elapsed() < max_age)
+            .map(|entry| Arc::clone(&entry))
+    }
+
+    fn clear_peer_interests(&self) {
+        self.inner.routing.send_if_modified(|current| {
+            self.inner.peer_interests.clear();
+            if current.static_interest_addresses.is_empty() {
+                return false;
+            }
+            Arc::make_mut(current).static_interest_addresses.clear();
+            true
+        });
+    }
+
+    fn begin_interest_refresh(&self) -> u64 {
+        let mut generation = self
+            .inner
+            .interest_refresh_generation
+            .lock()
+            .expect("interest refresh generation mutex");
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    fn with_current_interest_refresh<T>(
+        &self,
+        generation: u64,
+        update: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let current = self
+            .inner
+            .interest_refresh_generation
+            .lock()
+            .expect("interest refresh generation mutex");
+        (*current == generation).then(update)
     }
 
     /// Current OIDC JWKS snapshot. Cheap `Arc` clone, independent of a
@@ -249,8 +446,22 @@ impl AppState {
         &self.inner.relay_client
     }
 
-    /// Relay-coalescing sender (clone per enqueue). `None` ⇒ coalescing
-    /// disabled (or peer-relay off) — caller falls back to direct relay.
+    fn interest_client(&self) -> Option<&reqwest::Client> {
+        self.inner.interest_client.as_ref()
+    }
+
+    fn build_pinned_interest_client(
+        &self,
+        host: &str,
+        address: SocketAddr,
+    ) -> anyhow::Result<reqwest::Client> {
+        self.inner
+            .peer_client_settings
+            .build_interest_client(Some((host, address)))
+    }
+
+    /// Relay-coalescing sender (clone per enqueue). `None` means direct
+    /// relay when enabled, or no relay when disabled.
     pub fn relay_tx(&self) -> Option<tokio::sync::mpsc::Sender<RelayBatch>> {
         self.inner.relay_tx.clone()
     }
@@ -341,7 +552,40 @@ impl AppState {
     }
 }
 
+/// Serve the ordinary HTTP routes. A loopback-only listener can also receive
+/// the local TLS terminator's peer-interest requests.
+pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()> {
+    build_server(listener, state)?.await
+}
+
+/// The Axum server for a specific listener, with connection addresses
+/// available to its handlers.
+pub type Server = axum::serve::Serve<
+    IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
+    AddExtension<Router, ConnectInfo<SocketAddr>>,
+>;
+
+/// Prepare a server that the caller can configure with Axum's graceful
+/// shutdown hook. The interest route is mounted only for loopback binds,
+/// and the resulting server owns the listener used for that check.
+pub fn build_server(listener: TcpListener, state: AppState) -> std::io::Result<Server> {
+    let mut app = routes();
+    if listener.local_addr()?.ip().to_canonical().is_loopback() {
+        app = app.route("/internal/interest", post(http::relay_interest));
+    }
+    Ok(axum::serve(
+        listener,
+        app.with_state(state).into_make_service_with_connect_info(),
+    ))
+}
+
+/// HTTP routes suitable for an arbitrary listener. Use [`build_server`] for a
+/// loopback backend behind a same-host peer TLS terminator.
 pub fn build_app(state: AppState) -> Router {
+    routes().with_state(state)
+}
+
+fn routes() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -351,7 +595,6 @@ pub fn build_app(state: AppState) -> Router {
         .route("/events/:stream", get(http::sse_read))
         .route("/internal/relay", post(http::relay_receive))
         .route("/stream", get(ws::ws_handler))
-        .with_state(state)
 }
 
 async fn health() -> &'static str {
