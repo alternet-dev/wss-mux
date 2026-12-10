@@ -15,9 +15,9 @@ use serde_json::Value;
 
 use crate::auth::{audience_admits, AuthError};
 use crate::config::Config;
-use crate::connection::{control_channel, ConnId, ControlRx, Outbound, OutboundRx};
+use crate::connection::{control_channel, ConnId, ControlRx, ErrorReply, Outbound, OutboundRx};
 use crate::dispatcher::{dispatch, EventOrigin};
-use crate::envelope::{EnvelopePaths, EventEnvelope, ServerFrame};
+use crate::envelope::{EnvelopePaths, EventEnvelope};
 use crate::server::metrics::{RejectReason, RejectReasonLabel};
 use crate::server::relay::{spawn_relay, RelayBatch};
 use crate::server::AppState;
@@ -443,9 +443,9 @@ impl Stream for SseSubscription {
         // observes the overflow reply published before retirement.
         let event = Pin::new(&mut me.sub_rx).poll_next(cx);
         match Pin::new(&mut me.ctl_rx).poll_next(cx) {
-            Poll::Ready(Some(Outbound::Frame(ServerFrame::Error { code, .. })))
-                if code == "overflow" =>
-            {
+            Poll::Ready(Some(Outbound::Error(ErrorReply {
+                code: "overflow", ..
+            }))) => {
                 me.closing = true;
                 return Poll::Ready(Some(Ok(Event::default().event("error").data("overflow"))));
             }

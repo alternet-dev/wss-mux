@@ -11,7 +11,6 @@ use tokio_tungstenite::tungstenite::protocol::frame::{
 };
 use tokio_tungstenite::tungstenite::Message;
 use wss_mux::config::Config;
-use wss_mux::connection::{Outbound, SendError};
 use wss_mux::dispatcher::{dispatch, EventOrigin};
 use wss_mux::envelope::{ClientFrame, EventEnvelope, ServerFrame};
 use wss_mux::manifest::Manifest;
@@ -377,29 +376,38 @@ async fn stalled_write_releases_both_socket_halves_and_gauges() {
 
 #[tokio::test]
 async fn full_reply_queue_releases_both_socket_halves_and_gauges() {
+    const OVERFLOWING_SUBSCRIPTIONS: usize = 65;
     let mut cfg = test_config();
     cfg.write_timeout = Duration::ZERO;
-    let (state, mut ws) = subscribed_nonreader(cfg).await;
-    let control = state.control_sender(1).unwrap();
-    for _ in 0..control.capacity().unwrap() {
-        control
-            .try_send(Outbound::Frame(ServerFrame::Error {
-                code: "unknown_stream".into(),
-                message: "test reply".into(),
-                id: None,
-            }))
-            .unwrap();
+    cfg.queue_depth = 1;
+    let (state, addr) = start(cfg).await;
+    let mut ws = connect_ws(addr).await;
+    auth(&mut ws).await;
+    for n in 0..OVERFLOWING_SUBSCRIPTIONS {
+        subscribe(&mut ws, &n.to_string(), STREAM, Some("busy".into())).await;
     }
-    assert!(matches!(
-        control.try_send(Outbound::Frame(ServerFrame::Error {
-            code: "unknown_stream".into(),
-            message: "last reply".into(),
-            id: None
-        })),
-        Err(SendError::Full)
-    ));
+    subscribe(&mut ws, "other", STREAM, Some("other".into())).await;
+    assert_subscriptions(&state, OVERFLOWING_SUBSCRIPTIONS as i64 + 1).await;
+
+    // Dispatch both events on the current-thread runtime before the writer can
+    // drain. Each matching subscription generates one ordinary overflow reply.
+    let event = EventEnvelope {
+        stream: STREAM.into(),
+        key: Some("busy".into()),
+        payload: json!(null),
+    };
+    let queued = dispatch(&state, event.clone(), EventOrigin::Producer);
+    assert_eq!(queued.delivered, OVERFLOWING_SUBSCRIPTIONS);
+    let overflowed = dispatch(&state, event, EventOrigin::Producer);
+    assert_eq!(overflowed.dropped_full, OVERFLOWING_SUBSCRIPTIONS);
+    assert_eq!(state.metrics().subscriptions_active.get(), 1);
+
     assert_nonreader_torn_down(&state, "reply_queue").await;
     assert_eq!(recv_close_code(&mut ws).await, 1008);
+    tokio::time::timeout(WAIT, tokio::io::copy(ws.get_mut(), &mut tokio::io::sink()))
+        .await
+        .expect("server still owns the socket")
+        .expect("expected transport EOF");
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use serde_json::json;
 use wss_mux::config::{Config, HandshakeKeyConfig};
 use wss_mux::connection::OutboundRx;
 use wss_mux::envelope::EventEnvelope;
-use wss_mux::registry::{Binding, Registry};
+use wss_mux::registry::Binding;
 use wss_mux::server::AppState;
 
 /// A minimal `Config` for benchmarks — `Config::new` defaults every
@@ -76,15 +76,4 @@ pub fn state_with_subs(
         handles.push(SubHandle(rx));
     }
     (state, handles)
-}
-
-/// Build a standalone `Registry` with `n` subscriptions on `stream`.
-/// `keyed` ⇒ each subscription carries a distinct key.
-pub fn registry_with_subs(stream: &str, n: usize, keyed: bool) -> Registry {
-    let registry = Registry::new();
-    for i in 0..n {
-        let key = keyed.then(|| format!("key-{i}"));
-        registry.subscribe(stream, i as u64, format!("s{i}"), key);
-    }
-    registry
 }

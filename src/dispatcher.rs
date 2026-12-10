@@ -133,8 +133,7 @@ pub fn dispatch(state: &AppState, envelope: EventEnvelope, origin: EventOrigin) 
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::connection::{control_channel, Outbound, OutboundRx};
-    use crate::envelope::ServerFrame;
+    use crate::connection::{control_channel, ErrorReply, Outbound, OutboundRx};
     use crate::registry::Binding;
     use futures_util::{FutureExt, StreamExt};
     use serde_json::json;
@@ -339,7 +338,6 @@ mod tests {
         assert_eq!(stats.delivered, 0);
 
         // Only s1 is gone; the connection (control) and s2 survive.
-        assert!(state.control_sender(1).is_some());
         assert!(state.sub_sender(1, "s1").is_none());
         assert!(state.registry().matches("chat_messages", None).is_empty());
         dispatch(&state, env("other"), EventOrigin::Producer);
@@ -349,8 +347,8 @@ mod tests {
         // channel.
         assert!(matches!(
             ctl_rx.next().now_or_never().flatten(),
-            Some(Outbound::Frame(ServerFrame::Error { code, id, .. }))
-                if code == "overflow" && id.as_deref() == Some("s1")
+            Some(Outbound::Error(ErrorReply { code: "overflow", id, .. }))
+                if id.as_deref() == Some("s1")
         ));
         assert!(rx1.is_retired());
     }

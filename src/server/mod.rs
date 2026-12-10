@@ -28,6 +28,16 @@ use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::{Binding, Registry};
 use crate::server::relay::RelayBatch;
 
+/// Shared state for the server's routes and event dispatcher.
+/// The connection writer owns its control queue.
+///
+/// ```compile_fail
+/// use wss_mux::server::AppState;
+///
+/// fn control_sender(state: &AppState, conn_id: u64) {
+///     let _ = state.control_sender(conn_id);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
@@ -289,6 +299,25 @@ impl AppState {
         Ok(count)
     }
 
+    /// Read-only view of the subscription bindings.
+    /// Use [`Self::subscribe`] and [`Self::remove_sub_sender`] to update
+    /// bindings, event queues, and active counts together.
+    ///
+    /// ```compile_fail
+    /// use wss_mux::server::AppState;
+    ///
+    /// fn add_binding(state: &AppState) {
+    ///     state.registry().subscribe("events", 1, "s1".into(), None);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use wss_mux::server::AppState;
+    ///
+    /// fn remove_binding(state: &AppState) {
+    ///     state.registry().unsubscribe("events", 1, "s1");
+    /// }
+    /// ```
     pub fn registry(&self) -> &Registry {
         &self.inner.registry
     }
@@ -316,29 +345,7 @@ impl AppState {
         self.inner.control.insert(conn_id, tx);
     }
 
-    /// The control sender for a connection, if it is still registered.
-    /// The raw queue and saturation signal are private to the connection.
-    ///
-    /// ```compile_fail
-    /// use wss_mux::server::AppState;
-    ///
-    /// fn inspect_reply_queue(state: &AppState, conn_id: u64) {
-    ///     if let Some(control) = state.control_sender(conn_id) {
-    ///         drop(control.queue);
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// ```compile_fail
-    /// use wss_mux::server::AppState;
-    ///
-    /// fn signal_reply_queue_full(state: &AppState, conn_id: u64) {
-    ///     if let Some(control) = state.control_sender(conn_id) {
-    ///         drop(control.full);
-    ///     }
-    /// }
-    /// ```
-    pub fn control_sender(&self, conn_id: ConnId) -> Option<ControlTx> {
+    fn control_sender(&self, conn_id: ConnId) -> Option<ControlTx> {
         self.inner.control.get(&conn_id).map(|e| e.clone())
     }
 
@@ -355,7 +362,7 @@ impl AppState {
         let (tx, rx) = event_channel(cap);
         let conn_id = binding.conn_id;
         let id = binding.sub_id.clone();
-        self.registry().subscribe_with(stream, binding, || {
+        self.inner.registry.subscribe_with(stream, binding, || {
             self.inner.sub_senders.entry(conn_id).or_default().insert(
                 id,
                 Subscription {
@@ -374,7 +381,8 @@ impl AppState {
         stream: &str,
         key: Option<&str>,
     ) -> Vec<MatchedSubscription> {
-        self.registry()
+        self.inner
+            .registry
             .map_matches(stream, key, |binding| MatchedSubscription {
                 conn_id: binding.conn_id,
                 id: binding.sub_id.clone(),
@@ -435,31 +443,33 @@ impl AppState {
         sender: Option<&OutboundTx>,
         reply: Option<Outbound>,
     ) -> bool {
-        self.registry().unsubscribe_if(stream, conn_id, sub_id, || {
-            let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
-                return false;
-            };
-            let Some(current) = subs.get(sub_id) else {
-                return false;
-            };
-            if sender.is_some_and(|sender| !current.tx.same_channel(sender))
-                || current.stream != stream
-            {
-                return false;
-            }
-            let removed = subs
-                .remove(sub_id)
-                .expect("subscription checked under the same guard");
-            // Keep the overflow reply ordered before a new binding with this ID.
-            if let Some(reply) = reply {
-                if let Some(control) = self.control_sender(conn_id) {
-                    let _ = control.try_send(reply);
+        self.inner
+            .registry
+            .unsubscribe_if(stream, conn_id, sub_id, || {
+                let Some(mut subs) = self.inner.sub_senders.get_mut(&conn_id) else {
+                    return false;
+                };
+                let Some(current) = subs.get(sub_id) else {
+                    return false;
+                };
+                if sender.is_some_and(|sender| !current.tx.same_channel(sender))
+                    || current.stream != stream
+                {
+                    return false;
                 }
-            }
-            removed.tx.retire();
-            self.metrics().subscriptions_active.dec();
-            true
-        })
+                let removed = subs
+                    .remove(sub_id)
+                    .expect("subscription checked under the same guard");
+                // Keep the overflow reply ordered before a new binding with this ID.
+                if let Some(reply) = reply {
+                    if let Some(control) = self.control_sender(conn_id) {
+                        let _ = control.try_send(reply);
+                    }
+                }
+                removed.tx.retire();
+                self.metrics().subscriptions_active.dec();
+                true
+            })
     }
 
     /// Drop a connection's control sender and all of its subscription senders.

@@ -13,26 +13,41 @@ pub type ConnId = u64;
 
 /// A control reply from the per-connection queue.
 ///
-/// `Frame` carries keep-open control replies.
-/// `Close` is the final message. The
-/// writer emits the optional accompanying frame, then sends a WebSocket
-/// close with the given code, then exits.
+/// `Error` keeps the connection open. For `Close`, the writer emits the
+/// accompanying error, then sends a WebSocket close and exits.
 #[derive(Debug, Clone)]
-pub enum Outbound {
-    Frame(ServerFrame),
+pub(crate) enum Outbound {
+    Error(ErrorReply),
     Close {
         code: u16,
         reason: String,
-        frame: Option<ServerFrame>,
+        frame: ErrorReply,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ErrorReply {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) id: Option<String>,
+}
+
+impl From<ErrorReply> for ServerFrame {
+    fn from(reply: ErrorReply) -> Self {
+        Self::Error {
+            code: reply.code.into(),
+            message: reply.message,
+            id: reply.id,
+        }
+    }
 }
 
 /// Non-blocking sender for a subscription's event queue.
 ///
 /// ```compile_fail
-/// use wss_mux::connection::{Outbound, OutboundTx};
+/// use wss_mux::connection::{OutboundTx, QueuedEvent};
 ///
-/// let (raw, _) = tokio::sync::mpsc::channel::<Outbound>(1);
+/// let (raw, _) = tokio::sync::mpsc::channel::<QueuedEvent>(1);
 /// let _sender = OutboundTx::Bounded(raw);
 /// ```
 ///
@@ -169,7 +184,7 @@ pub(crate) fn event_channel(depth: usize) -> (OutboundTx, OutboundRx) {
 
 /// Non-blocking sender for connection-level replies.
 #[derive(Clone)]
-pub struct ControlTx {
+pub(crate) struct ControlTx {
     queue: QueueTx<Outbound>,
     full: Option<Arc<Notify>>,
 }
@@ -182,7 +197,7 @@ pub(crate) fn control_channel(depth: usize, full: Option<Arc<Notify>>) -> (Contr
 }
 
 impl ControlTx {
-    pub fn try_send(&self, reply: Outbound) -> Result<(), SendError> {
+    pub(crate) fn try_send(&self, reply: Outbound) -> Result<(), SendError> {
         let result = self.queue.try_send(reply);
         if matches!(result, Err(SendError::Full)) {
             if let Some(full) = &self.full {
@@ -192,7 +207,8 @@ impl ControlTx {
         result
     }
 
-    pub fn capacity(&self) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> Option<usize> {
         self.queue.capacity()
     }
 }

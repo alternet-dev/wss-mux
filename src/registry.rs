@@ -16,30 +16,14 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    pub fn subscribe(&self, stream: &str, conn_id: ConnId, sub_id: SubId, key: Option<String>) {
-        self.subscribe_with(
-            stream,
-            Binding {
-                conn_id,
-                sub_id,
-                key,
-            },
-            || {},
-        );
     }
 
     pub(crate) fn subscribe_with(&self, stream: &str, binding: Binding, register: impl FnOnce()) {
         let mut bindings = self.streams.entry(stream.to_owned()).or_default();
         register();
         bindings.push(binding);
-    }
-
-    pub fn unsubscribe(&self, stream: &str, conn_id: ConnId, sub_id: &str) {
-        self.unsubscribe_if(stream, conn_id, sub_id, || true);
     }
 
     pub(crate) fn unsubscribe_if(
@@ -93,10 +77,22 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    fn add_binding(registry: &Registry, conn_id: ConnId, sub_id: &str, key: Option<&str>) {
+        registry.subscribe_with(
+            "chat_messages",
+            Binding {
+                conn_id,
+                sub_id: sub_id.into(),
+                key: key.map(str::to_owned),
+            },
+            || {},
+        );
+    }
+
     #[test]
     fn subscribe_then_match_returns_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
+        add_binding(&r, 1, "s1", None);
         let m = r.matches("chat_messages", None);
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
     }
@@ -110,8 +106,8 @@ mod tests {
     #[test]
     fn multiple_subs_same_stream_all_match() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.subscribe("chat_messages", 2, "s2".into(), None);
+        add_binding(&r, 1, "s1", None);
+        add_binding(&r, 2, "s2", None);
         let m = r.matches("chat_messages", None);
         assert_eq!(m.len(), 2);
         assert!(m.contains(&(1u64, "s1".to_string())));
@@ -121,7 +117,7 @@ mod tests {
     #[test]
     fn keyless_sub_matches_keyed_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
+        add_binding(&r, 1, "s1", None);
         let m = r.matches("chat_messages", Some("room-42"));
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
     }
@@ -129,7 +125,7 @@ mod tests {
     #[test]
     fn keyed_sub_matches_same_key_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", Some("room-42"));
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
     }
@@ -137,7 +133,7 @@ mod tests {
     #[test]
     fn keyed_sub_does_not_match_different_key() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", Some("room-43"));
         assert!(m.is_empty());
     }
@@ -145,7 +141,7 @@ mod tests {
     #[test]
     fn keyed_sub_does_not_match_keyless_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", None);
         assert!(m.is_empty());
     }
@@ -153,17 +149,17 @@ mod tests {
     #[test]
     fn unsubscribe_removes_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.unsubscribe("chat_messages", 1, "s1");
+        add_binding(&r, 1, "s1", None);
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         assert!(r.matches("chat_messages", None).is_empty());
     }
 
     #[test]
     fn unsubscribe_only_removes_matching_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.subscribe("chat_messages", 2, "s2".into(), None);
-        r.unsubscribe("chat_messages", 1, "s1");
+        add_binding(&r, 1, "s1", None);
+        add_binding(&r, 2, "s2", None);
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         let m = r.matches("chat_messages", None);
         assert_eq!(m, vec![(2u64, "s2".to_string())]);
     }
@@ -171,7 +167,7 @@ mod tests {
     #[test]
     fn unsubscribe_unknown_is_noop() {
         let r = Registry::new();
-        r.unsubscribe("chat_messages", 1, "s1");
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         assert!(r.matches("chat_messages", None).is_empty());
     }
 
@@ -183,7 +179,7 @@ mod tests {
                 let r = Arc::clone(&r);
                 thread::spawn(move || {
                     for j in 0..32 {
-                        r.subscribe("chat_messages", i as u64, format!("s{j}"), None);
+                        add_binding(&r, i as u64, &format!("s{j}"), None);
                     }
                 })
             })

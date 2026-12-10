@@ -29,7 +29,7 @@ use tokio_tungstenite::WebSocketStream;
 use crate::auth::{audience_admits, AuthError, Claims};
 use crate::config::WS_REPLY_HEADROOM;
 use crate::connection::{
-    control_channel, ConnId, ControlRx, ControlTx, Outbound, OutboundRx, QueuedEvent,
+    control_channel, ConnId, ControlRx, ControlTx, ErrorReply, Outbound, OutboundRx, QueuedEvent,
 };
 use crate::dispatcher::{dispatch, EventOrigin};
 use crate::envelope::{ClientFrame, ClientFrameKind, ClientMessage, EventEnvelope, ServerFrame};
@@ -473,7 +473,7 @@ async fn writer_loop(
             },
         };
         let message = match outbound {
-            Outbound::Frame(frame) => encode_frame(codec, &frame),
+            Outbound::Error(reply) => encode_frame(codec, &ServerFrame::from(reply)),
             Outbound::Close {
                 code,
                 reason,
@@ -494,11 +494,11 @@ async fn write_close(
     writer: &mut (impl Sink<Message, Error = WsError> + Unpin),
     code: u16,
     reason: String,
-    frame: Option<ServerFrame>,
+    frame: ErrorReply,
     write_timeout: Duration,
     codec: Codec,
 ) -> Result<(), ConnectionLimit> {
-    if let Some(message) = frame.and_then(|frame| encode_frame(codec, &frame)) {
+    if let Some(message) = encode_frame(codec, &ServerFrame::from(frame)) {
         if !write_message(writer, message, write_timeout).await? {
             return Ok(());
         }
@@ -1025,8 +1025,8 @@ mod tests {
     }
 
     fn padded_reply() -> Outbound {
-        Outbound::Frame(ServerFrame::Error {
-            code: "rate_limited".into(),
+        Outbound::Error(ErrorReply {
+            code: "rate_limited",
             message: "x".repeat(1024),
             id: None,
         })
