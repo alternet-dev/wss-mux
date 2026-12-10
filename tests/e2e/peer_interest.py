@@ -263,23 +263,35 @@ def run(binary, directory, peer, coalesce_ms, tls):
             finally:
                 peer.relay_redirect.clear()
 
-            for events in ([retained, broadcast], [retained, retained, broadcast],
-                           [broadcast, broadcast, retained]):
+            later_broadcast = {**broadcast, "payload": "later-broadcast"}
+            for events, expect_later_broadcast in (
+                ([retained, broadcast], False),
+                ([retained, retained, later_broadcast], True),
+                ([broadcast, broadcast, retained], False),
+                ([broadcast, broadcast, retained, later_broadcast], True),
+            ):
                 peer.stalled.clear()
                 peer.release_stalled.clear()
                 timeout_metric = 'wss_mux_relay_failed_total{reason="timeout"}'
                 previous_timeouts = metric(port, timeout_metric)
                 request(port, "/events/batch", {"events": [
-                    {**item, "payload": "slow-first-run" if item is events[0] else "must-not-overtake"}
-                    for item in events
+                    {**events[0], "payload": "slow-first-run"}, *events[1:],
                 ]})
                 assert peer.stalled.wait(timeout=3), "the first POST never reached the peer"
                 try:
                     wait_metric(port, timeout_metric, previous_timeouts + 1)
-                    unexpected = peer.relayed.get(timeout=0.75)
-                    raise AssertionError(f"a later POST overtook the timed-out run: {unexpected!r}")
-                except queue.Empty:
-                    pass
+                    if coalesce_ms and expect_later_broadcast:
+                        try:
+                            received = peer.relayed.get(timeout=2)
+                        except queue.Empty:
+                            raise AssertionError("a timed-out run suppressed a later broadcast") from None
+                        assert b"later-broadcast" in received and b"pinned-selective" not in received
+                    try:
+                        unexpected = peer.relayed.get(timeout=0.75)
+                    except queue.Empty:
+                        pass
+                    else:
+                        raise AssertionError(f"an unexpected POST followed the timed-out run: {unexpected!r}")
                 finally:
                     peer.release_stalled.set()
 
