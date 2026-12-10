@@ -302,7 +302,7 @@ impl ClientBuilder {
             next_pub_counter: 1,
             state_tx,
             #[cfg(test)]
-            before_state_write: None,
+            before_state_change: None,
         };
         Ok((WssMuxClient { inner }, drive))
     }
@@ -700,7 +700,7 @@ struct Drive {
     next_pub_counter: u64,
     state_tx: watch::Sender<ConnectionState>,
     #[cfg(test)]
-    before_state_write: Option<Box<dyn Fn() + Send>>,
+    before_state_change: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Drop for Drive {
@@ -714,13 +714,13 @@ type RetryTimers = BTreeSet<(Instant, SubscriptionId)>;
 
 impl Drive {
     fn set_state(&self, state: ConnectionState) {
-        #[cfg(test)]
-        if let Some(before_state_write) = &self.before_state_write {
-            before_state_write();
-        }
         self.state_tx.send_if_modified(|current| {
             if *current == state {
                 return false;
+            }
+            #[cfg(test)]
+            if let Some(before_state_change) = &self.before_state_change {
+                before_state_change();
             }
             // Update the queue under the watch write lock so a reader
             // holding Ready can stop waiting and still keep its publish.
@@ -1686,25 +1686,22 @@ mod tests {
         drive.set_state(ConnectionState::Ready);
         let mut publish = Box::pin(client.publish("chat", None, json!(42)));
         assert!(publish.as_mut().now_or_never().is_none());
-        let mut states = client.state_changes();
-        let state = states.borrow_and_update();
 
-        let (writing_tx, writing_rx) = std::sync::mpsc::channel();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        // Pause the transition just before it tries to acquire the watch write lock.
-        drive.before_state_write = Some(Box::new(move || {
-            writing_tx.send(()).unwrap();
-            resume_rx.recv().unwrap();
+        // Pause while the transition holds the watch write lock and the state
+        // is still Ready. Clearing `connected` any earlier loses the publish.
+        drive.before_state_change = Some(Box::new(move || {
+            locked_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         }));
         let write = std::thread::spawn(move || {
             drive.set_state(ConnectionState::Reconnecting);
             drive
         });
-        writing_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(*state, ConnectionState::Ready);
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(publish);
         resume_tx.send(()).unwrap();
-        drop(state);
 
         let drive = write.join().unwrap();
         assert_eq!(client.state(), ConnectionState::Reconnecting);
