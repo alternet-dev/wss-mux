@@ -9,7 +9,7 @@ pub enum WssMuxError {
     /// The server sent an `error` frame or a local subscription buffer
     /// overflowed. Includes a code, message, and any associated
     /// subscription or publish ID.
-    #[error("server error: {code:?} {message}")]
+    #[error("protocol error: {code:?} {message}")]
     Protocol {
         code: ErrorCode,
         message: String,

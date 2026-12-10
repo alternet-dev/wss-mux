@@ -84,6 +84,8 @@ replays subscriptions and processes calls waiting on that connection.
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
 all events on the stream. During an outage, the call waits for a
 connection and sends the subscription when one is available.
+The SDK queues up to 1024 subscribe and publish commands per client.
+When the queue fills, additional calls wait for space.
 
 ### `client.publish(stream, key, payload) -> ()`
 
@@ -98,7 +100,8 @@ future resolves once the configured publish settle window
 (`publish_settle`, default 250 ms) elapses without an error frame
 matching the publish's id. Error frames inside the window reject with
 the matching `Protocol` error. Calls made during an outage wait for
-the next connection. A failed write or a disconnect during the
+the next connection. The SDK sends a queued publish even if its caller
+stops waiting. A failed write or a disconnect during the
 settle window rejects with `WssMuxError::ConnectionClosed`.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
@@ -126,7 +129,8 @@ replay.
 
 Graceful shutdown. Interrupts an in-progress token request, connect,
 or backoff. Sends a best-effort close frame on an open socket and
-returns within two seconds.
+returns within two seconds. If the drive cannot confirm shutdown in
+time, the call returns a transport error.
 
 ### `client.state() -> ConnectionState`
 
