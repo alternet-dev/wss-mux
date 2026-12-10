@@ -49,7 +49,9 @@ producer --push--> instance A --relay(once)--> instance B, C, ...
 1. A producer `POST`s to any instance (`POST /events`), unchanged.
 2. That instance dispatches to its own subscribers **and** relays the
    event once to every discovered peer (`POST /internal/relay`,
-   CBOR, authenticated with the same `WSS_MUX_PUSH_AUTH_TOKEN`).
+   CBOR, authenticated with the same `WSS_MUX_PUSH_AUTH_TOKEN`). A
+   stream explicitly configured for selective relay may skip peers
+   whose current advertisement has no matching interest.
 3. Each peer dispatches to *its* own subscribers and does **not**
    re-relay. The distinct receipt path is a structural one-hop guard —
    there is no gossip, no multi-hop, no loop.
@@ -196,7 +198,7 @@ zero-config.
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | Overrides the namespace auto-read from the ServiceAccount file. |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS domain. |
 | `WSS_MUX_PEER_DNS` | — | Full FQDN override; skips composition (non-conventional Service names). |
-| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`); a fixed fleet, no DNS polling. Non-k8s. |
+| `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`). Active selective relay resolves HTTPS hostnames each round for interest refresh. |
 | `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | Re-resolution interval. |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | Per-relay request timeout. |
 | `WSS_MUX_PEER_CA_FILE` | — | Trust a private CA for `https://` peers. |
@@ -206,12 +208,13 @@ zero-config.
 
 In-cluster pod-to-pod traffic is plaintext `http://` by default — the
 norm, and what the zero-config path uses. For a private-CA or
-zero-trust network, peers can speak TLS without any code change:
+zero-trust network, list each peer’s TLS terminator in `WSS_MUX_PEERS`.
+Peer A can reach two other instances with this configuration.
 
 ```yaml
 env:
   # `https://` peers signed by a private cluster CA:
-  - { name: WSS_MUX_PEER_DNS, value: "https://wss-mux-headless.prod.svc.cluster.local:8080" }
+  - { name: WSS_MUX_PEERS, value: "https://peer-b.internal:8443,https://peer-c.internal:8443" }
   - { name: WSS_MUX_PEER_CA_FILE, value: /etc/wss-mux-tls/ca.pem }
   # ...and mutual TLS (both must be set, or startup fails):
   - { name: WSS_MUX_PEER_CLIENT_CERT, value: /etc/wss-mux-tls/client.pem }
@@ -226,8 +229,10 @@ reverse proxy's job — this is a separate axis.
 
 With the conventional `wss-mux-headless` Service, autoscaling works
 out of the box: a new pod becomes a DNS A record once Ready, every
-instance picks it up within `WSS_MUX_PEER_DNS_REFRESH_SECS`, and it
-both relays to and receives relays from the rest of the fleet.
+instance picks it up on a later refresh cycle, and it then both relays
+to and receives relays from the rest of the fleet. The worker sleeps for
+the configured interval after each DNS lookup. Headless DNS discovery
+produces HTTP peers and makes no interest requests.
 
 ### Recommended target: active connections
 
@@ -306,10 +311,11 @@ size, stream fanout, and subscriber mix make a universal events-per-second
 value misleading.
 
 An HPA creates a pod before it can receive client traffic, but peer discovery
-still has its own delay: after the pod becomes Ready, existing pods can take
-up to `WSS_MUX_PEER_DNS_REFRESH_SECS` (three seconds by default) to discover
-it. Size the scale-up policy and connection headroom for that interval; the
-new pod's clients can miss relayed events until discovery converges.
+still has its own delay: a Ready pod is discovered only on a later refresh
+cycle. `WSS_MUX_PEER_DNS_REFRESH_SECS` (three seconds by default) is the
+sleep after each DNS lookup. Include lookup time when sizing the scale-up
+policy and connection headroom. The new pod's clients can miss
+relayed events until discovery converges.
 
 > **If you rename the headless Service and set neither
 > `WSS_MUX_PEER_SERVICE` nor `WSS_MUX_PEER_DNS`, discovery resolves
@@ -328,27 +334,28 @@ Clients must reconnect (ideally with jittered backoff) and re-send
 their `auth` + `subscribe` frames. Plan for reconnect storms on rolling restarts;
 make sure your client library re-subscribes automatically.
 
-A terminating pod may linger in peers' sets for up to one refresh
-interval. Relays to it fail fast (connection refused / timeout within
+A terminating pod may linger in peers' sets until a later discovery refresh
+removes it. Relays to it fail fast (connection refused / timeout within
 `WSS_MUX_PEER_RELAY_TIMEOUT_MS`), are metered as
 `wss_mux_relay_failed_total`, and dropped. This is expected and
 harmless during scale-down — it does not affect the producer or
 delivery to live instances.
 
-### DNS-staleness window
+### DNS-staleness cadence
 
-Membership is *polled*, not pushed. Both blind spots are bounded by
-`WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3s):
+Membership is *polled*, not pushed. Both blind spots last until a later
+discovery operation completes:
 
 - **Scale-up:** a new pod is invisible to peers until the next
-  refresh — its clients miss events published in that ≤3s window.
+  discovery refresh — its clients can miss relayed events until then.
 - **Scale-down:** a dead pod lingers in the set until the next
   refresh; relays to it fail and are absorbed best-effort.
 
-Lower the interval for a tighter window at the cost of more (cached,
-cheap) DNS queries; raise it to reduce queries at the cost of a wider
-window. Per-relay delivery failure is *not* polled — it is handled
-inline per request.
+`WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3s) is the sleep between completed
+cycles. Lowering it reduces the idle part of the normal wait at the cost of
+more (cached, cheap) DNS queries; it does not impose a hard staleness bound,
+because DNS resolution also takes time. Per-relay
+delivery failure is *not* polled — it is handled inline per request.
 
 ### Relay coalescing (event-volume ceiling)
 
@@ -361,24 +368,146 @@ the in-process queue (full ⇒ batches dropped, metered
 `wss_mux_relay_queue_dropped_total`, never producer backpressure). The
 flush loop is panic-free by construction; if it ever stopped,
 `wss_mux_relay_queue_dropped_total` climbs and `wss_mux_relay_sent_total`
-flatlines — the operator-visible signal. Watch
-`wss_mux_relay_events_unwanted_total` ÷
-`wss_mux_relay_events_relayed_total`: a high ratio means most relayed
-events have no local subscriber (stream-sparse fleet) and selective
-relay would help.
+flatlines — the operator-visible signal.
+
+To measure waste, sum the rate of each counter across the same fleet and
+time window. Divide the two sums when the outbound rate is positive.
+
+```promql
+sum(rate(wss_mux_relay_events_unwanted_total[5m]))
+/
+sum(rate(wss_mux_relay_events_relayed_total[5m]))
+```
+
+The result counts unwanted incoming peer events per locally produced event
+handed to outbound relay. One event can reach multiple peers, so the ratio
+can exceed one. On a single replica, uneven producer traffic can dominate
+the denominator. The counters have no stream labels.
+
+### Selective relay (opt-in)
+
+Unconditional broadcast is still the default and is the right choice
+for balanced streams: it has no coordination window and often has near
+zero waste. Enable selective relay only when a representative load test,
+application knowledge, or external per-stream telemetry identifies a stream
+with sparse peer interest:
+
+```yaml
+version: 1
+streams:
+  - stream: tenant_events
+    subscribe: [tenant:*]
+    selective_relay: true
+```
+
+There is no automatic toggle. The operator chooses after observing
+`wss_mux_relay_events_unwanted_total` divided by
+`wss_mux_relay_events_relayed_total` to assess aggregate fleet waste, then
+uses per-stream workload information to choose a stream. The built-in ratio
+has no stream label, so it cannot make that choice on its own. Absent or
+`false` keeps the pre-feature broadcast path.
+
+Configure HTTPS peer URLs in `WSS_MUX_PEERS` and set one fleet-shared
+`WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. Give each peer a dedicated address
+that routes both internal endpoints to the same instance. An HTTPS
+hostname must resolve to one address for filtering. A hostname with
+multiple addresses stays on broadcast. The server rejects a value equal to
+`WSS_MUX_PUSH_AUTH_TOKEN`, `WSS_MUX_READ_AUTH_TOKEN`, or
+`WSS_MUX_HANDSHAKE_SIGNING_KEY` at startup. Senders
+skip interest requests to HTTP peers, including peers from DNS discovery,
+and broadcast to them.
+A missing, blank, or mismatched interest token also leaves the peer on broadcast.
+
+On each receiver, bind `WSS_MUX_LISTEN_ADDR` to a loopback endpoint such as
+`127.0.0.1:8080`. Put the TLS terminator in the same network namespace.
+Expose `POST /internal/interest` only on its HTTPS frontend. On every request
+the proxy forwards, overwrite `X-Forwarded-Proto` with the client connection's
+scheme. For example, nginx uses `proxy_set_header X-Forwarded-Proto $scheme;`.
+The receiver accepts a single `https` value from a loopback connection.
+This setup trusts processes with access to the loopback backend and keeps
+the decrypted hop on the receiver's host. A wildcard or external bind
+returns 404 for the interest route, even with the fleet bearer.
+
+```bash
+WSS_MUX_PEER_INTEREST_AUTH_TOKEN=<separate-fleet-secret>
+```
+
+For streams selected by both manifests, the receiving peer advertises
+aggregate local interest as all keys or a set of exact keys. Advertisements carry
+no connection IDs, subscription IDs, subscriber identities, or counts.
+Streams outside the receiver's opt-in advertise `broadcast: true` and keep
+using the ordinary relay client, including its redirect policy.
+A keyless subscription, more than 4,096 distinct keys on a stream, or a
+key set that would exceed the remaining 1 MiB response budget produces
+a wildcard for that stream.
+
+In a static fleet with active selective relay, each eligible HTTPS peer's
+interest request starts as soon as its own address is ready. The worker reuses
+same-port lookups to identify the listener and to pin interest requests. Slow
+lookups can delay the next round while other peers proceed in the current round.
+After all lookups and requests finish, the worker waits up to
+`WSS_MUX_PEER_DNS_REFRESH_SECS` (default 3 seconds). A manifest change can start
+the next round sooner. Each cached advertisement expires one refresh interval
+after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS` (default 500 ms). If refresh
+is late or stops, expired advertisements fall back to ordinary broadcast. Set
+`WSS_MUX_PEER_RELAY=off` to disable outbound relay and interest requests.
+
+Filtering happens after coalescing. A mixed batch can produce multiple POSTs
+to a peer in event order within a direct producer batch or a coalesced flush.
+Separate direct batches can overlap. If a POST has an uncertain outcome, such
+as a timeout, the sender stops sending the current chunk to that peer, which
+may still be processing the POST. For later chunks in the same coalesced flush,
+the sender skips pinned deliveries to that peer and still attempts ordinary
+delivery, including ordinary events in mixed chunks.
+Ordinary broadcast uses the relay client's redirect policy. Events selected by
+a peer snapshot use the pinned HTTPS client with redirects disabled.
+
+The freshness tradeoff is explicit:
+
+- A new subscription can miss selective events while a fresh advertisement
+  still records no matching interest. A later refresh or the advertisement's
+  expiry lets delivery resume.
+- An unsubscribe can leave stale interest until a later refresh completes,
+  causing extra peer relay traffic without delivery to the removed
+  subscription.
+- A missing, invalid, unauthorized, or unreachable interest response is
+  treated as unknown and fails open to unconditional relay. This keeps
+  rolling upgrades and coordination failures delivery-safe.
+
+`wss_mux_relay_events_skipped_total` counts event-peer deliveries omitted
+by selective relay across all streams. Compare its aggregate growth with the
+unwanted-event ratio to confirm that the configuration benefits the fleet; it
+does not attribute skipped deliveries to a stream. A stream with frequent new
+subscriptions and strict first-event delivery should remain on unconditional
+broadcast even when its workload contributes to high aggregate waste.
+`wss_mux_relay_interest_refresh_total{result="error"}` cumulatively counts
+failed per-peer refresh attempts. Only the newest-started round can update the
+cache. A failure in that round clears the peer's snapshot and restores ordinary
+broadcast until a later success. A failure from a superseded round still raises
+the counter, and a newer successful snapshot can continue filtering.
 
 ## Non-Kubernetes / fixed fleet
 
-No DNS, fixed hosts (bare metal, Compose, a static VM set): list peers
-explicitly. Static peers are never polled.
+For a fixed fleet on bare metal, Compose, or VMs, list the peer URLs
+explicitly.
 
 ```
 WSS_MUX_PEERS=http://10.0.0.11:8080,http://10.0.0.12:8080
 ```
 
-Each instance lists the *others* (its own address, if included, is
-auto-excluded). The same `WSS_MUX_PUSH_AUTH_TOKEN` must be shared
-across the fleet.
+List only the other instances on each node, using their hostnames, IP
+addresses, or TLS terminators. At startup, the server excludes static IP
+entries that match its bound listener and counts the published destinations
+in `wss_mux_peers_known`. With active selective relay, the
+worker skips interest requests to same-port HTTPS hostnames that point only
+at the listener. Delivery to those hostnames uses ordinary relay and its normal
+DNS resolution. A hostname that moves to a remote peer can receive events
+before the next interest refresh.
+
+Share `WSS_MUX_PUSH_AUTH_TOKEN` across the fleet. For selective filtering,
+list the other instances' HTTPS terminators on each node and configure a
+distinct fleet-wide `WSS_MUX_PEER_INTEREST_AUTH_TOKEN`. The interest worker
+refreshes advertisements on `WSS_MUX_PEER_DNS_REFRESH_SECS`.
 
 ## Why peer-relay and not Redis
 
@@ -410,6 +539,8 @@ Scrape `GET /metrics` (Prometheus/OpenMetrics). Peer-relay signals:
 | `wss_mux_peers_known` (gauge) | ≈ replicas − 1 on every pod | `0` (or far below N−1) in a multi-instance deploy |
 | `wss_mux_relay_sent_total` | rising with producer traffic | flat while events flow and peers exist |
 | `wss_mux_relay_failed_total{reason}` | ~0 steady state; brief blips on scale-down | sustained/climbing outside a scale event |
+| `wss_mux_relay_events_skipped_total` | rises after intentionally selective streams omit peer deliveries | sustained increases after all streams return to broadcast, or flat while selective streams have confirmed nonmatching demand |
+| `wss_mux_relay_interest_refresh_total{result="error"}` | stable; ideally 0 since process start | a sustained nonzero error rate; the cumulative total does not report current snapshot availability |
 | `wss_mux_events_rejected_total{reason="payload_too_large"}` | 0 | rising — producers exceeding a stream's `max_payload_bytes` |
 | `wss_mux_push_overload_rejected_total` | 0 unless the opt-in producer budget is intentionally shedding | rising — producer requests are receiving `503`; lower ingress, add replicas, or raise the configured budget |
 
@@ -429,7 +560,9 @@ skew); `timeout` means peers are overloaded or
 | `…{reason="status"}` sustained | `WSS_MUX_PUSH_AUTH_TOKEN` differs across pods | Use one shared secret fleet-wide |
 | `…{reason="timeout"}` sustained | Peers overloaded; or timeout too tight | Scale out; raise `WSS_MUX_PEER_RELAY_TIMEOUT_MS` |
 | All relays fail right after enabling TLS | Bad CA / client cert path or PEM | Check `WSS_MUX_PEER_CA_FILE` / `_CLIENT_CERT` / `_KEY`; startup also logs this |
-| Brief relay-failure spike during a rollout | Terminating pods still in the peer set | Expected; bounded by the refresh interval |
+| Brief relay-failure spike during a rollout | Terminating pods still in the peer set | Expected; resolves after a later discovery refresh removes the pod |
+| Selective stream still broadcasts to every peer | Interest endpoint unavailable/invalid, or peer running an older version; filtering fails open | Verify the HTTPS peer URL, TLS trust, loopback backend, proxy scheme header, matching interest tokens, and opt-in on both manifests |
+| Newly subscribed peer misses the first selective events | Interest advertisement has not refreshed yet | Keep this stream on unconditional broadcast if the first-event window is unacceptable; otherwise lower `WSS_MUX_PEER_DNS_REFRESH_SECS` |
 | Producer sees latency or timeouts | **Not** peer-relay — it is fire-and-forget and never blocks the producer | Look at the producer path, manifest load (`/ready`), or the client side |
 | `413` from `POST /events` | Payload exceeds the stream's `max_payload_bytes` | Raise the cap in the manifest or shrink the payload |
 | `503` with `Retry-After` from `POST /events` | The opt-in per-pod producer budget is exhausted | Wait at least `Retry-After`, retry through the load balancer, then tune `WSS_MUX_PUSH_OVERLOAD_RATE` / `_BURST` or add capacity |

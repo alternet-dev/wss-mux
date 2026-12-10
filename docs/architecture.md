@@ -222,11 +222,11 @@ refusal keeps the connection open.
 
 - **Storage.** No database, no embedded KV.
 - **Replicated state.** Instances share no subscription/connection
-  state. The one cross-instance mechanism is peer-relay (v0.3): an
-  instance relays a producer push once to its DNS-discovered peers so
-  each fans out to its own clients — best-effort, one-hop, no gossip,
-  no shared state. Resolving no peers ⇒ inert (single-instance
-  behaviour). In v0.5 the relay can optionally coalesce:
+  identities, counts, or durable state. The cross-instance mechanism is
+  peer-relay (v0.3): an instance relays a producer push once to its
+  DNS-discovered peers so each fans out to its own clients —
+  best-effort, one-hop, no gossip. Resolving no peers ⇒ inert
+  (single-instance behavior). In v0.5 the relay can optionally coalesce:
   `WSS_MUX_RELAY_COALESCE_MS > 0` batches per-push relays through a
   bounded queue drained by a single **supervised** flush task (a
   panic is metered `wss_mux_relay_flush_restarts_total` and the task
@@ -235,7 +235,26 @@ refusal keeps the connection open.
   stream-sparsity is observable as
   `wss_mux_relay_events_unwanted_total` (peer-origin events with no
   local subscriber) over `wss_mux_relay_events_relayed_total`. See
-  `docs/operations.md`.
+  `docs/operations.md`. A stream can opt into selective relay: peers
+  expose bounded, aggregate stream/key interest snapshots, and senders
+  use them for up to one refresh interval plus one relay request timeout.
+  When selective relay is active, the refresh loop waits for the configured
+  interval or a manifest change after each round. Fixed fleets exclude static IP
+  entries that match the listener at startup. Interest refresh checks same-port
+  HTTPS hostnames for listener addresses and reuses the lookups to pin interest
+  requests. Hostnames that resolve only to the listener stay on ordinary
+  broadcast and receive no interest requests.
+  These snapshots contain aggregate keys and stay in memory. Missing or
+  expired data and receiver opt-outs use ordinary broadcast. The HTTPS client
+  uses a dedicated peer-interest bearer distinct from the producer and SSE read tokens.
+  A snapshot records its request scope; streams outside that scope fail open
+  rather than looking unwanted.
+  The counters are process-wide and unlabeled: the unwanted/relayed ratio
+  measures aggregate waste, not a specific stream.
+  `wss_mux_relay_events_skipped_total` counts aggregate event-peer
+  deliveries suppressed by a known non-matching snapshot;
+  `wss_mux_relay_interest_refresh_total{result}` cumulatively counts
+  per-peer refresh attempts by result, not current snapshot availability.
 - **Token issuance.** Only validation.
 - **Producer adapters.** No Kafka consumer, no Redis subscriber.
 - **TLS termination.** Client-edge TLS is done at the reverse proxy

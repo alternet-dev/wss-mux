@@ -406,6 +406,106 @@ before deployment to catch misspelled options and keys that the target
 release does not recognize. Upgrade every server to a release that
 recognizes a new key before relying on that key.
 
+## Internal peer interest protocol
+
+Streams may opt into selective cross-instance relay in the manifest:
+
+```yaml
+version: 1
+streams:
+  - stream: chat_messages
+    subscribe: [role:member]
+    selective_relay: true
+```
+
+`selective_relay` defaults to `false`, preserving unconditional relay
+for every existing manifest. When enabled, a peer's interest can suppress
+an event or select it for delivery over pinned HTTPS with redirects disabled.
+That transport also applies when the peer would have received the event through
+ordinary broadcast.
+
+When at least one local stream is selective, an instance periodically
+asks each HTTPS peer with a single destination address for aggregate interest
+using `POST /internal/interest`. The request and response are CBOR and use the
+dedicated `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` bearer. Startup rejects an
+interest token equal to `WSS_MUX_PUSH_AUTH_TOKEN`,
+`WSS_MUX_READ_AUTH_TOKEN`, or `WSS_MUX_HANDSHAKE_SIGNING_KEY` after
+trimming whitespace for the comparison. The sender uses the same direct
+HTTPS address for the advertisement and the relay of events selected by that
+advertisement. DNS hostnames still supply the TLS identity. Both requests
+ignore redirects. Broadcast events, events outside a snapshot's scope, and
+events for which the receiver opted out use the ordinary relay client's
+redirect policy. A batch with both kinds of delivery is split into consecutive
+POSTs in event order within a direct producer batch or a coalesced flush.
+Separate direct batches can overlap. At fixed-fleet startup, relay membership
+excludes static IP entries that match the bound listener. During interest
+discovery, a same-port HTTPS hostname whose resolved addresses all point at
+the listener is ineligible for interest requests. That hostname uses ordinary
+relay, which resolves it at delivery time. HTTP peers and HTTPS hostnames
+with zero or multiple resolved addresses also receive unconditional broadcast.
+The receiving TLS proxy forwards the request
+with `X-Forwarded-Proto: https` over a loopback-only backend. Network-facing
+HTTP listeners return 404 for this route. On the proxy path, an unset or
+blank interest token yields 503 and senders broadcast.
+
+Request:
+
+```text
+{ "streams": ["chat_messages", "tenant_events", "activity"] }
+```
+
+Response:
+
+```text
+{
+  "streams": [
+    { "stream": "chat_messages", "all_keys": true, "keys": [] },
+    {
+      "stream": "tenant_events",
+      "all_keys": false,
+      "keys": ["tenant-1", "tenant-2"]
+    },
+    { "stream": "activity", "broadcast": true, "all_keys": true, "keys": [] }
+  ]
+}
+```
+
+For a stream included in the request, an omitted entry has no local
+subscribers. A sender treats a stream outside its most recent request as
+unknown and relays to that peer. For requested streams outside its own
+manifest opt-in, the responder returns `broadcast: true`, `all_keys: true`,
+and empty `keys` regardless of local subscriptions. The `broadcast` flag takes
+precedence over interest and keeps mixed manifests on ordinary broadcast
+without disclosing demand. A receiver without a loaded manifest returns 503.
+When `broadcast` is absent or `false`, `all_keys: true` is a selective
+wildcard, such as one from a keyless subscription. For an exact-key
+advertisement, an event is wanted only when its key appears in `keys`; a
+keyless event is not wanted by key-specific subscriptions. Advertisements
+contain no connection IDs, subscriber identities, or subscription counts.
+
+The responder caps the CBOR response at 1 MiB and each key set at 4,096
+distinct keys. If a stream's exact keys exceed either budget, its
+advertisement uses `all_keys: true`. Other streams can still advertise
+exact keys within the remaining budget. The responder returns 413 if
+the requested stream names cannot fit within the reserved response budget.
+The sender enforces the same 1 MiB limit before CBOR decoding. Missing,
+oversized, invalid, unauthorized, or unreachable responses are treated
+as unknown and fail open to unconditional relay.
+This makes rolling upgrades and temporary coordination failures delivery-safe.
+
+With selective streams active, the fixed-fleet worker waits up to
+`WSS_MUX_PEER_DNS_REFRESH_SECS` after each completed round. A manifest change
+can start the next round sooner. Each snapshot expires one refresh interval
+after receipt, plus `WSS_MUX_PEER_RELAY_TIMEOUT_MS`.
+Delivery falls back to ordinary broadcast when a snapshot expires.
+`WSS_MUX_PEER_RELAY=off` disables outbound interest requests, including
+manual refreshes. DNS lookup and request time add to the interval between
+rounds. A new subscription can miss selective events until a later refresh
+completes or the snapshot expires. An unsubscribe can leave stale interest and
+cause unnecessary relay traffic to its peer without delivery to the removed
+subscription. This staleness is part of the best-effort, at-most-once
+peer-relay contract.
+
 ## Forward compatibility
 
 Until v1.0, the protocol may break between minor versions. The
