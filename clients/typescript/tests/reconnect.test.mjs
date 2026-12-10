@@ -425,10 +425,10 @@ test("a failed token refresh stops at maxAttempts and retains existing subscript
   });
   await subscribeAndOpen(client, sockets);
   sockets[0].close(CLOSE_UNAUTHENTICATED);
-  const waiting = assert.rejects(
-    client.publish("chat", {}),
-    /reconnect attempts exhausted/,
-  );
+  const waiting = Promise.all([
+    assert.rejects(client.publish("chat", {}), /reconnect attempts exhausted/),
+    assert.rejects(client.subscribe("new", () => {}), /reconnect attempts exhausted/),
+  ]);
 
   t.mock.timers.tick(50);
   await assertSettled(waiting);

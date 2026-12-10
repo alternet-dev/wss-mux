@@ -211,7 +211,13 @@ export class WssMuxClient {
       this.send(this.subscribeFrame(id, stream, key));
     } else {
       // ensureReady triggers replay on connect; nothing to send here.
-      await this.ensureReady();
+      try {
+        await this.ensureReady();
+      } catch (error) {
+        // The caller gets no id to unsubscribe with.
+        this.removeSubscription(id);
+        throw error;
+      }
     }
     return id;
   }
