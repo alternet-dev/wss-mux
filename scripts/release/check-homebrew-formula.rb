@@ -1,48 +1,49 @@
 # Check whether a release can update the tap, or validate a freshly rendered formula.
 
-require "ripper"
-
 NUMBER = /0|[1-9][0-9]*/
 TAG = /\Av(#{NUMBER})\.(#{NUMBER})\.(#{NUMBER})(-[0-9A-Za-z.-]+)?\z/
+RENDERED_URLS = [%w[macos source], %w[linux intel x86_64-unknown-linux-gnu],
+                 %w[linux arm aarch64-unknown-linux-gnu]].sort
 
-def formula_tag(path)
+def formula_tag(path, rendered: false)
   error = "Cannot determine the current version in #{path}."
   abort error unless File.file?(path) && !File.symlink?(path)
 
   repo = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
   source = %r{\Aurl "#{repo}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
   target = /x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin/
-  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-(?:#{target})\.tar\.gz"\z}
+  archive = %r{\Aurl "#{repo}/releases/download/([^/"]+)/wss-mux-\1-(#{target})\.tar\.gz"\z}
 
-  # Accept only the generated statements. Unknown Ruby can change the formula's
-  # version even when its URL declarations are unchanged.
-  formula = File.read(path)
-  abort error unless Ripper.sexp(formula)
-  tags = formula.lines(chomp: true).map do |raw_line|
-    line = raw_line.gsub(/\A[ \t]+|[ \t]+\z/, "")
+  platforms = {}
+  urls = []
+  tags = []
+  File.foreach(path) do |raw_line|
+    indent = raw_line[/\A[ \t]*/].length
+    line = raw_line.strip
     case line
-    when "", /\A#/, "class WssMux < Formula", "end", "else", "def install", "test do",
-         /\Adesc "[^"\\#]*"\z/, /\Ahomepage "#{repo}"\z/, 'license any_of: ["MIT", "Apache-2.0"]',
-         /\Aon_(macos|linux|arm|intel) do\z/, "depends_on arch: :arm64", 'depends_on "rust" => :build',
-         /\Asha256 "[0-9a-fA-F]{64}"\z/, "if OS.mac?",
-         'system "cargo", "install", *std_cargo_args, "--bin", "wss-mux"',
-         'bin.install "wss-mux"', 'doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"',
-         "expected_version = version", /\Aassert_match (version\.to_s|expected_version\.to_s), shell_output\("#\{bin\}\/wss-mux --version"\)\z/
-      nil
+    when /\Aon_(macos|linux|arm|intel) do\z/
+      platforms[indent] = Regexp.last_match(1)
+    when "end"
+      platforms.delete(indent)
     when source, archive
-      Regexp.last_match(1)
+      tags << Regexp.last_match(1)
+      urls << platforms.values + [Regexp.last_match(2) || "source"]
     else
-      abort error
+      # Ignore the generated test's version read, quoted text, and comments.
+      code = line.sub(/\Aassert_match version\.to_s, /, "").gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#.*/, "")
+      abort error if code.match?(/\b(?:url|version)\b/)
     end
-  end.compact.uniq
+  end
+  tags.uniq!
   abort error unless tags.one? && TAG.match?(tags.first)
+  abort error if rendered && urls.sort != RENDERED_URLS
   tags.first
 end
 
 path = ARGV.fetch(0)
 tag = ENV.fetch("REF_NAME")
 if ARGV[1] == "--rendered"
-  abort "Expected #{path} to declare release #{tag}." unless formula_tag(path) == tag
+  abort "Expected #{path} to declare release #{tag}." unless formula_tag(path, rendered: true) == tag
   exit
 end
 
@@ -52,12 +53,13 @@ unless candidate && !candidate[4]
   exit
 end
 
+directory = File.dirname(path)
+abort "Cannot publish through a symlinked formula directory: #{directory}." if File.symlink?(directory)
 if File.exist?(path) || File.symlink?(path)
   current = formula_tag(path)
   installed = TAG.match(current)
-  candidate_key = candidate.captures.first(3).map(&:to_i) + [1]
-  installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
-  if (candidate_key <=> installed_key) <= 0
+  comparison = candidate.captures.first(3).map(&:to_i) <=> installed.captures.first(3).map(&:to_i)
+  if comparison < 0 || (comparison == 0 && !installed[4])
     puts "Skipping Homebrew update for #{tag}: tap already has #{current}."
     exit
   end

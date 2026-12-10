@@ -50,11 +50,12 @@ The version check logs a skip for non-stable tags and tags at or below the
 current version. When `Formula/wss-mux.rb` is absent, the job treats the
 stable tag as a first publish.
 
-The job reads the tag from generated URL declarations regardless of
-indentation. It stops before requesting tap write access if the formula
-contains unsupported Ruby statements, lacks release URLs, or has URLs that
-disagree on the tag. The job uses the checker and renderer from the release
-workflow's commit and checks the newly rendered formula with the same reader
-before publishing it.
+The job reads the tag from generated URL declarations. It stops before
+requesting tap write access if the formula path or directory is a symlink,
+if URL or version declarations deviate from the generated format, or if the
+release URLs are missing or disagree on the tag. The job uses the checker and
+renderer from the release workflow's commit. The newly rendered formula must
+declare the requested release in the macOS source, Intel Linux, and ARM Linux
+blocks, with one matching URL in each block.
 [Source and Linux archive URL templates](https://github.com/alternet-dev/wss-mux/blob/d47c63c2709a6625971a288651123fbeef8f4470/scripts/release/render-homebrew-formula.sh#L45-L59).
 [Legacy macOS archive URL template](https://github.com/alternet-dev/wss-mux/blob/726aeacb09810fa94a820b156c1a7e55c49210d7/scripts/release/render-homebrew-formula.sh#L38-L54).

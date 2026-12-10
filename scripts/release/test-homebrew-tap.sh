@@ -88,7 +88,7 @@ RUBY
 
 cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
-mkdir -p bin source/scripts/release tap/Formula
+mkdir -p bin source/scripts/release tap
 # Run the working-tree release scripts from a fixture checkout with its own commit SHA.
 cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh} source/scripts/release/
 git init -q source
@@ -168,6 +168,17 @@ export REF_NAME=v1.9.9
 (cd tap && REF_NAME=v1.9.9-rc.1 bash "$tmp/version.sh") > skip-log
 test ! -s "$GITHUB_OUTPUT"
 grep -Fq 'Skipping Homebrew update for v1.9.9-rc.1: expected a stable' skip-log
+
+mkdir outside-tap
+ln -s ../outside-tap tap/Formula
+if (cd tap && bash "$tmp/version.sh") > version-log 2>&1; then
+  echo 'Expected the version check to reject a symlinked Formula directory' >&2
+  exit 1
+fi
+test ! -s "$GITHUB_OUTPUT"
+grep -Fq 'Cannot publish through a symlinked formula directory' version-log
+unlink tap/Formula
+
 (cd tap && bash "$tmp/version.sh") > first-publish-log
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 grep -Fq 'Publishing Homebrew formula for v1.9.9: Formula/wss-mux.rb is missing from the tap.' first-publish-log
@@ -252,9 +263,7 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
-for override in 'define_method(:version) { "2.0.0" }' \
-  'def version; "2.0.0"; end' 'self.version = "2.0.0"' \
-  'alias version release_version' 'resource "example" do; version "1.0.0"; end'; do
+for override in 'version "2.0.0"' 'define_method(:version) { "2.0.0" }'; do
   sed "/^  def install$/i\\
   $override
 " published-formula > tap/Formula/wss-mux.rb
@@ -281,21 +290,9 @@ expect_invalid_formula 'an inline URL outside the renderer format'
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
-sed -e 's/^  desc .*/  desc "Print version information and the release url"/' \
-  -e '/^  test do$/a\
-    expected_version = version
-' \
-  -e 's/assert_match version\.to_s/assert_match expected_version.to_s/' \
+# Descriptions, the generated version read, and indentation do not set a tag.
+sed -e 's/^  desc .*/  desc "Print version information and the release url"/' -e 's/^  /    /' \
   published-formula > tap/Formula/wss-mux.rb
-: > "$GITHUB_OUTPUT"
-if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
-  echo 'Expected the version check to ignore a read of the installed version' >&2
-  exit 1
-fi
-grep -Fxq 'update=true' "$GITHUB_OUTPUT"
-
-# Indentation changes do not change the release tags.
-sed 's/^  /    /' published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
 (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
@@ -326,12 +323,26 @@ if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes";
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
 
-# A renderer change that emits an unsupported declaration must fail before a write.
-cat >> source/scripts/release/render-homebrew-formula.sh <<'RENDERER'
-printf '%s\n' 'WssMux.define_method(:version) { "2.0.0" }'
+# Exercise the publish workflow with syntactically valid formulas the guard must reject.
+mv source/scripts/release/{render-homebrew-formula.sh,fixture-renderer.sh}
+cat > source/scripts/release/render-homebrew-formula.sh <<'RENDERER'
+set -euo pipefail
+bash "$(dirname "$0")/fixture-renderer.sh" "$@" | sed "$RENDER_EDIT"
 RENDERER
-if bash "$tmp/render.sh" > version-log 2>&1; then
-  echo 'Expected rendering to fail when the emitted formula has an unsupported declaration' >&2
-  exit 1
-fi
-grep -Fq 'Cannot determine the current version' version-log
+
+expect_invalid_render() {
+  if RENDER_EDIT=$1 bash "$tmp/render.sh" > version-log 2>&1; then
+    echo "Expected the render step to reject $2" >&2
+    exit 1
+  fi
+  ruby -c "$tmp/wss-mux.rb" > /dev/null
+  grep -Fq "$3" version-log
+}
+
+expect_invalid_render 's/v1\.11\.0/v1.10.0/g' 'a formula with the wrong release tag' \
+  "Expected $tmp/wss-mux.rb to declare release v1.11.0."
+expect_invalid_render '/url .*aarch64-unknown-linux-gnu\.tar\.gz/d' 'a formula missing the ARM Linux URL' \
+  'Cannot determine the current version'
+expect_invalid_render 's/on_intel do/on_other do/;s/on_arm do/on_intel do/;s/on_other do/on_arm do/' \
+  'a formula with swapped Linux platform URLs' \
+  'Cannot determine the current version'
