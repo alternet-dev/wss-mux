@@ -19,7 +19,7 @@ use std::collections::{hash_map::RandomState, BTreeSet, HashMap};
 use std::future::{poll_fn, Future};
 use std::hash::BuildHasher;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -277,7 +277,7 @@ impl ClientBuilder {
             shutdown: Arc::new(Notify::new()),
             subscription_dropped: Arc::new(Notify::new()),
             state_rx,
-            terminal_error: OnceLock::new(),
+            terminal_error: Mutex::new(None),
         });
 
         let drive = Drive {
@@ -311,7 +311,8 @@ struct ClientInner {
     shutdown: Arc<Notify>,
     subscription_dropped: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
-    terminal_error: OnceLock<WssMuxError>,
+    // Serialize command admission with publishing the terminal error.
+    terminal_error: Mutex<Option<WssMuxError>>,
 }
 
 impl Drop for ClientInner {
@@ -424,6 +425,12 @@ impl WssMuxClient {
         permit: mpsc::Permit<'_, Command>,
         command: Command,
     ) -> Result<(), WssMuxError> {
+        // Tokio permits can send after the receiver closes. Hold the guard
+        // through the send so shutdown can drop every admitted command.
+        let terminal_error = self.inner.terminal_error.lock().unwrap();
+        if let Some(error) = terminal_error.as_ref() {
+            return Err(error.clone());
+        }
         permit.send(command);
         Ok(())
     }
@@ -431,8 +438,9 @@ impl WssMuxClient {
     fn terminal_error(&self) -> WssMuxError {
         self.inner
             .terminal_error
-            .get()
-            .cloned()
+            .lock()
+            .unwrap()
+            .clone()
             .unwrap_or(WssMuxError::Closed)
     }
 
@@ -625,8 +633,8 @@ impl Drive {
         };
 
         let error = result.as_ref().err().unwrap_or(&WssMuxError::Closed);
-        if let (Err(error), Some(client)) = (&result, self.client.upgrade()) {
-            let _ = client.terminal_error.set(error.clone());
+        if let Some(client) = self.client.upgrade() {
+            *client.terminal_error.lock().unwrap() = Some(error.clone());
         }
         self.cmd_rx.close();
         if result.is_ok() {
