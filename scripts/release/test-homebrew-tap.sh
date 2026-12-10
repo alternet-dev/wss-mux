@@ -129,7 +129,7 @@ if [[ $# == 3 && $1 == auth && $2 == git-credential && $3 == get ]]; then
   printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN"
   exit 0
 fi
-if [[ $# == 3 && $1 == release && $2 == view && $3 == "$REF_NAME" ]]; then
+if [[ $# == 7 && $1 == release && $2 == view && $3 == "$REF_NAME" ]]; then
   exit 1
 fi
 if [[ $1 == release && $2 == create && $3 == "$REF_NAME" ]]; then
@@ -403,7 +403,7 @@ bash "$tmp/render.sh"
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 test "$(grep -c '^push$' "$tmp/pushes")" -eq 3
 
-GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
+BINARIES_DIR="$tmp" GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
   echo 'Expected the release notes to identify the prebuilt archives as Linux archives' >&2
   exit 1

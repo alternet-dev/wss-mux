@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # --- Build stage ----------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /build
 
@@ -23,7 +23,7 @@ RUN cargo build --release --bin wss-mux
 # --- Runtime stage --------------------------------------------------------
 # distroless cc gives us glibc + libgcc (ring's HMAC has assembly + C linked
 # against glibc), no shell, no package manager, nonroot user.
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 COPY --from=builder /build/target/release/wss-mux /wss-mux
 
