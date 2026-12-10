@@ -301,6 +301,8 @@ impl ClientBuilder {
             pending_pubs: HashMap::new(),
             next_pub_counter: 1,
             state_tx,
+            #[cfg(test)]
+            before_state_write: None,
         };
         Ok((WssMuxClient { inner }, drive))
     }
@@ -697,6 +699,8 @@ struct Drive {
     pending_pubs: HashMap<PublishId, PublishResponse>,
     next_pub_counter: u64,
     state_tx: watch::Sender<ConnectionState>,
+    #[cfg(test)]
+    before_state_write: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Drop for Drive {
@@ -710,14 +714,19 @@ type RetryTimers = BTreeSet<(Instant, SubscriptionId)>;
 
 impl Drive {
     fn set_state(&self, state: ConnectionState) {
-        // Update the queue before publishing the state. A call dropped
-        // after its caller sees an outage then always leaves the queue.
-        self.commands.state.lock().unwrap().connected = state == ConnectionState::Ready;
+        #[cfg(test)]
+        if let Some(before_state_write) = &self.before_state_write {
+            before_state_write();
+        }
         self.state_tx.send_if_modified(|current| {
             if *current == state {
                 return false;
             }
+            // Update the queue under the watch write lock so a reader
+            // holding Ready can stop waiting and still keep its publish.
+            let mut commands = self.commands.state.lock().unwrap();
             *current = state;
+            commands.connected = state == ConnectionState::Ready;
             true
         });
     }
@@ -760,7 +769,7 @@ impl Drive {
                 sub.end(error.clone());
             }
         }
-        self.state_tx.send_replace(ConnectionState::Closed);
+        self.set_state(ConnectionState::Closed);
     }
 
     async fn run_connections<S, Fut>(
@@ -1644,27 +1653,65 @@ mod tests {
 
     #[test]
     fn dropping_a_queued_publish_does_not_read_the_state_channel() {
+        let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Ready);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let write = std::thread::spawn(move || {
+            drive.state_tx.send_if_modified(|_| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                false
+            });
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (client, drive) = test_drive("127.0.0.1:1".parse().unwrap());
-            drive.set_state(ConnectionState::Ready);
+        let caller = std::thread::spawn(move || {
             let mut publish = Box::pin(client.publish("chat", None, json!(42)));
             assert!(publish.as_mut().now_or_never().is_none());
-            let mut states = client.state_changes();
-            let state = states.borrow_and_update();
-            // This write waits until `state` is released.
-            let write = std::thread::spawn(move || {
-                drive.set_state(ConnectionState::Reconnecting);
-            });
-            std::thread::sleep(Duration::from_millis(100));
             drop(publish);
-            drop(state);
-            write.join().unwrap();
             done_tx.send(()).unwrap();
         });
-        done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the caller and the drive blocked each other");
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        write.join().unwrap();
+        caller.join().unwrap();
+        completed.expect("dropping the queued publish waited on the state channel");
+    }
+
+    #[test]
+    fn dropping_a_queued_publish_while_ready_keeps_it_for_recovery() {
+        let (client, mut drive) = test_drive("127.0.0.1:1".parse().unwrap());
+        drive.set_state(ConnectionState::Ready);
+        let mut publish = Box::pin(client.publish("chat", None, json!(42)));
+        assert!(publish.as_mut().now_or_never().is_none());
+        let mut states = client.state_changes();
+        let state = states.borrow_and_update();
+
+        let (writing_tx, writing_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        // Pause the transition just before it tries to acquire the watch write lock.
+        drive.before_state_write = Some(Box::new(move || {
+            writing_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        }));
+        let write = std::thread::spawn(move || {
+            drive.set_state(ConnectionState::Reconnecting);
+            drive
+        });
+        writing_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(*state, ConnectionState::Ready);
+        drop(publish);
+        resume_tx.send(()).unwrap();
+        drop(state);
+
+        let drive = write.join().unwrap();
+        assert_eq!(client.state(), ConnectionState::Reconnecting);
+        assert!(matches!(
+            drive.commands.recv().now_or_never(),
+            Some(Some(Command::Publish { payload, .. })) if payload == 42
+        ));
     }
 
     #[tokio::test]
