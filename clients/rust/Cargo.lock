@@ -2376,6 +2376,8 @@ dependencies = [
  "clap",
  "dashmap",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "prometheus-client",
  "reqwest",
@@ -2386,7 +2388,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
- "tokio-tungstenite 0.21.0",
+ "tokio-tungstenite 0.24.0",
  "tracing",
  "tracing-subscriber",
 ]

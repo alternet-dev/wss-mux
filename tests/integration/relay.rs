@@ -4,9 +4,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wss_mux::config::Config;
+use wss_mux::connection::OutboundRx;
 use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::manifest::Manifest;
 use wss_mux::peers::{PeerUrl, Scheme};
+use wss_mux::registry::Binding;
 use wss_mux::server::relay::{refresh_peer_interests, spawn_peer_refresher};
 use wss_mux::server::{build_server, serve, AppState};
 
@@ -17,6 +19,20 @@ use crate::common::{
 };
 
 const PEER_INTEREST_TOKEN: &str = "test-peer-interest-token";
+
+fn add_interest_subscription(state: &AppState, stream: &str, key: Option<String>) -> OutboundRx {
+    state
+        .subscribe(
+            stream,
+            Binding {
+                conn_id: state.open_connection(),
+                sub_id: "sub".into(),
+                key,
+            },
+            1,
+        )
+        .unwrap()
+}
 
 /// A loopback `PeerUrl` pointing at a spawned test server.
 fn peer(addr: SocketAddr) -> PeerUrl {
@@ -259,9 +275,7 @@ async fn default_startup_leaves_peer_interest_disabled() {
 #[tokio::test]
 async fn interest_requires_a_loopback_backend_and_https_proxy() {
     let state = selective_state();
-    state
-        .registry()
-        .subscribe("chat_messages", 1, "sub".into(), Some("room-42".into()));
+    let _subscription = add_interest_subscription(&state, "chat_messages", Some("room-42".into()));
     let http = reqwest::Client::new();
     let body = cbor_batch(&serde_json::json!({"streams": ["chat_messages"]}));
     for (bind, forwarded_schemes) in [
@@ -414,16 +428,21 @@ async fn interest_response_budget_preserves_small_and_absent_streams() {
         .unwrap(),
     );
     let prefix = "k".repeat(300 * 1024);
+    let mut subscriptions = Vec::new();
     for stream in ["a_large", "b_large"] {
         for n in 0..2 {
-            state
-                .registry()
-                .subscribe(stream, n, format!("sub-{n}"), Some(format!("{prefix}{n}")));
+            subscriptions.push(add_interest_subscription(
+                &state,
+                stream,
+                Some(format!("{prefix}{n}")),
+            ));
         }
     }
-    state
-        .registry()
-        .subscribe("small", 2, "small".into(), Some("exact".into()));
+    subscriptions.push(add_interest_subscription(
+        &state,
+        "small",
+        Some("exact".into()),
+    ));
     let addr = spawn_server(state).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/internal/interest"))
@@ -719,12 +738,11 @@ async fn interest_response_discloses_keys_only_for_locally_selective_streams() {
     keyless.name = "keyless".into();
     manifest.streams.push(keyless);
     state.set_manifest(manifest);
-    for stream in ["chat_messages", "broadcast"] {
-        state
-            .registry()
-            .subscribe(stream, 1, "sub".into(), Some("room-42".into()));
-    }
-    state.registry().subscribe("keyless", 1, "sub".into(), None);
+    let _subscriptions = [
+        add_interest_subscription(&state, "chat_messages", Some("room-42".into())),
+        add_interest_subscription(&state, "broadcast", Some("room-42".into())),
+        add_interest_subscription(&state, "keyless", None),
+    ];
     let addr = spawn_server(state).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/internal/interest"))

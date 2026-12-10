@@ -1,4 +1,4 @@
-use crate::connection::Outbound;
+use crate::connection::{ErrorReply, Outbound};
 use crate::envelope::ServerFrame;
 
 /// One variant per row of the error code table in `docs/protocol.md`.
@@ -91,9 +91,13 @@ impl ProtocolError {
     }
 
     pub fn to_frame(&self) -> ServerFrame {
-        ServerFrame::Error {
-            code: self.code().to_string(),
-            message: self.message().to_string(),
+        self.reply_with_message(self.message()).into()
+    }
+
+    fn reply_with_message(&self, message: impl Into<String>) -> ErrorReply {
+        ErrorReply {
+            code: self.code(),
+            message: message.into(),
             id: self.id().map(str::to_string),
         }
     }
@@ -101,15 +105,19 @@ impl ProtocolError {
     /// Produce the `Outbound` the reader should hand to the writer. Closing
     /// errors carry the error frame as the trailing message before close;
     /// keep-open errors are sent as a normal frame.
-    pub fn to_outbound(&self) -> Outbound {
-        let frame = self.to_frame();
+    pub(crate) fn to_outbound(&self) -> Outbound {
+        self.to_outbound_with_message(self.message())
+    }
+
+    pub(crate) fn to_outbound_with_message(&self, message: impl Into<String>) -> Outbound {
+        let frame = self.reply_with_message(message);
         match self.close_code() {
             Some(code) => Outbound::Close {
                 code,
                 reason: self.code().to_string(),
-                frame: Some(frame),
+                frame,
             },
-            None => Outbound::Frame(frame),
+            None => Outbound::Error(frame),
         }
     }
 }
@@ -148,7 +156,7 @@ mod tests {
             id: Some("s9".into()),
         };
         assert_eq!(err.code(), "rate_limited");
-        assert!(matches!(err.to_outbound(), Outbound::Frame(_)));
+        assert!(matches!(err.to_outbound(), Outbound::Error(_)));
         let ServerFrame::Error { id, .. } = err.to_frame() else {
             unreachable!()
         };
@@ -167,7 +175,7 @@ mod tests {
             "overflow no longer closes the connection"
         );
         assert_eq!(err.id(), Some("s1"));
-        assert!(matches!(err.to_outbound(), Outbound::Frame(_)));
+        assert!(matches!(err.to_outbound(), Outbound::Error(_)));
         let ServerFrame::Error { id, .. } = err.to_frame() else {
             unreachable!()
         };
@@ -177,7 +185,7 @@ mod tests {
     #[test]
     fn keep_open_errors_emit_frame_outbound() {
         let err = ProtocolError::UnknownStream { id: "s1".into() };
-        assert!(matches!(err.to_outbound(), Outbound::Frame(_)));
+        assert!(matches!(err.to_outbound(), Outbound::Error(_)));
     }
 
     #[test]
@@ -186,7 +194,7 @@ mod tests {
         match err.to_outbound() {
             Outbound::Close { code, frame, .. } => {
                 assert_eq!(code, 4400);
-                assert!(frame.is_some());
+                assert_eq!(frame.code, "bad_frame");
             }
             other => panic!("expected Close, got {other:?}"),
         }

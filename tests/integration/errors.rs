@@ -64,6 +64,13 @@ async fn unknown_frame_type_emits_error_and_closes_4400() {
     let addr = spawn_server(state).await;
     let mut ws = connect_ws(addr).await;
 
+    send_frame(
+        &mut ws,
+        &ClientFrame::Auth {
+            token: sign_token(&["role:member"]),
+        },
+    )
+    .await;
     send_text(&mut ws, r#"{"type":"nope"}"#.into()).await;
 
     let (code, _) = recv_error_frame(&mut ws).await;
