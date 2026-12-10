@@ -349,85 +349,18 @@ jobs:
           repository: alternet-dev/homebrew-tap
           path: tap
           persist-credentials: false
-          fetch-depth: 0
-
-      - name: Check formula version
-        id: formula-version
-        working-directory: tap
-        run: |
-          ruby -ropen3 -rripper <<'RUBY'
-          tag = ENV.fetch("REF_NAME")
-          number = /0|[1-9][0-9]*/
-          version = /v(#{number})\.(#{number})\.(#{number})/
-          candidate = /\A#{version}\z/.match(tag)
-          unless candidate
-            puts "Skipping Homebrew update for #{tag}: expected a stable vMAJOR.MINOR.PATCH tag."
-            exit
-          end
-
-          path = "Formula/wss-mux.rb"
-          if File.exist?(path) || File.symlink?(path)
-            repository = Regexp.escape("https://github.com/#{ENV.fetch('REPO')}")
-            # Match URL lines emitted by scripts/release/render-homebrew-formula.sh.
-            source = %r{\A    url "#{repository}\.git", tag: "([^"]+)", revision: "[0-9a-f]{40}"\z}
-            # The previous renderer used a prebuilt macOS archive.
-            target = /(?:x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)/
-            archive = %r{\A      url "#{repository}/releases/download/([^/"]+)/wss-mux-\1-#{target}\.tar\.gz"\z}
-            error = "Cannot determine the current version in #{path}."
-            formula = File.read(path)
-            lines = formula.lines(chomp: true)
-            # Use syntax only to locate declarations. Read tags from the original lines.
-            nodes = [Ripper.sexp(formula) || abort(error)]
-            tags = []
-            until nodes.empty?
-              node = nodes.pop
-              nodes.concat(node.grep(Array))
-              name = case node.first
-                     when :command, :def then node[1]
-                     when :command_call, :defs, :field then node[3]
-                     when :method_add_arg then node[1].last if node.dig(2, 1)
-                     end
-              next unless name.is_a?(Array) && name.first == :@ident && %w[url version url= version=].include?(name[1])
-
-              declaration = lines.fetch(name[2].first - 1)
-              match = source.match(declaration) || archive.match(declaration)
-              abort error unless match
-              tags << match[1]
-            end
-            tags.uniq!
-            installed = /\A#{version}(-[0-9A-Za-z.-]+)?\z/.match(tags.first) if tags.one?
-            abort error unless installed
-
-            candidate_key = candidate.captures.map(&:to_i) + [1]
-            installed_key = installed.captures.first(3).map(&:to_i) + [installed[4] ? 0 : 1]
-            if (candidate_key <=> installed_key) <= 0
-              puts "Skipping Homebrew update for #{tag}: tap already has #{tags.first}."
-              exit
-            end
-          else
-            history_error = "Cannot verify the tap history for #{path}."
-            shallow, status = Open3.capture2("git", "rev-parse", "--is-shallow-repository")
-            abort history_error unless status.success? && shallow.strip == "false"
-
-            previous, status = Open3.capture2("git", "log", "--full-history", "-1", "--format=%H", "HEAD", "--", path)
-            abort history_error unless status.success?
-            unless previous.empty?
-              puts "Skipping Homebrew update for #{tag}: #{path} was removed from the tap."
-              exit
-            end
-            puts "Publishing Homebrew formula for #{tag}: #{path} is missing from the tap."
-          end
-
-          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |output| output.puts "update=true" }
-          RUBY
 
       - name: Checkout release source
-        if: steps.formula-version.outputs.update == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: source
           persist-credentials: false
+
+      - name: Check formula version
+        id: formula-version
+        working-directory: tap
+        run: ruby ../source/scripts/release/check-homebrew-formula.rb Formula/wss-mux.rb
 
       - name: Render formula
         if: steps.formula-version.outputs.update == 'true'
@@ -436,6 +369,7 @@ jobs:
           bash source/scripts/release/render-homebrew-formula.sh \
             "$REF_NAME" "$REPO" "$(git -C source rev-parse HEAD)" \
             > "$RUNNER_TEMP/wss-mux.rb"
+          ruby source/scripts/release/check-homebrew-formula.rb "$RUNNER_TEMP/wss-mux.rb" --rendered
 
       - name: Mint tap-write token
         if: steps.formula-version.outputs.update == 'true'

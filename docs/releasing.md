@@ -43,23 +43,18 @@ the example streams manifest from the checkout.
 If the formula update fails after publication, rerun the `homebrew-tap` job
 only if the original run includes the **Check formula version** step. GitHub
 Actions reruns use the original workflow revision, not the current default
-branch. Do not rerun a Homebrew job from before the version check was added:
-it can overwrite a newer formula or recreate a removed one. Wait for the
-next qualifying stable release instead.
+branch. A Homebrew job from before the version check was added can
+overwrite a newer formula. Use the next qualifying stable release.
 
 The version check logs a skip for non-stable tags and tags at or below the
-current version. A stable tag can publish the first formula when
-`Formula/wss-mux.rb` is missing and the tap's default branch has no history
-for that path. If the path was removed or moved, the job logs a skip and
-leaves it absent.
+current version. When `Formula/wss-mux.rb` is absent, the job treats the
+stable tag as a first publish.
 
-For an existing formula, the job reads the tag from the URL declarations
-emitted by the formula renderer. Descriptions and reads of the installed
-version in formula tests have no effect on the comparison. The job fails
-before writing if it finds no release URLs, a recognized URL declaration
-uses a different format, or the URLs disagree on the tag. The version
-override check covers `version` calls with arguments, method definitions
-using `def version`, and receiver-qualified assignments such as
-`self.version = "1.2.3"`. The check expects a generated formula. When the
-tag qualifies, the job uses the renderer from the release workflow's
-commit and the release's Linux checksums.
+The job reads the tag from generated URL declarations regardless of
+indentation. It stops before requesting tap write access if the formula
+contains unsupported Ruby statements, lacks release URLs, or has URLs that
+disagree on the tag. The job uses the checker and renderer from the release
+workflow's commit and checks the newly rendered formula with the same reader
+before publishing it.
+[Source and Linux archive URL templates](https://github.com/alternet-dev/wss-mux/blob/d47c63c2709a6625971a288651123fbeef8f4470/scripts/release/render-homebrew-formula.sh#L45-L59).
+[Legacy macOS archive URL template](https://github.com/alternet-dev/wss-mux/blob/726aeacb09810fa94a820b156c1a7e55c49210d7/scripts/release/render-homebrew-formula.sh#L38-L54).

@@ -71,9 +71,9 @@ token = steps.index { |step| step["name"] == "Mint tap-write token" }
 abort "Expected the tap version check to run before rendering" unless checkout && version && render && checkout < version && version < render
 abort "Expected the formula to render before granting tap access" unless render && token && render < token
 abort "Expected the tap checkout not to persist credentials" unless steps[checkout].dig("with", "persist-credentials") == false
-abort "Expected the tap checkout to include the full formula history" unless steps[checkout].dig("with", "fetch-depth") == 0
-source = steps.find { |step| step["name"] == "Checkout release source" }
-abort "Expected the renderer to come from the workflow revision" unless source && source.dig("with", "ref") == '${{ github.sha }}'
+source = steps.index { |step| step["name"] == "Checkout release source" }
+abort "Expected the guard and renderer to come from the workflow revision" unless
+  source && source < version && steps[source].dig("with", "ref") == '${{ github.sha }}'
 publish = steps.find { |step| step["name"] == "Commit + push to tap" }
 abort "Expected the push credential helper to receive the tap-write token" unless publish.dig("env", "GH_TOKEN") == '${{ steps.app-token.outputs.token }}'
 steps.drop(version + 1).each do |step|
@@ -89,10 +89,10 @@ RUBY
 cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
 mkdir -p bin source/scripts/release tap/Formula
-# Run the working-tree renderer from a fixture checkout with its own commit SHA.
-cp "$root/scripts/release/render-homebrew-formula.sh" source/scripts/release/
+# Run the working-tree release scripts from a fixture checkout with its own commit SHA.
+cp "$root/scripts/release/"{check-homebrew-formula.rb,render-homebrew-formula.sh} source/scripts/release/
 git init -q source
-git -C source add scripts/release/render-homebrew-formula.sh
+git -C source add scripts/release
 git -C source -c user.name=Fixture -c user.email=fixture@example.invalid \
   -c commit.gpgsign=false commit -qm 'Release source'
 source_commit=$(git -C source rev-parse HEAD)
@@ -252,24 +252,14 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
-sed '/^  def install$/i\
-  def version\
-    "2.0.0"\
-  end
-' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'a version method override'
-
-sed '/^  def install$/i\
-  self.version = "2.0.0"
-' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'a version assignment'
-
-sed '/^  def install$/i\
-  resource "example" do\
-    version "1.0.0"\
-  end
-' published-formula > tap/Formula/wss-mux.rb
-expect_invalid_formula 'a version declaration inside a resource'
+for override in 'define_method(:version) { "2.0.0" }' \
+  'def version; "2.0.0"; end' 'self.version = "2.0.0"' \
+  'alias version release_version' 'resource "example" do; version "1.0.0"; end'; do
+  sed "/^  def install$/i\\
+  $override
+" published-formula > tap/Formula/wss-mux.rb
+  expect_invalid_formula "$override"
+done
 
 sed '/aarch64-unknown-linux-gnu\.tar\.gz/s/v1\.10\.0/v2.0.0/g' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'conflicting platform release tags'
@@ -304,6 +294,12 @@ if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then
 fi
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
+# Indentation changes do not change the release tags.
+sed 's/^  /    /' published-formula > tap/Formula/wss-mux.rb
+: > "$GITHUB_OUTPUT"
+(cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+
 # Recover from a release candidate already in the tap with the same base version.
 REF_NAME=v1.10.0-rc.1 bash "$tmp/render.sh"
 cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
@@ -311,29 +307,17 @@ cp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 (cd tap && bash "$tmp/version.sh")
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 
-# Deleting a published formula does not make the next rerun a first publish.
+# A missing formula can be published again after removal.
 git -C tap rm -fq Formula/wss-mux.rb
 git -C tap commit -qm 'Remove the published formula'
-for tag in v1.9.9 v1.10.0 v1.11.0; do
-  : > "$GITHUB_OUTPUT"
-  (cd tap && REF_NAME=$tag bash "$tmp/version.sh") > skip-log
-  if grep -Fxq 'update=true' "$GITHUB_OUTPUT"; then
-    echo "Expected $tag to leave the removed formula absent" >&2
-    exit 1
-  fi
-  grep -Fq "Skipping Homebrew update for $tag: Formula/wss-mux.rb was removed from the tap." skip-log
-done
-test ! -e tap/Formula/wss-mux.rb
-test "$(grep -c '^push$' "$tmp/pushes")" -eq 2
-
-git -C tap rev-parse HEAD > tap/.git/shallow
+export REF_NAME=v1.11.0
 : > "$GITHUB_OUTPUT"
-if (cd tap && bash "$tmp/version.sh") > version-log 2>&1; then
-  echo 'Expected the version check to fail with shallow tap history' >&2
-  exit 1
-fi
-test ! -s "$GITHUB_OUTPUT"
-grep -Fxq 'Cannot verify the tap history for Formula/wss-mux.rb.' version-log
+(cd tap && bash "$tmp/version.sh") > first-publish-log
+grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+bash "$tmp/render.sh"
+(cd tap && GH_TOKEN=fixture-tap-token bash "$tmp/publish.sh")
+cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
+test "$(grep -c '^push$' "$tmp/pushes")" -eq 3
 
 GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
@@ -341,3 +325,13 @@ if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes";
   exit 1
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
+
+# A renderer change that emits an unsupported declaration must fail before a write.
+cat >> source/scripts/release/render-homebrew-formula.sh <<'RENDERER'
+printf '%s\n' 'WssMux.define_method(:version) { "2.0.0" }'
+RENDERER
+if bash "$tmp/render.sh" > version-log 2>&1; then
+  echo 'Expected rendering to fail when the emitted formula has an unsupported declaration' >&2
+  exit 1
+fi
+grep -Fq 'Cannot determine the current version' version-log
