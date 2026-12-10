@@ -184,6 +184,15 @@ touch tap/Formula/another-formula.rb
 git -C tap add Formula/another-formula.rb
 git -C tap commit -qm 'Add another tap formula'
 
+ln -s ../missing-formula.rb tap/Formula/wss-mux.rb
+if (cd tap && bash "$tmp/version.sh") > version-log 2>&1; then
+  echo 'Expected the version check to reject a dangling formula symlink' >&2
+  exit 1
+fi
+test ! -s "$GITHUB_OUTPUT"
+grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
+unlink tap/Formula/wss-mux.rb
+
 (cd tap && bash "$tmp/version.sh") > first-publish-log
 grep -Fxq 'update=true' "$GITHUB_OUTPUT"
 grep -Fq 'Publishing Homebrew formula for v1.9.9: Formula/wss-mux.rb is missing from the tap.' first-publish-log
@@ -280,8 +289,15 @@ expect_invalid_formula() {
   grep -Fxq 'Cannot determine the current version in Formula/wss-mux.rb.' version-log
 }
 
+sed '/^  def install$/i\
+  define_method(\
+    :version\
+  ) { "2.0.0" }
+' published-formula > tap/Formula/wss-mux.rb
+expect_invalid_formula 'a version override split across lines'
+
 for override in 'version "2.0.0"' 'self.version = "2.0.0"' \
-  'define_method(:version) { "2.0.0" }' 'define_method("version") { "2.0.0" }'; do
+  'define_method(:version) { "2.0.0" }'; do
   sed "/^  def install$/i\\
   $override
 " published-formula > tap/Formula/wss-mux.rb
@@ -309,16 +325,41 @@ sed '$d' published-formula > tap/Formula/wss-mux.rb
 printf '%s\n' "  url \\" '    "https://example.com/source.tar.gz"' 'end' >> tap/Formula/wss-mux.rb
 expect_invalid_formula 'a URL split across lines'
 
+for url in '\.git", tag:' 'x86_64-unknown-linux-gnu\.tar\.gz' 'aarch64-unknown-linux-gnu\.tar\.gz'; do
+  sed "/$url/d" published-formula > tap/Formula/wss-mux.rb
+  expect_invalid_formula "a missing platform URL matching $url"
+done
 sed '/^[[:space:]]*url /d' published-formula > tap/Formula/wss-mux.rb
 expect_invalid_formula 'a formula without release URLs'
 
-# Documentation and test statements can change independently of the release URLs.
+# URL-shaped text outside Ruby code does not count, even when its tag differs.
+sed -n '/\.git", tag:/p' published-formula > source-url
+for fixture in block-comment heredoc; do
+  case "$fixture" in
+    block-comment) start='=begin'; close='=end' ;;
+    heredoc) start="  desc <<~'EXAMPLE'"; close='  EXAMPLE' ;;
+  esac
+  { printf '%s\n' "$start"; cat source-url; printf '%s\n' "$close"; } > inactive-url
+  sed '/\.git", tag:/{
+r inactive-url
+d
+}' published-formula > tap/Formula/wss-mux.rb
+  expect_invalid_formula "a missing macOS URL with a replacement in a $fixture"
+
+  sed 's/v1\.10\.0/v2.0.0/' inactive-url > conflicting-url
+  sed '/^  on_macos do$/r conflicting-url' published-formula > tap/Formula/wss-mux.rb
+  : > "$GITHUB_OUTPUT"
+  (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh")
+  grep -Fxq 'update=true' "$GITHUB_OUTPUT"
+done
+
+# A local variable in the formula's test does not set the release version.
 sed -e "s/^  desc .*/  desc \"Example: url 'https:\/\/example.com'\"/" \
   -e 's/doc.install .*/doc.install "README.md"/' \
   -e '/^  test do$/a\
-    expected_version = version if bin
+    version = shell_output("#{bin}/wss-mux --version")
 ' \
-  -e 's/assert_match version\.to_s/assert_includes expected_version.to_s/' \
+  -e 's/assert_match version\.to_s/assert_includes version/' \
   published-formula > tap/Formula/wss-mux.rb
 : > "$GITHUB_OUTPUT"
 if ! (cd tap && REF_NAME=v1.11.0 bash "$tmp/version.sh"); then

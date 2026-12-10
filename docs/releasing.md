@@ -51,8 +51,9 @@ current version, and a missing `Formula` directory. When the directory
 exists and `Formula/wss-mux.rb` is absent, the job treats a stable tag as
 a first publish.
 
-The job reads the installed tag from the formula's release URL lines. It
-stops before requesting tap write access if the formula path or directory
-is a symlink, if a URL or version declaration differs from the renderer's
-URL formats, or if the release URLs are missing or disagree on the tag.
-The check accepts the archive URLs used by the previous macOS formula.
+The job reads the installed tag from the formula's release URL calls. It
+requires the macOS source URL and both Linux archive URLs to use the same tag.
+It also accepts the two macOS archive URL calls used by the previous renderer.
+Comments and string contents do not count as URL calls. Symlinked formula
+paths, version overrides, missing URLs, and unexpected URL formats stop the
+job before it requests tap write access.
