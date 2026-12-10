@@ -87,6 +87,11 @@ impl Registry {
         self.streams.get(stream).map(|e| e.len()).unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn can_lock_stream_for_write(&self, stream: &str) -> bool {
+        self.streams.try_entry(stream.to_owned()).is_some()
+    }
+
     /// Summarize local interest without exposing connection or
     /// subscription identities. Exact keys are sorted and deduplicated.
     /// Crossing the key count or byte budget collapses to `all_keys`.

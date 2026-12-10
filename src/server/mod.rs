@@ -883,22 +883,27 @@ mod tests {
 
         std::thread::scope(|scope| {
             // Keep the existing binding locked until teardown has started.
-            let late = state.registry().map_matches("existing", None, |_| {
+            state.registry().map_matches("existing", None, |_| {
+                // The late subscription must use a different registry shard.
+                let late = (0..256)
+                    .map(|n| format!("late-{n}"))
+                    .find(|stream| state.registry().can_lock_stream_for_write(stream))
+                    .expect("another registry shard is available");
                 scope.spawn(|| state.remove_connection(conn_id));
                 let deadline = Instant::now() + Duration::from_secs(1);
                 while state.control_sender(conn_id).is_some() {
                     assert!(Instant::now() < deadline, "teardown did not start");
                     std::thread::yield_now();
                 }
-                scope.spawn(|| subscribe("late"))
+                assert!(state.inner.connections.get(&conn_id).unwrap().closing);
+                assert!(matches!(
+                    subscribe(&late),
+                    Err(SubscribeError::ConnectionClosed)
+                ));
+                assert_eq!(state.registry().binding_count(&late), 0);
             });
-            assert!(matches!(
-                late.into_iter().next().unwrap().join().unwrap(),
-                Err(SubscribeError::ConnectionClosed)
-            ));
         });
         assert_eq!(state.registry().binding_count("existing"), 0);
-        assert_eq!(state.registry().binding_count("late"), 0);
         assert_eq!(state.metrics().subscriptions_active.get(), 0);
         assert!(matches!(
             subscribe("after-close"),

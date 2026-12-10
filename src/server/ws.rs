@@ -1042,6 +1042,88 @@ mod tests {
         assert!(state.metrics().encode().contains("limit=\"write_timeout\""));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn socket_keeps_reading_while_a_pong_waits_for_a_write() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::ZERO;
+        let interval = Duration::from_secs(5);
+        cfg.ping_interval = interval;
+        let state = AppState::new(cfg);
+        allow_events(&state);
+        let (server, client) = tokio::io::duplex(512);
+        let last_read = Mutex::new(Instant::now());
+        let server = ActivityIo {
+            inner: server,
+            last_read: Some(&last_read),
+        };
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, Some(&last_read));
+        tokio::pin!(connection);
+        sign_in_and_subscribe(&mut client).await;
+        drive_until(connection.as_mut(), || {
+            state.metrics().subscriptions_active.get() == 1
+        })
+        .await;
+
+        let replies = state.control_sender(1).unwrap();
+        replies.try_send(padded_reply()).unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        client.send(Message::Ping(b"echo".to_vec())).await.unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+
+        for _ in 0..3 {
+            time::advance(interval).await;
+            client.send(Message::Pong(Vec::new())).await.unwrap();
+            assert!(poll_once(connection.as_mut()).await.is_pending());
+        }
+        assert_eq!(state.metrics().subscriptions_active.get(), 1);
+
+        let read_pong = async {
+            assert!(matches!(client.next().await, Some(Ok(Message::Text(_)))));
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::Pong(b"echo".to_vec())
+            );
+        };
+        tokio::select! {
+            _ = &mut connection => panic!("connection closed before sending the Pong"),
+            result = time::timeout(interval, read_pong) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_pong_replies_respect_the_reply_queue_limit() {
+        let mut cfg = config();
+        cfg.write_timeout = Duration::ZERO;
+        cfg.ping_interval = Duration::ZERO;
+        cfg.max_subscriptions = 1;
+        let limit = cfg.max_subscriptions + WS_REPLY_HEADROOM;
+        let state = AppState::new(cfg);
+        let (server, client) = tokio::io::duplex(512);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let connection = handle_socket(server, state.clone(), Codec::Json, None);
+        tokio::pin!(connection);
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+
+        let replies = state.control_sender(1).unwrap();
+        replies.try_send(padded_reply()).unwrap();
+        assert!(poll_once(connection.as_mut()).await.is_pending());
+        replies.try_send(padded_reply()).unwrap();
+        for _ in 1..limit {
+            client.send(Message::Ping(Vec::new())).await.unwrap();
+            assert!(poll_once(connection.as_mut()).await.is_pending());
+        }
+
+        client.send(Message::Ping(Vec::new())).await.unwrap();
+        time::timeout(Duration::from_secs(1), &mut connection)
+            .await
+            .expect("the pending Pongs exceeded the reply limit");
+        assert_eq!(state.metrics().connections_active.get(), 0);
+        assert!(state.metrics().encode().contains("limit=\"reply_queue\""));
+    }
+
     #[tokio::test]
     async fn refused_reply_stops_the_reader_before_the_next_message() {
         let mut cfg = config();
