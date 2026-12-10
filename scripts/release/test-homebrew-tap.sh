@@ -89,6 +89,7 @@ RUBY
 cd "$tmp"
 export REPO=alternet-dev/wss-mux RUNNER_TEMP="$tmp" APP_SLUG=fixture BOT_USER_ID=123 GITHUB_OUTPUT="$tmp/output"
 mkdir -p bin source/scripts/release tap/Formula
+# Run the working-tree renderer from a fixture checkout with its own commit SHA.
 cp "$root/scripts/release/render-homebrew-formula.sh" source/scripts/release/
 git init -q source
 git -C source add scripts/release/render-homebrew-formula.sh

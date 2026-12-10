@@ -56,7 +56,10 @@ leaves it absent.
 For an existing formula, the job reads the tag from the URL declarations
 emitted by the formula renderer. Descriptions and reads of the installed
 version in formula tests have no effect on the comparison. The job fails
-before writing if there are no release URLs, a URL declaration uses a
-different format, a `version` declaration is present, or the URLs disagree
-on the tag. When the tag qualifies, the job uses the renderer from the
-release workflow's commit and the release's Linux checksums.
+before writing if it finds no release URLs, a recognized URL declaration
+uses a different format, or the URLs disagree on the tag. The version
+override check covers `version` calls with arguments, method definitions
+using `def version`, and receiver-qualified assignments such as
+`self.version = "1.2.3"`. The check expects a generated formula. When the
+tag qualifies, the job uses the renderer from the release workflow's
+commit and the release's Linux checksums.
