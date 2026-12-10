@@ -452,13 +452,19 @@ async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
     );
     let mut startup = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
     let port: u16 = startup.next().unwrap().unwrap().parse().unwrap();
-    let ca = startup.next().unwrap().unwrap();
+    let directory = std::path::PathBuf::from(startup.next().unwrap().unwrap());
+    let ca = directory.join("ca.pem");
+    let client_cert = directory.join("client.pem");
+    let client_key = directory.join("client.key");
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let other_port = if port == 8080 { 8443 } else { 8080 };
     let peer = parse_peer_url(&format!("https://peer.invalid:{port}")).unwrap();
     let wrong_name = parse_peer_url(&format!("https://wrong.invalid:{port}")).unwrap();
+    let ip_peer = parse_peer_url(&format!("https://{address}")).unwrap();
     let mut config = config_with_peer(&peer);
-    config.peers.ca_file = Some((&ca).into());
+    config.peers.ca_file = Some(ca.clone());
+    config.peers.client_cert = Some(client_cert.clone());
+    config.peers.client_key = Some(client_key.clone());
     config.peer_interest_auth_token = Some("interest".into());
     let events =
         [("room", "wanted-at-pin"), ("missing", "unwanted-at-pin")].map(|(key, payload)| {
@@ -471,13 +477,16 @@ async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
 
     let states = [AppState::new(config.clone()), AppState::new(config)];
     std::fs::write(ca, include_bytes!("peer-test-ca.pem")).unwrap();
+    std::fs::remove_file(client_cert).unwrap();
+    std::fs::remove_file(client_key).unwrap();
     for (state, listener_port) in states.into_iter().zip([port, other_port]) {
-        state.set_peers(vec![peer.clone(), wrong_name.clone()]);
+        state.set_peers(vec![peer.clone(), wrong_name.clone(), ip_peer.clone()]);
         opt_in_stream(&state);
         let listener = SocketAddr::from(([192, 0, 2, 1], listener_port));
         refresh_peer_interests_with(&state, listener, |_| ready(vec![address])).await;
 
         assert_eq!(state.peer_interest(&peer).unwrap().address, address);
+        assert_eq!(state.peer_interest(&ip_peer).unwrap().address, address);
         assert!(state.peer_interest(&wrong_name).is_none());
         let routing = state.relay_routing();
         let chunk = RelayChunk::new(&state, &events, &routing);
@@ -485,7 +494,7 @@ async fn hostname_verified_interest_and_selected_relay_use_the_same_pin() {
         assert_eq!(delivery.runs.len(), 1);
         assert!(delivery.runs[0].pinned);
         assert_eq!(delivery.runs[0].events, [&events[0]]);
-        let _ = chunk.send_to(&peer).await;
+        let _ = chunk.send_to(&peer, false).await;
         assert_eq!(state.metrics().relay_sent.get(), 1);
     }
 }

@@ -27,7 +27,9 @@ use crate::config::Config;
 use crate::connection::{ConnId, OutboundTx};
 use crate::envelope::EventEnvelope;
 use crate::manifest::{Manifest, ManifestError};
-use crate::peers::{PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses};
+use crate::peers::{
+    PeerClientSettings, PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses,
+};
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
 use crate::registry::Registry;
 use crate::server::relay::{InterestSnapshot, RelayBatch};
@@ -102,10 +104,11 @@ struct Inner {
     peer_interests: DashMap<PeerUrl, Arc<CachedPeerInterest>>,
     // Coordinates publication between background and manual refresh rounds.
     interest_refresh_generation: Mutex<u64>,
-    // Built at startup from PeerConfig. DNS-pinned clients are created
-    // during hostname refresh and live alongside their cached snapshots.
+    // All peer clients use the TLS material loaded at startup. DNS-pinned
+    // clients are built during refresh and live alongside their snapshots.
     relay_client: reqwest::Client,
     interest_client: Option<reqwest::Client>,
+    peer_client_settings: PeerClientSettings,
     // Built once at startup from the configured handshake key(s); a
     // bad key fails startup loudly. `None` when OIDC is configured
     // (issuer XOR handshake — there is no handshake key to build).
@@ -154,11 +157,12 @@ impl AppState {
     /// than silently degrading.
     pub fn try_new(mut config: Config) -> anyhow::Result<Self> {
         config.normalize_peer_interest_token()?;
-        let relay_client = crate::peers::build_relay_client(&config.peers)?;
+        let peer_client_settings = PeerClientSettings::load(&config.peers)?;
+        let relay_client = peer_client_settings.build_relay_client()?;
         let interest_client = config
             .peer_interest_auth_token
             .as_ref()
-            .map(|_| crate::peers::build_interest_client(&config.peers, None))
+            .map(|_| peer_client_settings.build_interest_client(None))
             .transpose()?;
         // OIDC is mutually exclusive with the handshake key: build the
         // handshake verifier only when OIDC is not configured.
@@ -215,6 +219,7 @@ impl AppState {
                 interest_refresh_generation: Mutex::new(0),
                 relay_client,
                 interest_client,
+                peer_client_settings,
                 handshake_verifier,
                 oidc_verifier,
                 jwks_tx,
@@ -327,16 +332,29 @@ impl AppState {
         });
     }
 
-    fn set_static_interest_addresses(&self, addresses: StaticInterestAddresses) {
+    fn set_static_interest_address(&self, peer: &PeerUrl, address: Option<StaticInterestAddress>) {
         self.inner.routing.send_if_modified(|current| {
-            if current.static_interest_addresses == addresses {
+            if current.static_interest_addresses.get(peer).copied() == address
+                || !current.peers.contains(peer)
+            {
                 return false;
             }
             let current = Arc::make_mut(current);
-            current.static_interest_addresses = addresses;
-            self.inner
+            if let Some(address) = address {
+                current
+                    .static_interest_addresses
+                    .insert(peer.clone(), address);
+            } else {
+                current.static_interest_addresses.remove(peer);
+            }
+            let stale = self
+                .inner
                 .peer_interests
-                .retain(|peer, interest| current.accepts_interest(peer, interest.address));
+                .get(peer)
+                .is_some_and(|interest| !current.accepts_interest(peer, interest.address));
+            if stale {
+                self.inner.peer_interests.remove(peer);
+            }
             true
         });
     }
@@ -374,7 +392,14 @@ impl AppState {
     }
 
     fn clear_peer_interests(&self) {
-        self.inner.peer_interests.clear();
+        self.inner.routing.send_if_modified(|current| {
+            self.inner.peer_interests.clear();
+            if current.static_interest_addresses.is_empty() {
+                return false;
+            }
+            Arc::make_mut(current).static_interest_addresses.clear();
+            true
+        });
     }
 
     fn begin_interest_refresh(&self) -> u64 {

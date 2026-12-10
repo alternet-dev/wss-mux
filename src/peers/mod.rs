@@ -30,8 +30,8 @@ mod discovery;
 mod static_discovery_tests;
 mod url;
 
-pub(crate) use client::build_interest_client;
 pub use client::build_relay_client;
+pub(crate) use client::PeerClientSettings;
 pub use discovery::{
     compose_fqdn, exclude_self, os_source_ip, resolve_fqdn, resolve_namespace,
     SERVICEACCOUNT_NAMESPACE_PATH,
@@ -186,56 +186,39 @@ pub(crate) enum StaticInterestAddress {
 
 pub(crate) type StaticInterestAddresses = HashMap<PeerUrl, StaticInterestAddress>;
 
-/// Check same-port HTTPS peers for listener detection and resolve hostnames once for pinning.
-/// Broadcast delivery uses the published peer set and normal DNS.
-pub(crate) async fn static_interest_addresses<'a, F>(
-    configured: &'a [PeerUrl],
+/// Identify listener addresses for a same-port HTTPS peer and reuse the
+/// lookup for pinning. Ordinary relay uses its regular DNS resolver.
+pub(crate) async fn static_interest_address<'a, F>(
+    peer: &'a PeerUrl,
     listener: ListenerScope,
-    resolve: impl Fn(&'a PeerUrl) -> F,
-) -> StaticInterestAddresses
-where
-    F: std::future::Future<Output = Vec<SocketAddr>>,
-{
-    resolve_static_interest_addresses(configured, listener, os_source_ip, resolve).await
-}
-
-async fn resolve_static_interest_addresses<'a, F>(
-    configured: &'a [PeerUrl],
-    listener: impl Into<ListenerScope>,
     probe: impl Fn(IpAddr) -> Option<IpAddr>,
-    resolve: impl Fn(&'a PeerUrl) -> F,
-) -> StaticInterestAddresses
+    resolve: impl FnOnce(&'a PeerUrl) -> F,
+) -> Option<StaticInterestAddress>
 where
     F: std::future::Future<Output = Vec<SocketAddr>>,
 {
-    let listener = listener.into();
-    let mut interest_addresses = HashMap::new();
-    for peer in configured
-        .iter()
-        .filter(|peer| peer.scheme == Scheme::Https && peer.port == listener.address.port())
-    {
-        if let Ok(ip) = peer.host.trim_matches(['[', ']']).parse() {
-            if listener.matches(ip, &probe) {
-                interest_addresses.insert(peer.clone(), StaticInterestAddress::Listener);
-            }
-            continue;
-        }
-        let addresses = resolve(peer).await;
-        let result = if !addresses.is_empty()
-            && addresses
-                .iter()
-                .all(|addr| listener.matches(addr.ip(), &probe))
-        {
-            StaticInterestAddress::Listener
-        } else {
-            unique_peer_address(&addresses).map_or(
-                StaticInterestAddress::Unpinnable,
-                StaticInterestAddress::Remote,
-            )
-        };
-        interest_addresses.insert(peer.clone(), result);
+    if peer.scheme != Scheme::Https || peer.port != listener.address.port() {
+        return None;
     }
-    interest_addresses
+    if let Ok(ip) = peer.host.trim_matches(['[', ']']).parse() {
+        return listener
+            .matches(ip, &probe)
+            .then_some(StaticInterestAddress::Listener);
+    }
+    let addresses = resolve(peer).await;
+    let result = if !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|addr| listener.matches(addr.ip(), &probe))
+    {
+        StaticInterestAddress::Listener
+    } else {
+        unique_peer_address(&addresses).map_or(
+            StaticInterestAddress::Unpinnable,
+            StaticInterestAddress::Remote,
+        )
+    };
+    Some(result)
 }
 
 pub(crate) fn unique_peer_address(addresses: &[SocketAddr]) -> Option<SocketAddr> {

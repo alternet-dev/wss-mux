@@ -118,7 +118,7 @@ def check_receiver(directory, port, tls):
                 proxy.shutdown()
 
 
-def certificate(directory, identities="IP:127.0.0.1,DNS:localhost"):
+def certificate(directory, identities="IP:127.0.0.1,DNS:localhost", mutual_tls=False):
     def openssl(*args):
         subprocess.run(["openssl", *args], check=True, cwd=directory, capture_output=True)
 
@@ -138,6 +138,14 @@ def certificate(directory, identities="IP:127.0.0.1,DNS:localhost"):
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "peer.pem")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(directory / "peer.pem", directory / "peer.key")
+    if mutual_tls:
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=peer-client",
+                "-keyout", "client.key", "-out", "client.csr")
+        (directory / "client.extensions").write_text("extendedKeyUsage=clientAuth\n")
+        openssl("x509", "-sha256", "-req", "-in", "client.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-days", "1", "-extfile", "client.extensions", "-out", "client.pem")
+        context.load_verify_locations(cafile=str(directory / "ca.pem"))
+        context.verify_mode = ssl.CERT_REQUIRED
     return context
 
 
@@ -255,16 +263,17 @@ def run(binary, directory, peer, coalesce_ms, tls):
             finally:
                 peer.relay_redirect.clear()
 
-            for events in ([retained, broadcast], [retained, retained, broadcast]):
+            for events in ([retained, broadcast], [retained, retained, broadcast],
+                           [broadcast, broadcast, retained]):
                 peer.stalled.clear()
                 peer.release_stalled.clear()
                 timeout_metric = 'wss_mux_relay_failed_total{reason="timeout"}'
                 previous_timeouts = metric(port, timeout_metric)
                 request(port, "/events/batch", {"events": [
-                    {**item, "payload": "slow-first-run" if item is retained else "must-not-overtake"}
+                    {**item, "payload": "slow-first-run" if item is events[0] else "must-not-overtake"}
                     for item in events
                 ]})
-                assert peer.stalled.wait(timeout=3), "the pinned POST never reached the peer"
+                assert peer.stalled.wait(timeout=3), "the first POST never reached the peer"
                 try:
                     wait_metric(port, timeout_metric, previous_timeouts + 1)
                     unexpected = peer.relayed.get(timeout=0.75)
@@ -395,11 +404,11 @@ def serve_hostname_fixture():
         ("127.0.0.1", 0), HostnamePeer
     ) as peer:
         directory = Path(tmp)
-        tls = certificate(directory, "DNS:peer.invalid")
+        tls = certificate(directory, "DNS:peer.invalid,IP:127.0.0.1", mutual_tls=True)
         peer.socket = tls.wrap_socket(peer.socket, server_side=True)
         threading.Thread(target=peer.serve_forever, daemon=True).start()
         print(peer.server_port, flush=True)
-        print(directory / "ca.pem", flush=True)
+        print(directory, flush=True)
         try:
             sys.stdin.buffer.read()
         finally:

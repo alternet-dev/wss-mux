@@ -9,60 +9,90 @@ use crate::config::PeerConfig;
 /// optional private-CA trust, optional client-cert mutual TLS. Plain
 /// `http://` peers need none of the TLS knobs and are the default.
 pub fn build_relay_client(cfg: &PeerConfig) -> anyhow::Result<reqwest::Client> {
-    peer_client_builder(cfg)?
-        .build()
-        .context("building relay HTTP client")
+    PeerClientSettings::load(cfg)?.build_relay_client()
 }
 
-/// Keep interest requests and deliveries based on them on the same address.
-/// DNS overrides preserve the configured hostname for TLS verification.
-pub(crate) fn build_interest_client(
-    cfg: &PeerConfig,
-    pin: Option<(&str, SocketAddr)>,
-) -> anyhow::Result<reqwest::Client> {
-    let mut builder = peer_client_builder(cfg)?
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some((host, addr)) = pin {
-        builder = builder.resolve(host, addr);
-    }
-    builder
-        .build()
-        .context("building peer interest HTTPS client")
+/// TLS files are loaded once so every client for this server uses the
+/// same trust and identity, including DNS pins created after startup.
+pub(crate) struct PeerClientSettings {
+    timeout: std::time::Duration,
+    ca: Option<reqwest::Certificate>,
+    identity: Option<reqwest::Identity>,
 }
 
-fn peer_client_builder(cfg: &PeerConfig) -> anyhow::Result<reqwest::ClientBuilder> {
-    let mut builder = reqwest::Client::builder().timeout(cfg.relay_timeout);
+impl PeerClientSettings {
+    pub(crate) fn load(cfg: &PeerConfig) -> anyhow::Result<Self> {
+        let ca = cfg
+            .ca_file
+            .as_ref()
+            .map(|path| {
+                let pem = std::fs::read(path).with_context(|| {
+                    format!("reading WSS_MUX_PEER_CA_FILE `{}`", path.display())
+                })?;
+                reqwest::Certificate::from_pem(&pem)
+                    .with_context(|| format!("parsing WSS_MUX_PEER_CA_FILE `{}`", path.display()))
+            })
+            .transpose()?;
 
-    if let Some(ca) = &cfg.ca_file {
-        let pem = std::fs::read(ca)
-            .with_context(|| format!("reading WSS_MUX_PEER_CA_FILE `{}`", ca.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
-            .with_context(|| format!("parsing WSS_MUX_PEER_CA_FILE `{}`", ca.display()))?;
-        builder = builder.add_root_certificate(cert);
+        let identity = match (&cfg.client_cert, &cfg.client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let mut pem = std::fs::read(cert_path).with_context(|| {
+                    format!("reading WSS_MUX_PEER_CLIENT_CERT `{}`", cert_path.display())
+                })?;
+                pem.push(b'\n');
+                pem.extend(std::fs::read(key_path).with_context(|| {
+                    format!("reading WSS_MUX_PEER_CLIENT_KEY `{}`", key_path.display())
+                })?);
+                Some(
+                    reqwest::Identity::from_pem(&pem)
+                        .context("building mutual-TLS identity from client cert + key")?,
+                )
+            }
+            (None, None) => None,
+            _ => anyhow::bail!(
+                "WSS_MUX_PEER_CLIENT_CERT and WSS_MUX_PEER_CLIENT_KEY must both be set for mutual TLS"
+            ),
+        };
+
+        Ok(Self {
+            timeout: cfg.relay_timeout,
+            ca,
+            identity,
+        })
     }
 
-    match (&cfg.client_cert, &cfg.client_key) {
-        (Some(cert_path), Some(key_path)) => {
-            let mut pem = std::fs::read(cert_path).with_context(|| {
-                format!("reading WSS_MUX_PEER_CLIENT_CERT `{}`", cert_path.display())
-            })?;
-            pem.push(b'\n');
-            pem.extend(std::fs::read(key_path).with_context(|| {
-                format!("reading WSS_MUX_PEER_CLIENT_KEY `{}`", key_path.display())
-            })?);
-            let identity = reqwest::Identity::from_pem(&pem)
-                .context("building mutual-TLS identity from client cert + key")?;
-            builder = builder.identity(identity);
+    pub(crate) fn build_relay_client(&self) -> anyhow::Result<reqwest::Client> {
+        self.builder().build().context("building relay HTTP client")
+    }
+
+    /// DNS overrides preserve the configured hostname for TLS verification.
+    pub(crate) fn build_interest_client(
+        &self,
+        pin: Option<(&str, SocketAddr)>,
+    ) -> anyhow::Result<reqwest::Client> {
+        let mut builder = self
+            .builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addr)) = pin {
+            builder = builder.resolve(host, addr);
         }
-        (None, None) => {}
-        _ => anyhow::bail!(
-            "WSS_MUX_PEER_CLIENT_CERT and WSS_MUX_PEER_CLIENT_KEY must both be set for mutual TLS"
-        ),
+        builder
+            .build()
+            .context("building peer interest HTTPS client")
     }
 
-    Ok(builder)
+    fn builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = reqwest::Client::builder().timeout(self.timeout);
+        if let Some(ca) = &self.ca {
+            builder = builder.add_root_certificate(ca.clone());
+        }
+        if let Some(identity) = &self.identity {
+            builder = builder.identity(identity.clone());
+        }
+        builder
+    }
 }
 
 #[cfg(test)]

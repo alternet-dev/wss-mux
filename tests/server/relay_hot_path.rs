@@ -105,7 +105,7 @@ fn mixed_chunk_uses_broadcast_transport_if_all_selective_events_are_rejected() {
     assert_eq!(delivery.runs[0].events, [&events[0], &events[1]]);
     assert!(!delivery.runs[0].pinned);
 
-    state.set_static_interest_addresses([(peer.clone(), StaticInterestAddress::Listener)].into());
+    state.set_static_interest_address(&peer, Some(StaticInterestAddress::Listener));
     assert!(state.peer_interest(&peer).is_none());
     let routing = state.relay_routing();
     assert!(RelayChunk::new(&state, &events, &routing)

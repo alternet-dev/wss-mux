@@ -1,6 +1,25 @@
 use super::*;
 use std::future::ready;
 
+async fn resolve_static_interest_addresses<'a, F>(
+    configured: &'a [PeerUrl],
+    listener: impl Into<ListenerScope>,
+    probe: impl Fn(IpAddr) -> Option<IpAddr>,
+    resolve: impl Fn(&'a PeerUrl) -> F,
+) -> StaticInterestAddresses
+where
+    F: std::future::Future<Output = Vec<SocketAddr>>,
+{
+    let listener = listener.into();
+    let mut addresses = HashMap::new();
+    for peer in configured {
+        if let Some(address) = static_interest_address(peer, listener, &probe, &resolve).await {
+            addresses.insert(peer.clone(), address);
+        }
+    }
+    addresses
+}
+
 #[tokio::test]
 async fn ipv6_wildcard_does_not_exclude_a_same_port_ipv4_peer() {
     let listener: SocketAddr = "[::]:8080".parse().unwrap();
