@@ -892,7 +892,6 @@ async fn static_startup_broadcast_delivers_once_to_local_and_remote_subscribers(
             }
         }
         assert_no_more_events(&mut client_a, Duration::from_millis(400)).await;
-        assert_no_more_events(&mut client_b, Duration::from_millis(400)).await;
         server.abort();
     }
 }

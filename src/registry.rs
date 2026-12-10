@@ -36,11 +36,12 @@ impl Registry {
         binding: Binding,
         register: impl FnOnce() -> bool,
     ) -> bool {
-        let mut bindings = self.streams.entry(stream.to_owned()).or_default();
+        // The entry holds the stream's lock but adds nothing until the push.
+        let entry = self.streams.entry(stream.to_owned());
         if !register() {
             return false;
         }
-        bindings.push(binding);
+        entry.or_default().push(binding);
         true
     }
 
@@ -164,6 +165,18 @@ mod tests {
         add_binding(&r, "chat_messages", 1, "s1", None);
         let m = r.matches("chat_messages", None);
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
+    }
+
+    #[test]
+    fn refused_subscribe_leaves_no_stream_entry() {
+        let r = Registry::new();
+        let binding = Binding {
+            conn_id: 1,
+            sub_id: "s1".into(),
+            key: None,
+        };
+        assert!(!r.subscribe_if("chat_messages", binding, || false));
+        assert!(r.streams.is_empty());
     }
 
     #[test]
