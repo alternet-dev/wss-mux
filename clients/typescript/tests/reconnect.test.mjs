@@ -416,12 +416,16 @@ test("failed token refresh backs off and requests a fresh token before replaying
 
 test("a failed token refresh stops at maxAttempts and retains existing subscriptions", async (t) => {
   let tokenRequests = 0;
+  const closedCounts = [];
   const { client, sockets } = controlledClient(t, {
     getToken: () => {
       if (++tokenRequests === 1) return "token";
       return Promise.reject(new Error("token unavailable"));
     },
     reconnect: { maxAttempts: 1 },
+    onStateChange: (state) => {
+      if (state === "closed") closedCounts.push(client.subscriptionCount);
+    },
   });
   await subscribeAndOpen(client, sockets);
   sockets[0].close(CLOSE_UNAUTHENTICATED);
@@ -433,6 +437,7 @@ test("a failed token refresh stops at maxAttempts and retains existing subscript
   t.mock.timers.tick(50);
   await assertSettled(waiting);
   assert.equal(client.connectionState, "closed");
+  assert.deepEqual(closedCounts, [1]);
   assert.equal(client.subscriptionCount, 1);
   t.mock.timers.tick(1000);
   assert.equal(tokenRequests, 2);
@@ -552,6 +557,47 @@ test("the ready callback can remove a subscription before replay", async (t) => 
   );
 });
 
+test("a subscription added by the ready callback is sent once per socket", async (t) => {
+  let added;
+  const { client, sockets } = controlledClient(t, {
+    onStateChange: (state) => {
+      if (state === "ready") added = client.subscribe("added", () => {});
+    },
+  });
+
+  const initial = await subscribeAndOpen(client, sockets);
+  const firstAdded = await added;
+  assert.deepEqual(
+    subscriptionFrames(sockets[0]).map((frame) => frame.id).sort(),
+    [initial, firstAdded].sort(),
+  );
+
+  sockets[0].close();
+  t.mock.timers.tick(50);
+  sockets[1].open();
+  const secondAdded = await added;
+  assert.deepEqual(
+    subscriptionFrames(sockets[1]).map((frame) => frame.id).sort(),
+    [initial, firstAdded, secondAdded].sort(),
+  );
+});
+
+test("a failed subscribe send leaves no subscription to replay", async (t) => {
+  const { client, sockets } = controlledClient(t);
+  const retained = await subscribeAndOpen(client, sockets);
+  const error = new Error("WebSocket send failed");
+  const send = t.mock.method(sockets[0], "send");
+  send.mock.mockImplementationOnce(() => { throw error; });
+
+  await assert.rejects(client.subscribe("new", () => {}), (err) => err === error);
+  assert.equal(client.subscriptionCount, 1);
+
+  sockets[0].close();
+  t.mock.timers.tick(50);
+  sockets[1].open();
+  assert.deepEqual(subscriptionFrames(sockets[1]).map((frame) => frame.id), [retained]);
+});
+
 test("reconnect delay samples zero, half, and nearly all of the computed limit", async (t) => {
   const { client, sockets, random } = controlledClient(t, {
     reconnect: { initialBackoffMs: 1000, maxBackoffMs: 1000, maxAttempts: 3 },
@@ -580,6 +626,41 @@ function throttle(socket, id) {
 function subscriptionFrames(socket) {
   return socket.frames.filter((frame) => frame.type === "subscribe");
 }
+
+test("a failed throttled retry send backs off and can recover", async (t) => {
+  const { client, sockets } = controlledClient(t);
+  const id = await subscribeAndOpen(client, sockets);
+  const [socket] = sockets;
+  const send = t.mock.method(socket, "send");
+  send.mock.mockImplementationOnce(() => { throw new Error("WebSocket send failed"); });
+
+  throttle(socket, id);
+  t.mock.timers.tick(50);
+  t.mock.timers.tick(99);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(client.subscriptionCount, 1);
+  t.mock.timers.tick(1);
+  assert.equal(send.mock.callCount(), 2);
+  assert.deepEqual(subscriptionFrames(socket).at(-1), { type: "subscribe", id, stream: "chat" });
+  t.mock.timers.tick(1000);
+  assert.equal(send.mock.callCount(), 2);
+});
+
+test("failed throttled retry sends are bounded by the subscription retry budget", async (t) => {
+  const { client, sockets } = controlledClient(t, { reconnect: { maxBackoffMs: 100 } });
+  const id = await subscribeAndOpen(client, sockets);
+  const [socket] = sockets;
+  const send = t.mock.method(socket, "send", () => { throw new Error("WebSocket send failed"); });
+
+  throttle(socket, id);
+  for (let retry = 1; retry <= 8; retry += 1) {
+    t.mock.timers.tick(50);
+    assert.equal(send.mock.callCount(), retry);
+    assert.equal(client.subscriptionCount, retry < 8 ? 1 : 0);
+  }
+  t.mock.timers.tick(1000);
+  assert.equal(send.mock.callCount(), 8);
+});
 
 test("a subscription gets eight retries and every throttle reaches onError", async (t) => {
   const errors = [];
