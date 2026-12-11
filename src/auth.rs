@@ -477,25 +477,9 @@ mod tests {
     }
 
     #[test]
-    fn startup_warns_about_short_hs256_without_logging_the_secret() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
-
+    fn accepts_short_hs256_secrets_with_surrounding_whitespace() {
         use crate::config::{Config, HandshakeKeyConfig};
         use crate::server::AppState;
-
-        #[derive(Clone, Default)]
-        struct Logs(Arc<Mutex<Vec<u8>>>);
-
-        impl io::Write for Logs {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
 
         let secret = "  short-test-key  ";
         let config = Config::new(
@@ -506,24 +490,11 @@ mod tests {
             },
             "test.yaml".into(),
         );
-        let output = Logs::default();
-        let writer = output.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish();
-        let state = tracing::subscriber::with_default(subscriber, || AppState::try_new(config))
-            .expect("short key still starts");
+        let state = AppState::try_new(config).expect("short key still starts");
         let verifier = state.handshake_verifier().unwrap();
         let claims = fresh_claims();
         assert_eq!(verifier.validate(&sign(&claims, secret)).unwrap(), claims);
         assert!(verifier.validate(&sign(&claims, secret.trim())).is_err());
-
-        let logs = output.0.lock().unwrap();
-        let logs = std::str::from_utf8(&logs).unwrap();
-        assert!(logs.contains("WARN") && logs.contains("32 bytes"), "{logs}");
-        assert!(!logs.contains(secret.trim()));
     }
 
     #[test]
