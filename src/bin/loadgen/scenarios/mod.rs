@@ -11,6 +11,9 @@ pub mod sizing_run;
 pub mod slow_consumer;
 pub mod throughput;
 
+#[cfg(test)]
+mod tests;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};

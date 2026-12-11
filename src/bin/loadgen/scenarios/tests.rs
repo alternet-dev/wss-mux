@@ -1,0 +1,409 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+use crate::{cli::Cli, report::Report, server};
+
+use super::{connections, latency, reconnect_storm, slow_consumer, throughput};
+
+#[derive(Default)]
+pub(super) struct Behavior {
+    pub fail_pushes: bool,
+    pub drop_every: u64,
+    pub stall: Duration,
+    pub setup_delay: Duration,
+    pub close_after: Option<Duration>,
+    pub background_subscriptions: u64,
+    pub lingering_connections: u64,
+    pub healthy_overflow: bool,
+    pub accept_limit: Option<u64>,
+    pub memory_overflow: bool,
+    pub reader_overflow_step: Option<u64>,
+    pub failed_metrics_call: u64,
+}
+
+pub(super) struct TestServer {
+    pub target: server::Target,
+    state: Arc<TestState>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    pub async fn start(behavior: Behavior) -> Self {
+        let state = Arc::new(TestState {
+            behavior,
+            active: AtomicU64::new(0),
+            subscriptions: AtomicU64::new(0),
+            posts: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+            unread_overflows: AtomicU64::new(0),
+            before_ready: AtomicU64::new(0),
+            metrics_calls: AtomicU64::new(0),
+            stall_end: Mutex::new(None),
+            events: broadcast::channel(1024).0,
+        });
+        let app = Router::new()
+            .route("/stream", get(stream))
+            .route("/metrics", get(metrics))
+            .route("/events", post(events))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let target = server::start(Some(base), 0, "", "").await.unwrap();
+        Self {
+            target,
+            state,
+            task,
+        }
+    }
+
+    pub fn unread_overflows(&self) -> u64 {
+        self.state.unread_overflows.load(Relaxed)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct TestState {
+    behavior: Behavior,
+    active: AtomicU64,
+    subscriptions: AtomicU64,
+    posts: AtomicU64,
+    delivered: AtomicU64,
+    overflows: AtomicU64,
+    unread_overflows: AtomicU64,
+    before_ready: AtomicU64,
+    metrics_calls: AtomicU64,
+    stall_end: Mutex<Option<Instant>>,
+    events: broadcast::Sender<Value>,
+}
+
+async fn metrics(State(state): State<Arc<TestState>>) -> (StatusCode, String) {
+    let call = state.metrics_calls.fetch_add(1, Relaxed) + 1;
+    if call == state.behavior.failed_metrics_call {
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    }
+    (StatusCode::OK, format!(
+        "wss_mux_subscriptions_active {}\nwss_mux_connections_active {}\n\
+         wss_mux_events_dispatched_total {}\nwss_mux_events_dropped_total{{reason=\"overflow\"}} {}\n",
+        state.subscriptions.load(Relaxed) + state.behavior.background_subscriptions,
+        state.active.load(Relaxed) + state.behavior.lingering_connections,
+        state.delivered.load(Relaxed),
+        state.overflows.load(Relaxed),
+    ))
+}
+
+async fn events(State(state): State<Arc<TestState>>, Json(body): Json<Value>) -> StatusCode {
+    if state.subscriptions.load(Relaxed) == 0 {
+        state.before_ready.fetch_add(1, Relaxed);
+    }
+    let post = state.posts.fetch_add(1, Relaxed) + 1;
+    if state.behavior.fail_pushes
+        || state
+            .behavior
+            .accept_limit
+            .is_some_and(|limit| post > limit)
+    {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if !state.behavior.stall.is_zero() {
+        let end = *state
+            .stall_end
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| Instant::now() + state.behavior.stall);
+        tokio::time::sleep_until(end.into()).await;
+    }
+    if state.behavior.drop_every == 0 || post % state.behavior.drop_every != 0 {
+        let _ = state.events.send(body);
+    }
+    StatusCode::NO_CONTENT
+}
+
+struct Gauge<'a>(&'a AtomicU64);
+
+impl<'a> Gauge<'a> {
+    fn add(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Gauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.protocols(["wss-mux"]).on_upgrade(move |mut socket| async move {
+        let _active = Gauge::add(&state.active);
+        let Some(Ok(Message::Text(_))) = socket.recv().await else { return };
+        let Some(Ok(Message::Text(subscribe))) = socket.recv().await else { return };
+        let subscribe: Value = serde_json::from_str(&subscribe).unwrap();
+        let id = subscribe["id"].as_str().unwrap();
+        tokio::time::sleep(state.behavior.setup_delay).await;
+        let mut events = state.events.subscribe();
+        let mut subscription = Some(Gauge::add(&state.subscriptions));
+        let unread = id == "s1" && state.behavior.memory_overflow;
+        let close_at = state.behavior.close_after.map(|after| Instant::now() + after);
+        loop {
+            tokio::select! {
+                message = socket.recv() => {
+                    if matches!(message, None | Some(Err(_) | Ok(Message::Close(_)))) {
+                        return;
+                    }
+                }
+                () = async {
+                    match close_at {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                Ok(body) = events.recv(), if subscription.is_some() => {
+                    let reader_overflow = id == "s0"
+                        && state.behavior.reader_overflow_step.is_some()
+                        && body["payload"]["sizing_step"].as_u64() == state.behavior.reader_overflow_step;
+                    let overflow = id == "slow" || (id == "healthy" && state.behavior.healthy_overflow)
+                        || unread || reader_overflow;
+                    if !unread {
+                        let frame = json!({"type": "event", "id": id, "stream": body["stream"], "payload": body["payload"]});
+                        if socket.send(Message::Text(frame.to_string())).await.is_err() {
+                            return;
+                        }
+                        state.delivered.fetch_add(1, Relaxed);
+                    }
+                    if overflow {
+                        let frame = json!({"type": "error", "code": "overflow", "message": "queue full", "id": id});
+                        state.overflows.fetch_add(1, Relaxed);
+                        if unread {
+                            state.unread_overflows.fetch_add(1, Relaxed);
+                        }
+                        subscription = None;
+                        if socket.send(Message::Text(frame.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn cli(scenario: &str) -> Cli {
+    Cli::parse_from(["wss-mux-loadgen", "--duration", "1", scenario])
+}
+
+fn serialized(report: &Report) -> Value {
+    serde_json::to_value(report).unwrap()
+}
+
+#[tokio::test]
+async fn failed_latency_pushes_have_no_samples() {
+    let server = TestServer::start(Behavior {
+        fail_pushes: true,
+        ..Behavior::default()
+    })
+    .await;
+    let report = latency::run(&cli("latency"), &server.target, 1, 50)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert!(report.to_string().contains("no samples"), "{report}");
+    assert_eq!(json["pushes_ok"], 0);
+    assert!(json["pushes_failed"].as_u64().unwrap() > 0);
+    assert_eq!(json["local"]["deliveries_received"], 0);
+    assert!(json["local"].as_object().unwrap()["delivery_latency_ms"].is_null());
+}
+
+#[tokio::test]
+async fn latency_includes_a_stall_across_scheduled_pushes() {
+    let server = TestServer::start(Behavior {
+        stall: Duration::from_millis(350),
+        ..Behavior::default()
+    })
+    .await;
+    let report = latency::run(&cli("latency"), &server.target, 1, 5)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    let latency = json.get("local").unwrap_or(&json);
+    assert!(
+        latency["delivery_latency_ms"]["p90"].as_f64().unwrap() > 100.0,
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn latency_reports_received_against_expected_after_drain() {
+    let server = TestServer::start(Behavior {
+        drop_every: 2,
+        stall: Duration::from_millis(1_100),
+        ..Behavior::default()
+    })
+    .await;
+    let report = latency::run(&cli("latency"), &server.target, 2, 50)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert_eq!(json["pushes_ok"], 20);
+    assert_eq!(json["local"]["deliveries_expected"], 40);
+    assert_eq!(json["local"]["deliveries_received"], 20);
+}
+
+#[tokio::test]
+async fn slow_setup_does_not_consume_the_throughput_window() {
+    let server = TestServer::start(Behavior {
+        setup_delay: Duration::from_millis(1_100),
+        ..Behavior::default()
+    })
+    .await;
+    let report = throughput::run(&cli("throughput"), &server.target, 1, 1)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert!(
+        json["push_rate_per_sec"].as_f64().unwrap() > 0.0,
+        "{report}"
+    );
+    assert!(json["events_delivered"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn closed_connections_are_not_held() {
+    let server = TestServer::start(Behavior {
+        close_after: Some(Duration::from_millis(150)),
+        ..Behavior::default()
+    })
+    .await;
+    let report = connections::run(&cli("connections"), &server.target, 1)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert_eq!(json["connected"], 0);
+    assert_eq!(json["early_closes"], 1);
+    assert_eq!(json["subscriptions_ready"], true);
+}
+
+#[tokio::test]
+async fn connections_report_a_failed_subscription_wait() {
+    let server = TestServer::start(Behavior {
+        failed_metrics_call: 2,
+        ..Behavior::default()
+    })
+    .await;
+    let report = connections::run(&cli("connections"), &server.target, 1)
+        .await
+        .unwrap();
+    assert_eq!(serialized(&report)["subscriptions_ready"], false);
+    assert!(report.to_string().contains("503"));
+}
+
+#[tokio::test]
+async fn one_lingering_connection_fails_the_reconnect_check() {
+    let server = TestServer::start(Behavior {
+        lingering_connections: 1,
+        ..Behavior::default()
+    })
+    .await;
+    let report = reconnect_storm::run_against(&cli("reconnect-storm"), &server.target, 2, 0)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    let findings = json["findings"].as_array().unwrap();
+    let leak = findings
+        .iter()
+        .find(|finding| finding["label"] == "no connection leak")
+        .unwrap();
+    assert_eq!(leak["observed"], "1");
+    assert_eq!(leak["ok"], false);
+    assert!(findings
+        .iter()
+        .any(|finding| finding["label"] == "time to connect and send subscribe"));
+}
+
+#[tokio::test]
+async fn healthy_subscriber_overflow_fails_even_for_one_accepted_push() {
+    let server = TestServer::start(Behavior {
+        healthy_overflow: true,
+        accept_limit: Some(1),
+        ..Behavior::default()
+    })
+    .await;
+    assert_healthy_subscriber_failed(&server).await;
+}
+
+#[tokio::test]
+async fn healthy_subscriber_missing_an_event_fails_the_check() {
+    let server = TestServer::start(Behavior {
+        drop_every: 2,
+        ..Behavior::default()
+    })
+    .await;
+    assert_healthy_subscriber_failed(&server).await;
+}
+
+async fn assert_healthy_subscriber_failed(server: &TestServer) {
+    let report = slow_consumer::run_against(&cli("slow-consumer"), &server.target)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    let findings = json["findings"].as_array().unwrap();
+    let healthy = findings
+        .iter()
+        .find(|finding| finding["label"] == "healthy subscriber keeps delivering")
+        .unwrap();
+    assert_eq!(healthy["ok"], false, "{report}");
+}
+
+#[tokio::test]
+async fn fleet_latency_separates_local_and_relayed_deliveries() {
+    let cli = cli("latency");
+    let target = server::start(None, 1, &cli.signing_key, &cli.push_token)
+        .await
+        .unwrap();
+    let report = latency::run(&cli, &target, 3, 50).await.unwrap();
+    let json = serialized(&report);
+    let accepted = json["pushes_ok"]
+        .as_u64()
+        .expect("accepted pushes reported");
+    assert!(accepted > 0);
+    assert_eq!(json["local"]["deliveries_received"], 2 * accepted);
+    assert_eq!(json["relayed"]["deliveries_received"], accepted);
+    assert!(json["local"]["delivery_latency_ms"]["p99"].is_number());
+    assert!(json["relayed"]["delivery_latency_ms"]["p99"].is_number());
+}
+
+#[tokio::test]
+async fn existing_subscriptions_do_not_make_new_subscribers_ready() {
+    let server = TestServer::start(Behavior {
+        setup_delay: Duration::from_millis(150),
+        background_subscriptions: 5,
+        ..Behavior::default()
+    })
+    .await;
+    latency::run(&cli("latency"), &server.target, 1, 50)
+        .await
+        .unwrap();
+    assert_eq!(server.state.before_ready.load(Relaxed), 0);
+}

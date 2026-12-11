@@ -19,13 +19,17 @@ use crate::{metrics, server, token};
 const SLOW_STREAM: &str = "loadgen_slow";
 
 pub async fn run(cli: &Cli) -> Result<Report> {
-    let http = reqwest::Client::new();
     let target = server::start_profiled(
         server::ServerProfile::default(),
         &cli.signing_key,
         &cli.push_token,
     )
     .await?;
+    run_against(cli, &target).await
+}
+
+pub(super) async fn run_against(cli: &Cli, target: &server::Target) -> Result<Report> {
+    let http = reqwest::Client::new();
     let base = target.instance_base(0).to_string();
     let ws_base = target.instance_ws(0).to_string();
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;

@@ -1116,6 +1116,101 @@ mod tests {
         }
     }
 
+    fn sizing_cli() -> Cli {
+        use clap::Parser;
+        Cli::parse_from([
+            "wss-mux-loadgen",
+            "--duration",
+            "1",
+            "sizing-run",
+            "--instance-label",
+            "test",
+            "--out",
+            "unused.json",
+            "--fixed-connections",
+            "2",
+            "--slow-every",
+            "2",
+            "--event-rate-start",
+            "10",
+            "--event-rate-max",
+            "20",
+            "--cpu-threshold-percent",
+            "100",
+        ])
+    }
+
+    #[tokio::test]
+    async fn memory_sweep_reopens_unread_subscribers_and_stops_on_reader_overflow() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            memory_overflow: true,
+            reader_overflow_step: Some(2),
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), true)
+            .await
+            .unwrap();
+
+        assert_eq!(report.saturation_point, 20);
+        assert_eq!(server.unread_overflows(), 2);
+        assert_eq!(report.events_dropped, 1);
+        assert!(report.saturated);
+        assert!(report
+            .signals
+            .iter()
+            .any(|signal| signal == "events_dropped"));
+    }
+
+    #[tokio::test]
+    async fn missing_sizing_deliveries_stop_without_implying_saturation() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            drop_every: 2,
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.signals, ["latency_samples_missing"]);
+        assert_eq!(report.saturation_point, 10);
+        assert!(!report.saturated);
+    }
+
+    #[test]
+    fn sizing_samples_include_the_late_part_of_a_step_above_the_cap() {
+        let mut probe = DeliveryProbe::new();
+        probe.origin -= Duration::from_secs(1);
+        let step = probe.begin_step();
+        for (count, stamp) in [
+            (MAX_LATENCY_SAMPLES, u64::MAX),
+            (MAX_LATENCY_SAMPLES / 10, 0),
+        ] {
+            let frame = ServerFrame::Event {
+                id: "probe".to_string(),
+                stream: "loadgen".to_string(),
+                key: None,
+                payload: json!({"sizing_step": step, "t_nanos": stamp}),
+            };
+            for _ in 0..count {
+                probe.record(&frame);
+            }
+        }
+        let p99 = serde_json::to_value(probe.p99()).unwrap().as_f64().unwrap();
+        assert!(p99 > 500.0, "p99 was {p99} ms");
+    }
+
     #[test]
     fn geometric_steps_double_and_include_the_ceiling() {
         assert_eq!(geometric_steps(100, 450), vec![100, 200, 400, 450]);

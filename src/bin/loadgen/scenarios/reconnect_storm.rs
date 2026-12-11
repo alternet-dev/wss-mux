@@ -25,13 +25,22 @@ const STREAM: &str = "loadgen";
 const MAX_CONNECTIONS: u64 = 5000;
 
 pub async fn run(cli: &Cli, count: usize, jitter_ms: u64) -> Result<Report> {
-    let http = reqwest::Client::new();
     let target = server::start_profiled(
         server::ServerProfile::default(),
         &cli.signing_key,
         &cli.push_token,
     )
     .await?;
+    run_against(cli, &target, count, jitter_ms).await
+}
+
+pub(super) async fn run_against(
+    cli: &Cli,
+    target: &server::Target,
+    count: usize,
+    jitter_ms: u64,
+) -> Result<Report> {
+    let http = reqwest::Client::new();
     let base = target.instance_base(0).to_string();
     let ws_base = target.instance_ws(0).to_string();
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
