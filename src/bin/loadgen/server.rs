@@ -64,7 +64,8 @@ impl Instance {
 }
 
 /// Where the harness is pointed: a fleet of one or more instances.
-/// Instance 0 receives pushes and the topology places subscribers.
+/// Instance 0 receives pushes. Latency and throughput use the topology
+/// to place subscribers. Connections uses one instance.
 pub struct Target {
     instances: Vec<Instance>,
     mode: &'static str,

@@ -13,7 +13,12 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::{cli::Cli, client, report::Report, server};
+use crate::{
+    cli::Cli,
+    client,
+    report::{Finding, Report},
+    server,
+};
 
 use super::{connections, latency, reconnect_storm, slow_consumer, throughput};
 
@@ -189,6 +194,7 @@ async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) 
         let mut events = state.events.subscribe();
         let mut subscription = Some(Gauge::add(&state.subscriptions));
         let unread = id == "s1" && state.behavior.memory_overflow;
+        let mut reader_overflow_reported = false;
         let close_at = state.behavior.close_after.map(|after| Instant::now() + after);
         loop {
             tokio::select! {
@@ -208,6 +214,7 @@ async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) 
                 }
                 Ok(body) = events.recv(), if subscription.is_some() => {
                     let reader_overflow = id == "s0"
+                        && !reader_overflow_reported
                         && state.behavior.reader_overflow_step.is_some()
                         && body["payload"]["sizing_step"].as_u64() == state.behavior.reader_overflow_step;
                     let overflow = id == "slow" || (id == "healthy" && state.behavior.healthy_overflow)
@@ -224,7 +231,12 @@ async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) 
                         if unread {
                             state.unread_overflows.fetch_add(1, Relaxed);
                         }
-                        subscription = None;
+                        if reader_overflow {
+                            // Keep probe deliveries complete to isolate the overflow signal.
+                            reader_overflow_reported = true;
+                        } else {
+                            subscription = None;
+                        }
                         if socket.send(Message::Text(frame.to_string())).await.is_err() {
                             return;
                         }
@@ -513,7 +525,7 @@ async fn healthy_subscriber_overflow_fails_even_for_one_accepted_push() {
         ..Behavior::default()
     })
     .await;
-    assert_healthy_subscriber_failed(&server).await;
+    assert!(!healthy_subscriber_finding(&server).await.ok);
 }
 
 #[tokio::test]
@@ -523,20 +535,60 @@ async fn healthy_subscriber_missing_an_event_fails_the_check() {
         ..Behavior::default()
     })
     .await;
-    assert_healthy_subscriber_failed(&server).await;
+    assert!(!healthy_subscriber_finding(&server).await.ok);
 }
 
-async fn assert_healthy_subscriber_failed(server: &TestServer) {
+#[tokio::test]
+async fn healthy_subscriber_requires_at_least_one_accepted_push() {
+    let server = TestServer::start(Behavior {
+        fail_pushes: true,
+        ..Behavior::default()
+    })
+    .await;
+    let healthy = healthy_subscriber_finding(&server).await;
+    assert!(!healthy.ok, "{healthy:?}");
+    assert_eq!(
+        healthy.observed.as_deref(),
+        Some("0/0 accepted pushes delivered")
+    );
+    assert!(
+        healthy.expected.contains("at least one accepted push"),
+        "{healthy:?}"
+    );
+}
+
+#[tokio::test]
+async fn healthy_subscriber_must_stay_open_through_the_drain() {
+    let server = TestServer::start(Behavior {
+        accept_limit: Some(1),
+        close_after: Some(Duration::from_millis(1_500)),
+        ..Behavior::default()
+    })
+    .await;
+    let healthy = healthy_subscriber_finding(&server).await;
+    assert!(!healthy.ok, "{healthy:?}");
+    assert_eq!(
+        healthy.observed.as_deref(),
+        Some("1/1 accepted pushes delivered (connection closed)")
+    );
+    assert!(
+        healthy.expected.contains("open through the drain"),
+        "{healthy:?}"
+    );
+}
+
+async fn healthy_subscriber_finding(server: &TestServer) -> Finding {
     let report = slow_consumer::run_against(&cli("slow-consumer"), &server.target)
         .await
         .unwrap();
-    let json = serialized(&report);
-    let findings = json["findings"].as_array().unwrap();
-    let healthy = findings
-        .iter()
-        .find(|finding| finding["label"] == "healthy subscriber keeps delivering")
-        .unwrap();
-    assert_eq!(healthy["ok"], false, "{report}");
+    let Report::Oddity(report) = report else {
+        panic!("expected an oddity report");
+    };
+    report
+        .findings
+        .into_iter()
+        .find(|finding| finding.label == "healthy subscriber keeps delivering")
+        .unwrap()
 }
 
 #[tokio::test]

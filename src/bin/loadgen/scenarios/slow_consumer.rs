@@ -144,7 +144,7 @@ pub(super) async fn run_against(cli: &Cli, target: &server::Target) -> Result<Re
         ),
         Finding::new(
             "healthy subscriber keeps delivering",
-            "every accepted push delivered and no error frames",
+            "at least one accepted push, all delivered without error frames or read errors, and connection open through the drain",
             healthy_observed,
             accepted > 0 && delivered == accepted && failure.is_none(),
         ),

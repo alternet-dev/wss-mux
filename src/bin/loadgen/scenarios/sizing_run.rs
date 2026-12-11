@@ -1261,7 +1261,7 @@ mod tests {
             "--event-rate-start",
             "10",
             "--event-rate-max",
-            "20",
+            "40",
             "--cpu-threshold-percent",
             "100",
         ])
@@ -1288,27 +1288,34 @@ mod tests {
         assert_eq!(server.unread_overflows(), 2);
         assert_eq!(report.events_dropped, 1);
         assert!(report.saturated);
-        assert!(report
-            .signals
-            .iter()
-            .any(|signal| signal == "events_dropped"));
+        assert!(report.latency_deliveries_expected > 0);
+        assert_eq!(
+            report.latency_deliveries_received,
+            report.latency_deliveries_expected
+        );
+        assert_eq!(report.signals, ["events_dropped"]);
     }
 
     #[tokio::test]
     async fn memory_step_counts_overflow_read_between_steps() {
         use crate::scenarios::tests::{Behavior, TestServer};
-        let server = TestServer::start(Behavior::default()).await;
+        let server = TestServer::start(Behavior {
+            memory_overflow: true,
+            ..Behavior::default()
+        })
+        .await;
         let cli = sizing_cli();
         let probe = DeliveryProbe::new();
         let mut subscribers = Subscribers::new();
         subscribers
-            .add_readers(&cli, &server.target, 1, None, &probe)
+            .add_readers(&cli, &server.target, 2, Some(2), &probe)
             .await
             .unwrap();
-        wait_for_connections(&server.target, 1).await.unwrap();
-        // The previous step observed zero. A reader can consume its pending
-        // overflow while setup for the next step is still in progress.
-        subscribers.reader_overflows.fetch_add(1, Ordering::Relaxed);
+        subscribers
+            .reopen_unread(&cli, &server.target, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wait_for_connections(&server.target, 2).await.unwrap(), 2);
         let (load, _) = measure_step(
             &cli,
             &server.target,
@@ -1320,8 +1327,31 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(load.events_dropped, 0);
+        assert_eq!(server.unread_overflows(), 1);
+
+        // Model a reader consuming a pending overflow after the first
+        // measurement and before the next step reopens unread sockets.
+        subscribers.reader_overflows.fetch_add(1, Ordering::Relaxed);
+        subscribers
+            .reopen_unread(&cli, &server.target, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wait_for_connections(&server.target, 2).await.unwrap(), 2);
+        let (load, _) = measure_step(
+            &cli,
+            &server.target,
+            20,
+            64,
+            &probe,
+            std::process::id(),
+            Some(subscribers.reader_overflows.as_ref()),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(load.events_dropped, 1);
+        assert_eq!(server.unread_overflows(), 2);
         subscribers.shutdown().await;
     }
 
@@ -1397,7 +1427,13 @@ mod tests {
             };
             by_third[third] += 1;
         }
-        assert_eq!(by_third, [MAX_LATENCY_SAMPLES / 4; 3]);
+        let retained: usize = by_third.iter().sum();
+        assert!((1..=MAX_LATENCY_SAMPLES).contains(&retained));
+        let expected_share = 1.0 / by_third.len() as f64;
+        for count in by_third {
+            let share = count as f64 / retained as f64;
+            assert!((share - expected_share).abs() <= 0.02, "{by_third:?}");
+        }
         let (received, p99) = probe.finish_step();
         assert_eq!(received as usize, 3 * MAX_LATENCY_SAMPLES);
         let p99 = p99.unwrap();

@@ -43,16 +43,17 @@ pub struct Cli {
 
     /// Peer instances to spin up alongside the ingress (in-process
     /// only): `0` = single instance, `1` = a single-peer pair, `≥2` = a
-    /// multi-peer fleet. Producers push to the ingress and the topology
-    /// places subscribers. Latency reports distinguish ingress-local
+    /// multi-peer fleet. Producers push to the ingress. Latency and
+    /// throughput use the topology to place subscribers. Connections
+    /// measures one instance. Latency reports distinguish ingress-local
     /// deliveries from deliveries across a peer-relay hop.
     #[arg(long, global = true, default_value_t = 0)]
     pub peers: usize,
 
-    /// Traffic topology for fleet runs: `broadcast` — subscribers
-    /// balanced across the fleet; `concentrated` — all subscribers on
-    /// one instance; `keyed` — many small-audience keys, subscribers
-    /// scattered. Drives how much cross-instance relay is wasted.
+    /// Subscriber placement for fleet latency and throughput runs.
+    /// `broadcast` balances subscribers across the fleet, `concentrated`
+    /// puts them on one instance, and `keyed` scatters subscribers with
+    /// many small-audience keys. Drives how much cross-instance relay is wasted.
     #[arg(long, global = true, value_enum, default_value = "broadcast")]
     pub topology: Topology,
 
@@ -86,7 +87,7 @@ pub enum Scenario {
         #[arg(long, default_value_t = 5)]
         interval_ms: u64,
     },
-    /// Open and hold N connections; report the sustained active counts.
+    /// Open and hold N connections on one instance and report sustained active counts.
     Connections {
         /// Connections to open and hold for the measurement window.
         #[arg(long, default_value_t = 500)]
