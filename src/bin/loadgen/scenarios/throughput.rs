@@ -114,20 +114,22 @@ pub async fn run(
                         .push(started.elapsed().as_secs_f64() * 1000.0);
                 }
             }
-            result
+            (Instant::now(), result)
         }));
     }
 
     let mut pushes_ok = 0u64;
     let mut pushes_failed = 0u64;
     let mut latency_ms = Vec::new();
+    let mut last_finished = started;
     for task in producer_tasks {
-        let result = task.await.expect("producer task panicked");
+        let (finished, result) = task.await.expect("producer task panicked");
+        last_finished = last_finished.max(finished);
         pushes_ok += result.ok;
         pushes_failed += result.failed;
         latency_ms.extend(result.latency_ms);
     }
-    let push_secs = started.elapsed().as_secs_f64();
+    let push_secs = last_finished.duration_since(started).as_secs_f64();
 
     // Let in-flight cross-instance relays land before the final scrape.
     if target.peers() > 0 {

@@ -705,5 +705,10 @@ to measure the server with the load generator in a separate process. The
 target instance must have no other traffic during the run because throughput
 and relay figures use server-wide counters. The harness waits for new
 subscriptions above the count observed before it connects.
+
+The latency scenario allows up to 64 outstanding HTTP pushes. It reports
+scheduled pushes skipped at that limit separately from failed requests.
+Subscribers drain for up to two seconds after the last HTTP push finishes.
+
 Hot-path microbenchmarks are tracked over time at the
 [benchmark dashboard](https://alternet-dev.github.io/wss-mux/dev/bench/).

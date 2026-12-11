@@ -3,17 +3,18 @@
 //! keep-open `overflow` error and a non-zero `events_dropped{overflow}`
 //! — while a healthy subscriber on the same stream keeps receiving.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::cli::Cli;
 use crate::client::{self, Recv};
 use crate::report::{Finding, OddityReport, Report};
 use crate::scenarios::{
     delivery_drain, oddity_meta, post_event, subscription_count, wait_for_subscriptions,
+    DELIVERY_DRAIN,
 };
 use crate::{metrics, server, token};
 
@@ -48,7 +49,7 @@ pub(super) async fn run_against(cli: &Cli, target: &server::Target) -> Result<Re
     client::auth_and_subscribe(&mut slow, &token, "slow", SLOW_STREAM, None).await?;
     wait_for_subscriptions(&http, &[base.as_str()], baseline, 2).await?;
 
-    let (finished, drain) = watch::channel(());
+    let (finished, drain) = watch::channel(None);
     let drain = tokio::spawn(async move {
         let end = delivery_drain(drain);
         tokio::pin!(end);
@@ -89,7 +90,7 @@ pub(super) async fn run_against(cli: &Cli, target: &server::Target) -> Result<Re
             accepted += 1;
         }
     }
-    let _ = finished.send(());
+    let _ = finished.send(Some(Instant::now() + DELIVERY_DRAIN));
 
     // The slow subscriber's socket holds a few buffered events, then a
     // keep-open `overflow` error. Drain it and look for that error.

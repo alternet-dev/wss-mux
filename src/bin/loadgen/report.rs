@@ -196,6 +196,8 @@ pub struct LatencyReport {
     pub interval_ms: u64,
     pub pushes_ok: u64,
     pub pushes_failed: u64,
+    /// Scheduled ticks skipped at the in-flight push limit.
+    pub pushes_skipped: u64,
     pub local: DeliveryLatency,
     pub relayed: Option<DeliveryLatency>,
     /// Cross-instance relay outcome — `Some` only for a fleet run.
@@ -210,6 +212,7 @@ impl Serialize for LatencyReport {
         report.serialize_entry("interval_ms", &self.interval_ms)?;
         report.serialize_entry("pushes_ok", &self.pushes_ok)?;
         report.serialize_entry("pushes_failed", &self.pushes_failed)?;
+        report.serialize_entry("pushes_skipped", &self.pushes_skipped)?;
         report.serialize_entry("local", &self.local)?;
         if let Some(relayed) = &self.relayed {
             report.serialize_entry("relayed", relayed)?;
@@ -340,8 +343,8 @@ impl fmt::Display for LatencyReport {
         )?;
         writeln!(
             f,
-            "  pushes:  ok={}  failed={}",
-            self.pushes_ok, self.pushes_failed
+            "  pushes:  ok={}  failed={}  skipped={}",
+            self.pushes_ok, self.pushes_failed, self.pushes_skipped
         )?;
         write!(f, "  local:   {}", self.local)?;
         if let Some(relayed) = &self.relayed {

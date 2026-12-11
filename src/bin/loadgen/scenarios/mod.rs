@@ -27,9 +27,12 @@ use crate::report::RunMeta;
 pub const DELIVERY_DRAIN: Duration = Duration::from_secs(2);
 
 /// Let readers drain for a bounded interval after the last producer finishes.
-async fn delivery_drain(mut finished: watch::Receiver<()>) {
+async fn delivery_drain(mut finished: watch::Receiver<Option<Instant>>) {
     let _ = finished.changed().await;
-    time::sleep(DELIVERY_DRAIN).await;
+    let deadline = *finished.borrow();
+    if let Some(deadline) = deadline {
+        time::sleep_until(deadline).await;
+    }
 }
 
 pub async fn subscription_count(http: &reqwest::Client, bases: &[&str]) -> Result<i64> {

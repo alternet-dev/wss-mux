@@ -304,6 +304,9 @@ async fn latency_caps_outstanding_pushes_without_waiting_for_an_ack() {
     assert_eq!(json["pushes_failed"], 0);
     assert_eq!(json["pushes_skipped"], 1_000 - posts);
     assert_eq!(json["local"]["deliveries_expected"], posts);
+    assert!(report
+        .to_string()
+        .contains(&format!("skipped={}", 1_000 - posts)));
 }
 
 #[tokio::test]

@@ -267,9 +267,10 @@ methodology used by the run. The safety ceilings and workload parameters shown
 by `wss-mux-loadgen sizing-run --help` can be overridden for constrained hosts.
 `saturated: true` requires observed event drops, a CPU ceiling, or a latency
 cliff. The memory sweep reopens unread subscribers at the start of every step
-and counts overflow reports only from subscribers that read. The latency
-probe counts deliveries against accepted pushes and keeps samples spaced
-across the whole step. A missed event rate, failed push, exhausted load
+and counts overflow reports only from subscribers that read, including reports
+received during setup between steps. The latency probe counts deliveries
+against accepted pushes and keeps samples spaced across the whole step. A
+missed event rate, failed push, exhausted load
 generator, or missing latency delivery (`latency_samples_missing`) stops
 the sweep. Without independent evidence of saturation, the result is
 `saturated: false` and server capacity is still unknown.

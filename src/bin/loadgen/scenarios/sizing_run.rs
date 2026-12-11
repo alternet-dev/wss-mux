@@ -787,15 +787,14 @@ async fn measure_step(
     let http = reqwest::Client::new();
     let base = target.producer_base().to_string();
     let before = metrics::scrape(&http, &base).await?;
-    let before_reader_overflows = memory_overflows.map(|count| count.load(Ordering::Relaxed));
     let (stop_tx, stop_rx) = watch::channel(false);
     let sampler = tokio::spawn(sample_usage(server_pid, stop_rx));
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(cli.duration);
     let period = Duration::from_secs_f64(1.0 / event_rate as f64).max(Duration::from_nanos(1));
     let padding = "x".repeat(payload_bytes.saturating_sub(64));
     let mut producers = JoinSet::new();
     let permits = Arc::new(Semaphore::new(PRODUCER_WORKERS));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(cli.duration);
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ok = 0u64;
@@ -844,6 +843,7 @@ async fn measure_step(
         ok += worker_ok;
         failed += worker_failed;
     }
+    let push_secs = started.elapsed().as_secs_f64();
     let settle_deadline = Instant::now() + Duration::from_secs(DELIVERY_SETTLE_SECS);
     // In a memory step, leave the entire grace period for overflow reports
     // from any reader, even after the latency probe has all its deliveries.
@@ -856,16 +856,17 @@ async fn measure_step(
     let _ = stop_tx.send(true);
     let usage = sampler.await.context("resource sampler task panicked")??;
     let delta = after.delta(&before);
-    let events_dropped =
-        if let Some((overflows, before)) = memory_overflows.zip(before_reader_overflows) {
-            let non_overflow_drops = (delta.events_dropped - delta.overflow_drops).max(0.0) as u64;
-            non_overflow_drops + overflows.load(Ordering::Relaxed).saturating_sub(before)
-        } else {
-            delta.events_dropped.max(0.0) as u64
-        };
+    let events_dropped = if let Some(overflows) = memory_overflows {
+        // Any reader overflow ends the sweep. Keep the count across steps
+        // so an overflow read while reopening unread sockets still counts.
+        let non_overflow_drops = (delta.events_dropped - delta.overflow_drops).max(0.0) as u64;
+        non_overflow_drops + overflows.load(Ordering::Relaxed)
+    } else {
+        delta.events_dropped.max(0.0) as u64
+    };
     Ok((
         LoadResult {
-            achieved_rate: ok as f64 / cli.duration as f64,
+            achieved_rate: ok as f64 / push_secs,
             failed,
             p99_latency_ms,
             deliveries_expected: ok,

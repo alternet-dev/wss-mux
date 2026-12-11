@@ -96,11 +96,13 @@ pub(super) async fn hold_until_finished(
 ) -> Option<Ws> {
     loop {
         tokio::select! {
-            _ = finished.changed() => return Some(ws),
+            // Process a readable close before counting the socket as held.
+            biased;
             next = client::next(&mut ws, Duration::from_millis(500)) => match next {
                 Ok(Recv::Closed) | Err(_) => return None,
                 Ok(_) => {}
-            }
+            },
+            _ = finished.changed() => return Some(ws),
         }
     }
 }

@@ -81,7 +81,8 @@ pub enum Scenario {
         /// Concurrent subscribers; each one contributes latency samples.
         #[arg(long, default_value_t = 10)]
         subscribers: usize,
-        /// Producer push interval, in milliseconds (one event per tick).
+        /// Producer push interval, in milliseconds. Ticks at the outstanding
+        /// request limit are skipped and reported separately.
         #[arg(long, default_value_t = 5)]
         interval_ms: u64,
     },

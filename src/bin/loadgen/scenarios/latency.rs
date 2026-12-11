@@ -15,9 +15,13 @@ use crate::cli::Cli;
 use crate::client::{self, Recv};
 use crate::metrics;
 use crate::report::{DeliveryLatency, LatencyReport, RelayStats, Report, RunMeta};
-use crate::scenarios::{delivery_drain, post_event, subscription_count, wait_for_subscriptions};
+use crate::scenarios::{
+    delivery_drain, post_event, subscription_count, wait_for_subscriptions, DELIVERY_DRAIN,
+};
 use crate::server::Target;
 use crate::token;
+
+const MAX_IN_FLIGHT_PUSHES: usize = 64;
 
 pub async fn run(
     cli: &Cli,
@@ -38,7 +42,7 @@ pub async fn run(
         cli.topology
             .subscriber_plan(subscribers, target.fleet_size(), target.subscriber_index());
     let mut audience = HashMap::<_, [u64; 2]>::new();
-    let (finished, drain) = watch::channel(());
+    let (finished, drain) = watch::channel(None);
     let mut readers = JoinSet::new();
     for (i, placement) in plan.iter().enumerate() {
         let mut ws = client::connect(target.instance_ws(placement.instance)).await?;
@@ -86,6 +90,7 @@ pub async fn run(
     let mut producers = JoinSet::new();
     let mut pushes_ok = 0;
     let mut pushes_failed = 0;
+    let mut pushes_skipped = 0;
     let mut expected = [0, 0];
     let mut record_push = |(accepted, [local, relayed]): (bool, [u64; 2])| {
         if accepted {
@@ -97,8 +102,8 @@ pub async fn run(
         }
     };
 
-    // Schedule independently of HTTP completion. A late request keeps its
-    // intended timestamp so time spent waiting is part of the measured latency.
+    // Keep each scheduled timestamp and skip ticks at capacity so waiting
+    // for responses cannot stall the schedule or grow a request backlog.
     let mut scheduled = Instant::now();
     let deadline = scheduled + Duration::from_secs(cli.duration);
     while scheduled < deadline {
@@ -107,7 +112,13 @@ pub async fn run(
             record_push(result?);
         }
         let (key, audience) = audience_cycle.next().expect("at least one producer key");
-        let stamp = scheduled.duration_since(origin).as_nanos() as u64;
+        let tick = scheduled;
+        scheduled += interval.min(deadline - scheduled);
+        if producers.len() >= MAX_IN_FLIGHT_PUSHES {
+            pushes_skipped += 1;
+            continue;
+        }
+        let stamp = tick.duration_since(origin).as_nanos() as u64;
         let mut body = json!({"stream": cli.stream, "payload": {"t_nanos": stamp}});
         if let Some(key) = key {
             body["key"] = json!(key);
@@ -122,13 +133,11 @@ pub async fn run(
                 .is_ok_and(|status| status.is_success());
             (accepted, audience)
         });
-        scheduled += interval.min(deadline - scheduled);
     }
-    time::sleep_until(deadline).await;
     while let Some(result) = producers.join_next().await {
         record_push(result?);
     }
-    let _ = finished.send(());
+    let _ = finished.send(Some(Instant::now() + DELIVERY_DRAIN));
 
     let mut samples = [Vec::new(), Vec::new()];
     while let Some(result) = readers.join_next().await {
@@ -162,6 +171,7 @@ pub async fn run(
         interval_ms: interval.as_millis() as u64,
         pushes_ok,
         pushes_failed,
+        pushes_skipped,
         local: DeliveryLatency::new(expected[0], local_samples),
         relayed: (target.peers() > 0).then(|| DeliveryLatency::new(expected[1], relayed_samples)),
         relay,
