@@ -153,7 +153,8 @@ pub struct Config {
     /// case outright.
     pub ws_publish_rate_per_sec: u32,
     /// Token-bucket capacity for the per-source WS publish limiter.
-    /// `0` ⇒ defaults to `2 * ws_publish_rate_per_sec` (per env-parse).
+    /// For an enabled limiter, an unset env value or a programmatic
+    /// value of `0` defaults to twice the steady rate, capped at `u32::MAX`.
     pub ws_publish_burst: u32,
     /// When `true`, a connection whose token carries no `sub` (or an
     /// empty `sub`) is refused at publish time with `unauthorized_publish`.
@@ -285,6 +286,8 @@ pub enum ConfigError {
         #[source]
         source: ParseIntError,
     },
+    #[error("{0} must be greater than zero when its feature is enabled")]
+    ZeroWhileEnabled(&'static str),
     #[error("invalid {var}: {reason}")]
     InvalidWebSocketLimit {
         var: &'static str,
@@ -319,6 +322,10 @@ fn non_blank(value: Option<String>) -> Option<String> {
 }
 
 impl Config {
+    pub(crate) fn default_ws_publish_burst(rate_per_sec: u32) -> u32 {
+        rate_per_sec.saturating_mul(2)
+    }
+
     /// Construct a `Config` programmatically from the genuinely-required
     /// fields, with every optional knob at its documented default (the
     /// same `DEFAULT_*` constants `from_env` uses). The production path
@@ -439,7 +446,8 @@ impl Config {
             .ok_or(ConfigError::Missing("WSS_MUX_PUSH_AUTH_TOKEN"))?;
         let peer_interest_auth_token = get("WSS_MUX_PEER_INTEREST_AUTH_TOKEN");
 
-        let hs256_secret = get("WSS_MUX_HANDSHAKE_SIGNING_KEY");
+        let hs256_secret =
+            get("WSS_MUX_HANDSHAKE_SIGNING_KEY").filter(|secret| !secret.trim().is_empty());
         let ed25519_public_pem = match get("WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY") {
             Some(pem) => Some(pem),
             None => match get("WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE") {
@@ -509,11 +517,15 @@ impl Config {
         };
         let inbound_rate_per_sec = parse_u32("WSS_MUX_INBOUND_RATE", DEFAULT_INBOUND_RATE)?;
         let inbound_burst = parse_u32("WSS_MUX_INBOUND_BURST", DEFAULT_INBOUND_BURST)?;
-        fn parse_bool<F>(get: &F, var: &'static str, default: bool) -> Result<bool, ConfigError>
-        where
-            F: Fn(&str) -> Option<String>,
-        {
-            match get(var) {
+        if inbound_rate_per_sec > 0 && inbound_burst == 0 {
+            return Err(ConfigError::ZeroWhileEnabled("WSS_MUX_INBOUND_BURST"));
+        }
+        fn parse_bool(
+            value: Option<String>,
+            var: &'static str,
+            default: bool,
+        ) -> Result<bool, ConfigError> {
+            match value {
                 Some(v) => match v.trim().to_ascii_lowercase().as_str() {
                     "true" | "1" | "yes" | "on" => Ok(true),
                     "false" | "0" | "no" | "off" => Ok(false),
@@ -530,17 +542,15 @@ impl Config {
             parse_u32("WSS_MUX_WS_PUBLISH_RATE", DEFAULT_WS_PUBLISH_RATE)?;
         // Burst defaults to 2x the steady rate when set but unconfigured,
         // matching the rest of the codebase's TokenBucket sizing.
-        let ws_publish_burst = match (get("WSS_MUX_WS_PUBLISH_BURST"), ws_publish_rate_per_sec) {
-            (Some(v), _) => v.parse().map_err(|source| ConfigError::InvalidUnsigned {
-                var: "WSS_MUX_WS_PUBLISH_BURST",
-                value: v.clone(),
-                source,
-            })?,
-            (None, 0) => 0,
-            (None, rate) => rate.saturating_mul(2),
-        };
+        let ws_publish_burst = parse_u32(
+            "WSS_MUX_WS_PUBLISH_BURST",
+            Self::default_ws_publish_burst(ws_publish_rate_per_sec),
+        )?;
+        if ws_publish_rate_per_sec > 0 && ws_publish_burst == 0 {
+            return Err(ConfigError::ZeroWhileEnabled("WSS_MUX_WS_PUBLISH_BURST"));
+        }
         let ws_publish_require_sub = parse_bool(
-            &get,
+            get("WSS_MUX_WS_PUBLISH_REQUIRE_SUB"),
             "WSS_MUX_WS_PUBLISH_REQUIRE_SUB",
             DEFAULT_WS_PUBLISH_REQUIRE_SUB,
         )?;
@@ -605,6 +615,12 @@ impl Config {
             }),
             None => None,
         };
+        if oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.jwks_refresh.is_zero())
+        {
+            return Err(ConfigError::ZeroWhileEnabled("WSS_MUX_OIDC_JWKS_REFRESH"));
+        }
 
         let parse_usize = |var: &'static str, default: usize| -> Result<usize, ConfigError> {
             match get(var) {
@@ -625,10 +641,11 @@ impl Config {
             parse_usize("WSS_MUX_RELAY_QUEUE_DEPTH", DEFAULT_RELAY_QUEUE_DEPTH)?;
 
         let peers = PeerConfig {
-            relay_enabled: match get("WSS_MUX_PEER_RELAY") {
-                Some(v) => !v.trim().eq_ignore_ascii_case("off"),
-                None => true,
-            },
+            relay_enabled: parse_bool(
+                get("WSS_MUX_PEER_RELAY").filter(|value| !value.trim().is_empty()),
+                "WSS_MUX_PEER_RELAY",
+                true,
+            )?,
             service: non_blank(get("WSS_MUX_PEER_SERVICE"))
                 .unwrap_or_else(|| DEFAULT_PEER_SERVICE.to_string()),
             namespace_override: non_blank(get("WSS_MUX_PEER_NAMESPACE")),
@@ -651,6 +668,11 @@ impl Config {
             client_cert: non_blank(get("WSS_MUX_PEER_CLIENT_CERT")).map(PathBuf::from),
             client_key: non_blank(get("WSS_MUX_PEER_CLIENT_KEY")).map(PathBuf::from),
         };
+        if peers.relay_enabled && peers.dns_refresh.is_zero() {
+            return Err(ConfigError::ZeroWhileEnabled(
+                "WSS_MUX_PEER_DNS_REFRESH_SECS",
+            ));
+        }
 
         let mut config = Config {
             listen_addr,
@@ -740,6 +762,132 @@ mod tests {
         assert_eq!(cfg.envelope_key_path, "key");
         assert_eq!(cfg.envelope_payload_path, "payload");
         assert!(cfg.peer_interest_auth_token.is_none());
+    }
+
+    #[test]
+    fn blank_handshake_key_without_another_auth_method_is_unset() {
+        for blank in ["", " \t\n"] {
+            let mut pairs = minimal();
+            pairs[1].1 = blank;
+            assert!(matches!(
+                Config::from_getter(env(&pairs)),
+                Err(ConfigError::MissingHandshakeKey)
+            ));
+        }
+    }
+
+    #[test]
+    fn blank_handshake_key_with_ed25519_is_unset() {
+        for blank in ["", " \t\n"] {
+            let mut pairs = minimal();
+            pairs[1].1 = blank;
+            pairs.push(("WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY", "public-key-pem"));
+            let cfg = Config::from_getter(env(&pairs)).expect("Ed25519 only");
+            assert!(cfg.handshake_keys.hs256_secret.is_none());
+            assert!(cfg.handshake_keys.ed25519_public_pem.is_some());
+        }
+    }
+
+    #[test]
+    fn blank_handshake_key_with_oidc_is_unset() {
+        let mut pairs = minimal();
+        pairs[1].1 = " \t\n";
+        pairs.extend([
+            ("WSS_MUX_OIDC_ISSUER", "https://idp.example"),
+            ("WSS_MUX_OIDC_AUDIENCE", "wss-mux"),
+        ]);
+        let cfg = Config::from_getter(env(&pairs)).expect("OIDC only");
+        assert!(cfg.handshake_keys.hs256_secret.is_none());
+        assert!(cfg.oidc.is_some());
+    }
+
+    #[test]
+    fn handshake_key_keeps_surrounding_whitespace() {
+        let mut pairs = minimal();
+        pairs[1].1 = " \thandshake-secret\n";
+        let cfg = Config::from_getter(env(&pairs)).expect("config");
+        assert_eq!(cfg.handshake_keys.hs256_secret.as_deref(), Some(pairs[1].1));
+    }
+
+    #[test]
+    fn zero_inbound_burst_requires_rate_limiting_to_be_off() {
+        let mut pairs = minimal();
+        let var = "WSS_MUX_INBOUND_BURST";
+        pairs.push((var, "0"));
+        pairs.push(("WSS_MUX_INBOUND_RATE", "0"));
+        assert!(Config::from_getter(env(&pairs)).is_ok());
+        pairs.pop();
+        let err = Config::from_getter(env(&pairs)).expect_err(var);
+        assert!(err.to_string().contains(var), "{err}");
+    }
+
+    #[test]
+    fn zero_publish_burst_requires_rate_limiting_to_be_off() {
+        let mut pairs = minimal();
+        let var = "WSS_MUX_WS_PUBLISH_BURST";
+        pairs.push((var, "0"));
+        assert!(Config::from_getter(env(&pairs)).is_ok());
+        pairs.push(("WSS_MUX_WS_PUBLISH_RATE", "4"));
+        let err = Config::from_getter(env(&pairs)).expect_err(var);
+        assert!(err.to_string().contains(var), "{err}");
+    }
+
+    #[test]
+    fn zero_jwks_refresh_requires_oidc_to_be_off() {
+        let mut pairs = minimal();
+        let var = "WSS_MUX_OIDC_JWKS_REFRESH";
+        pairs.push((var, "0"));
+        assert!(Config::from_getter(env(&pairs)).is_ok());
+        pairs.remove(1);
+        pairs.extend([
+            ("WSS_MUX_OIDC_ISSUER", "https://idp.example"),
+            ("WSS_MUX_OIDC_AUDIENCE", "wss-mux"),
+        ]);
+        let err = Config::from_getter(env(&pairs)).expect_err(var);
+        assert!(err.to_string().contains(var), "{err}");
+    }
+
+    #[test]
+    fn zero_dns_refresh_requires_relay_to_be_off() {
+        let mut pairs = minimal();
+        let var = "WSS_MUX_PEER_DNS_REFRESH_SECS";
+        pairs.push((var, "0"));
+        pairs.push(("WSS_MUX_PEER_RELAY", "off"));
+        assert!(Config::from_getter(env(&pairs)).is_ok());
+        pairs.pop();
+        let err = Config::from_getter(env(&pairs)).expect_err(var);
+        assert!(err.to_string().contains(var), "{err}");
+    }
+
+    #[test]
+    fn peer_relay_accepts_boolean_spellings_and_defaults_on_for_blank() {
+        for (value, expected) in [
+            ("true", true),
+            ("yes", true),
+            ("on", true),
+            ("1", true),
+            ("false", false),
+            ("no", false),
+            ("off", false),
+            ("0", false),
+            ("  OfF\t", false),
+            ("", true),
+            (" \t", true),
+        ] {
+            let mut pairs = minimal();
+            pairs.push(("WSS_MUX_PEER_RELAY", value));
+            let cfg = Config::from_getter(env(&pairs)).expect("config");
+            assert_eq!(cfg.peers.relay_enabled, expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn peer_relay_rejects_unrecognized_values() {
+        let mut pairs = minimal();
+        let var = "WSS_MUX_PEER_RELAY";
+        pairs.push((var, "sometimes"));
+        let err = Config::from_getter(env(&pairs)).expect_err(var);
+        assert!(err.to_string().contains(var), "{err}");
     }
 
     #[test]

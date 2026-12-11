@@ -193,13 +193,13 @@ zero-config.
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `WSS_MUX_PEER_RELAY` | (on) | `off` disables relay entirely and silences the discovery query. |
+| `WSS_MUX_PEER_RELAY` | (on) | `true`, `yes`, `on`, or `1` enables relay. `false`, `no`, `off`, or `0` disables relay and discovery. Values are case-insensitive and surrounding whitespace is ignored. Blank uses the default. Any other value fails startup. |
 | `WSS_MUX_PEER_SERVICE` | `wss-mux-headless` | Headless Service name for the composed FQDN. |
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | Overrides the namespace auto-read from the ServiceAccount file. |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS domain. |
 | `WSS_MUX_PEER_DNS` | — | Full FQDN override; skips composition (non-conventional Service names). |
 | `WSS_MUX_PEERS` | — | Static CSV (`http://h1:8080,https://h2:8080`). Active selective relay resolves HTTPS hostnames each round for interest refresh. |
-| `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | Re-resolution interval. |
+| `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | Re-resolution interval in seconds. Must be positive when relay is enabled. |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | Per-relay request timeout. |
 | `WSS_MUX_PEER_CA_FILE` | — | Trust a private CA for `https://` peers. |
 | `WSS_MUX_PEER_CLIENT_CERT` / `_KEY` | — | Client cert + key for mutual TLS to peers. |

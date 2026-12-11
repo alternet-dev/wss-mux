@@ -142,7 +142,7 @@ All configuration is environment variables, read once at startup.
 |---|---|---|
 | `WSS_MUX_PUSH_AUTH_TOKEN` | — (required) | shared bearer secret for `POST /events*` |
 | `WSS_MUX_PEER_INTEREST_AUTH_TOKEN` | — | fleet-wide bearer for HTTPS interest requests. Must differ from the push token, SSE read token, and HS256 signing key |
-| `WSS_MUX_HANDSHAKE_SIGNING_KEY` | — | HS256 client-token secret; optional if an Ed25519 key is set |
+| `WSS_MUX_HANDSHAKE_SIGNING_KEY` | — | HS256 client-token secret. Blank counts as unset. Other values are used verbatim. Startup warns for keys shorter than 32 bytes. |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY` | — | Ed25519 (EdDSA) client-token public key, inline PEM |
 | `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE` | — | path to the Ed25519 public-key PEM file (alternative to inline) |
 | `WSS_MUX_OIDC_ISSUER` | — | OIDC issuer URL; enables OIDC token validation (mutually exclusive with the handshake keys) |
@@ -151,7 +151,7 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_OIDC_JWKS_URL` | — | explicit JWKS endpoint; absent ⇒ discovered from the discovery base |
 | `WSS_MUX_OIDC_GROUPS_CLAIM` | `groups` | array claim mapped to principals |
 | `WSS_MUX_OIDC_PRINCIPAL_PREFIX` | — | prefix applied to each group value (e.g. `role:`) |
-| `WSS_MUX_OIDC_JWKS_REFRESH` | `300` | JWKS re-fetch interval (seconds) |
+| `WSS_MUX_OIDC_JWKS_REFRESH` | `300` | JWKS re-fetch interval in seconds. Must be positive when OIDC is enabled. |
 | `WSS_MUX_STREAMS_MANIFEST_PATH` | — (required) | path to the YAML stream manifest |
 | `WSS_MUX_LISTEN_ADDR` | `0.0.0.0:8080` | bind address for HTTP + WebSocket |
 | `WSS_MUX_QUEUE_DEPTH` | `1024` | default per-subscription send-queue depth; `0` = unlimited; per-stream `queue_depth` overrides |
@@ -159,7 +159,7 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_ENVELOPE_KEY_PATH` | `key` | dotted path to the optional key |
 | `WSS_MUX_ENVELOPE_PAYLOAD_PATH` | `payload` | dotted path to the payload |
 | `WSS_MUX_INBOUND_RATE` | `50` | inbound client-frame rate (frames/sec/conn); `0` disables |
-| `WSS_MUX_INBOUND_BURST` | `100` | inbound token-bucket capacity (burst) |
+| `WSS_MUX_INBOUND_BURST` | `100` | inbound token-bucket capacity. Must be positive when `WSS_MUX_INBOUND_RATE` is nonzero. |
 | `WSS_MUX_MAX_FRAME_BYTES` | `2097152` (2 MiB) | maximum inbound WebSocket frame and whole message size in bytes, including the publish envelope; must be positive |
 | `WSS_MUX_AUTH_TIMEOUT_SECS` | `10` | seconds to authenticate after WebSocket upgrade; `0` disables |
 | `WSS_MUX_WRITE_TIMEOUT_SECS` | `30` | deadline in seconds for WebSocket writes (`0` disables the deadline). The reply-queue `1008` close gets one immediate attempt |
@@ -169,13 +169,13 @@ All configuration is environment variables, read once at startup.
 | `WSS_MUX_PUSH_BURST` | `min(2 × RATE, 4,294,967,295)` | reserved burst setting; parsed when `WSS_MUX_PUSH_RATE` is nonzero but not enforced yet |
 | `WSS_MUX_PUSH_OVERLOAD_RATE` | `0` | opt-in, process-wide HTTP producer request rate; exhausted requests receive `503` + `Retry-After` and are not dispatched |
 | `WSS_MUX_PUSH_OVERLOAD_BURST` | `2 × RATE` | producer overload token-bucket capacity; only meaningful when `WSS_MUX_PUSH_OVERLOAD_RATE` is nonzero |
-| `WSS_MUX_PEER_RELAY` | (on) | `off` disables cross-instance relay + discovery |
+| `WSS_MUX_PEER_RELAY` | (on) | `true`, `yes`, `on`, or `1` enables relay. `false`, `no`, `off`, or `0` disables relay and discovery. Values are case-insensitive. Blank uses the default. Other values fail startup. |
 | `WSS_MUX_PEER_SERVICE` | `wss-mux-headless` | headless Service name for the composed discovery FQDN |
 | `WSS_MUX_PEER_NAMESPACE` | (auto) | namespace override; else auto-read from the ServiceAccount |
 | `WSS_MUX_CLUSTER_DOMAIN` | `cluster.local` | cluster DNS domain |
 | `WSS_MUX_PEER_DNS` | — | full peer FQDN override (skips composition) |
 | `WSS_MUX_PEERS` | — | static peer CSV. Active selective relay resolves HTTPS hostnames each round for interest refresh. |
-| `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | peer re-resolution interval |
+| `WSS_MUX_PEER_DNS_REFRESH_SECS` | `3` | peer re-resolution interval in seconds. Must be positive when relay is enabled. |
 | `WSS_MUX_PEER_RELAY_TIMEOUT_MS` | `500` | per-relay request timeout |
 | `WSS_MUX_PEER_CA_FILE` | — | private CA to trust for `https://` peers |
 | `WSS_MUX_PEER_CLIENT_CERT` | — | client certificate for peer mutual TLS |
@@ -186,12 +186,12 @@ All configuration is environment variables, read once at startup.
 
 Operational notes:
 
-- **`validate-manifest`** subcommand: `wss-mux validate-manifest <path>`
-  parses and validates a streams manifest without starting the server.
-  Exits 0 on success with a one-line summary, non-zero on failure with
-  the validation error. Intended for embedders' CI pre-flight when a
-  manifest is codegenned and you want the upstream parser to be the
-  source of truth.
+- **`validate-manifest`** checks every path in
+  `wss-mux validate-manifest <path> [<path> ...]` without starting the
+  server. It prints a summary for each valid manifest, names every
+  failing file, and exits 1 if any file fails. It exits 0 when all pass.
+  Calling `validate-manifest` without path arguments or running an unknown
+  command prints usage to stderr and exits 2.
 
 - **`SIGHUP`** reloads and re-validates the manifest without dropping
   connections; subscriptions invalidated by the new manifest get an

@@ -459,8 +459,14 @@ fn authenticate_read(
         Ok(claims) => Ok(ReadAuth::Jwt {
             principals: claims.principals,
         }),
-        Err(AuthError::Expired) => Err((StatusCode::UNAUTHORIZED, "token expired")),
-        Err(AuthError::Invalid(_)) => Err((StatusCode::UNAUTHORIZED, "invalid token")),
+        Err(err) => {
+            tracing::debug!(error = %err, "SSE token validation failed");
+            let message = match err {
+                AuthError::Expired => "token expired",
+                AuthError::Invalid(_) => "invalid token",
+            };
+            Err((StatusCode::UNAUTHORIZED, message))
+        }
     }
 }
 

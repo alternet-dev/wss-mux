@@ -22,13 +22,17 @@ signed-handshake configuration, the token is a JWT signed with **HS256**
 or **Ed25519 (EdDSA)**; the accepted algorithm is pinned to the server's
 configured key (the token's `alg` only selects which configured key, never
 widening what is accepted). With OIDC configuration, the token must carry
-a `kid` that selects a current JWK. See `docs/embedding.md` for key
-configuration.
+a `kid` that selects a current JWK. Handshake tokens omit `aud`. Both
+token types allow up to 30 seconds of clock difference for an optional
+`nbf` claim and apply no clock allowance to `exp`. See `docs/embedding.md`
+for key configuration.
 
 - **Success**: connection enters the authenticated state. No ack frame
   is sent — the absence of a `close` is the ack.
 - **Failure**: connection is closed with WebSocket close code `4401`
-  ("unauthenticated").
+  ("unauthenticated"). An invalid token reports `auth failed`. Sending
+  another frame before signing in reports `non-auth frame before auth`.
+  Expired tokens use the `expired_token` error code.
 
 ### OIDC JWKS rotation
 
@@ -51,11 +55,17 @@ the process's current cached JWKS. The cache has the following contract:
   the normal signature, algorithm, issuer, audience, and time-claim checks.
   This permits an issuer to publish old and new keys together during a
   rotation. Issuers must use a distinct `kid` for each active key.
+  When present, `use` must be `sig` and `key_ops` must include `verify`.
+  The server skips unusable keys individually and logs a warning with
+  their `kid` when available. A nonempty key list with no usable key
+  counts as a failed fetch. An explicitly empty key list clears the cache.
 - **Fetch failures.** A failed fetch does not clear or age out a
   previously successful cache; its keys remain usable indefinitely, subject
   to the token's own claim validation, until another fetch succeeds or the
-  process restarts. If no fetch has ever succeeded, the cache is empty and
-  `/ready` returns `503`.
+  process restarts. When the cache is empty, `/ready` returns `503`.
+  Discovery and JWKS requests each have a 5-second connect timeout, a
+  10-second total timeout, and a 1 MiB response body limit. Exceeding any
+  limit counts as a failed fetch.
 - **Established connections.** JWKS changes affect future `auth` frames
   only. A connection authenticated before a refresh is not revalidated or
   disconnected when keys change.

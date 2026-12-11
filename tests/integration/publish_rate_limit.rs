@@ -157,6 +157,19 @@ async fn two_connections_sharing_sub_share_budget() {
 }
 
 #[tokio::test]
+async fn embedded_publish_rate_uses_twice_the_rate_for_default_burst() {
+    let mut config = config_with_publish_limit(0, 0, false);
+    config.ws_publish_rate_per_sec = 2;
+    let state = AppState::try_new(config).unwrap();
+    let limiter = state.ws_publish_limiter().unwrap();
+    let now = std::time::Instant::now();
+    for _ in 0..4 {
+        assert!(limiter.try_take("alice", now));
+    }
+    assert!(!limiter.try_take("alice", now));
+}
+
+#[tokio::test]
 async fn distinct_subs_have_isolated_budgets() {
     // Two distinct `sub`s → two buckets. burst = 1 each — each one
     // admits their first publish independently.
