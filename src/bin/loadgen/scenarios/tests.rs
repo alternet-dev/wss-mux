@@ -22,7 +22,9 @@ pub(super) struct Behavior {
     pub fail_pushes: bool,
     pub drop_every: u64,
     pub stall: Duration,
+    pub ack_delay: Duration,
     pub delivery_delay: Duration,
+    pub handshake_delay: Duration,
     pub setup_delay: Duration,
     pub close_after: Option<Duration>,
     pub background_subscriptions: u64,
@@ -139,11 +141,16 @@ async fn events(State(state): State<Arc<TestState>>, Json(body): Json<Value>) ->
         if state.behavior.delivery_delay.is_zero() {
             let _ = state.events.send(body);
         } else {
+            let delay = state.behavior.delivery_delay;
+            let events = state.events.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(state.behavior.delivery_delay).await;
-                let _ = state.events.send(body);
+                tokio::time::sleep(delay).await;
+                let _ = events.send(body);
             });
         }
+    }
+    if !state.behavior.ack_delay.is_zero() {
+        tokio::time::sleep(state.behavior.ack_delay).await;
     }
     StatusCode::NO_CONTENT
 }
@@ -164,6 +171,9 @@ impl Drop for Gauge<'_> {
 }
 
 async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) -> Response {
+    if !state.behavior.handshake_delay.is_zero() {
+        tokio::time::sleep(state.behavior.handshake_delay).await;
+    }
     upgrade.protocols(["wss-mux"]).on_upgrade(move |mut socket| async move {
         let _active = Gauge::add(&state.active);
         let Some(Ok(Message::Text(_))) = socket.recv().await else { return };
@@ -239,11 +249,37 @@ async fn failed_latency_pushes_have_no_samples() {
         .await
         .unwrap();
     let json = serialized(&report);
-    assert!(report.to_string().contains("no samples"), "{report}");
+    let output = report.to_string();
+    assert!(output.contains("no samples"), "{report}");
+    assert!(output.contains("ok=0  failed=20"), "{report}");
     assert_eq!(json["pushes_ok"], 0);
-    assert!(json["pushes_failed"].as_u64().unwrap() > 0);
+    assert_eq!(json["pushes_failed"], 20);
     assert_eq!(json["local"]["deliveries_received"], 0);
     assert!(json["local"].as_object().unwrap()["delivery_latency_ms"].is_null());
+    assert_eq!(json["samples"], 0);
+    assert!(json.get("delivery_latency_ms").is_some_and(Value::is_null));
+}
+
+#[tokio::test]
+async fn latency_counts_a_push_with_a_slow_acknowledgment() {
+    let server = TestServer::start(Behavior {
+        ack_delay: Duration::from_millis(5_500),
+        ..Behavior::default()
+    })
+    .await;
+    let report = latency::run(&cli("latency"), &server.target, 1, 1_000)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert_eq!(json["pushes_ok"], 1, "{report}");
+    assert_eq!(json["pushes_failed"], 0);
+    assert_eq!(json["local"]["deliveries_expected"], 1);
+    assert_eq!(json["local"]["deliveries_received"], 1);
+    assert_eq!(json["samples"], 1);
+    assert_eq!(
+        json["delivery_latency_ms"],
+        json["local"]["delivery_latency_ms"]
+    );
 }
 
 #[tokio::test]
@@ -298,7 +334,27 @@ async fn slow_setup_does_not_consume_the_throughput_window() {
     let secs = json["measurement_secs"].as_f64().unwrap();
     assert!((1.15..2.1).contains(&secs), "{report}");
     assert!((json["push_rate_per_sec"].as_f64().unwrap() * secs - 1.0).abs() < 1e-6);
-    assert!((json["delivery_rate_per_sec"].as_f64().unwrap() * secs - 1.0).abs() < 1e-6);
+    let delivery_secs = json["delivery_measurement_secs"].as_f64().unwrap();
+    assert!((1.15..2.1).contains(&delivery_secs), "{report}");
+    assert!((json["delivery_rate_per_sec"].as_f64().unwrap() * delivery_secs - 1.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn fleet_fan_out_window_includes_the_relay_drain() {
+    let cli = cli("throughput");
+    let target = server::start(None, 1, &cli.signing_key, &cli.push_token)
+        .await
+        .unwrap();
+    let report = throughput::run(&cli, &target, 2, 1).await.unwrap();
+    let json = serialized(&report);
+    let pushes = json["pushes_ok"].as_f64().unwrap();
+    let deliveries = json["events_delivered"].as_f64().unwrap();
+    assert!(pushes > 0.0);
+    assert!(deliveries > pushes, "{report}");
+    let push_secs = pushes / json["push_rate_per_sec"].as_f64().unwrap();
+    let delivery_secs = deliveries / json["delivery_rate_per_sec"].as_f64().unwrap();
+    assert!(delivery_secs - push_secs >= 0.29, "{report}");
+    assert!((delivery_secs - json["delivery_measurement_secs"].as_f64().unwrap()).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -314,6 +370,22 @@ async fn closed_connections_are_not_held() {
     let json = serialized(&report);
     assert_eq!(json["connected"], 0);
     assert_eq!(json["early_closes"], 1);
+    assert_eq!(json["subscriptions_ready"], true);
+}
+
+#[tokio::test]
+async fn connections_holds_a_socket_after_a_slow_handshake() {
+    let server = TestServer::start(Behavior {
+        handshake_delay: Duration::from_millis(10_500),
+        ..Behavior::default()
+    })
+    .await;
+    let report = connections::run(&cli("connections"), &server.target, 1)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    assert_eq!(json["connected"], 1, "{report}");
+    assert_eq!(json["early_closes"], 0);
     assert_eq!(json["subscriptions_ready"], true);
 }
 
@@ -404,6 +476,8 @@ async fn fleet_latency_separates_local_and_relayed_deliveries() {
     assert_eq!(json["relayed"]["deliveries_received"], accepted);
     assert!(json["local"]["delivery_latency_ms"]["p99"].is_number());
     assert!(json["relayed"]["delivery_latency_ms"]["p99"].is_number());
+    assert!(json.get("samples").is_none());
+    assert!(json.get("delivery_latency_ms").is_none());
 }
 
 #[tokio::test]

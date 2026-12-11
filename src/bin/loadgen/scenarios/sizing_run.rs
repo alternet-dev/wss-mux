@@ -1315,31 +1315,39 @@ mod tests {
     }
 
     #[test]
-    fn sizing_samples_include_the_late_part_of_a_step_above_the_cap() {
+    fn sizing_samples_are_spaced_across_the_step_above_the_cap() {
         let mut probe = DeliveryProbe::new();
-        probe.origin -= Duration::from_secs(1);
+        probe.origin -= Duration::from_secs(3_000);
         let step = probe.begin_step();
-        for (count, stamp) in [
-            (MAX_LATENCY_SAMPLES, u64::MAX),
-            (MAX_LATENCY_SAMPLES / 10, 0),
-        ] {
+        // Give each third of the step a distinct latency band so the
+        // retained samples show how much of each part survived thinning.
+        for stamp in [u64::MAX, 2_000_000_000_000, 0] {
             let frame = ServerFrame::Event {
                 id: "probe".to_string(),
                 stream: "loadgen".to_string(),
                 key: None,
                 payload: json!({"sizing_step": step, "t_nanos": stamp}),
             };
-            for _ in 0..count {
+            for _ in 0..MAX_LATENCY_SAMPLES {
                 probe.record(&frame);
             }
         }
+        let mut by_third = [0; 3];
+        for &sample in &probe.step.lock().unwrap().samples {
+            let third = if sample == 0.0 {
+                0
+            } else if sample < 2_000_000.0 {
+                1
+            } else {
+                2
+            };
+            by_third[third] += 1;
+        }
+        assert_eq!(by_third, [MAX_LATENCY_SAMPLES / 4; 3]);
         let (received, p99) = probe.finish_step();
-        assert_eq!(
-            received as usize,
-            MAX_LATENCY_SAMPLES + MAX_LATENCY_SAMPLES / 10
-        );
+        assert_eq!(received as usize, 3 * MAX_LATENCY_SAMPLES);
         let p99 = p99.unwrap();
-        assert!(p99 > 500.0, "p99 was {p99} ms");
+        assert!(p99 >= 3_000_000.0, "p99 was {p99} ms");
     }
 
     #[test]
