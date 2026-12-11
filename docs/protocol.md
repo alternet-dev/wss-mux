@@ -57,7 +57,7 @@ the process's current cached JWKS. The cache has the following contract:
   rotation. Issuers must use a distinct `kid` for each active key.
   When present, `use` must be `sig` and `key_ops` must include `verify`.
   The server skips unusable keys individually and logs a warning with
-  their `kid` when available. A nonempty response with no usable key
+  their `kid` when available. A nonempty key list with no usable key
   counts as a failed fetch. An explicitly empty key list clears the cache.
 - **Fetch failures.** A failed fetch does not clear or age out a
   previously successful cache; its keys remain usable indefinitely, subject

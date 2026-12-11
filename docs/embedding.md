@@ -477,7 +477,7 @@ inert when unset:
 | Env var | Default | Meaning |
 |---|---|---|
 | `WSS_MUX_WS_PUBLISH_RATE` | `0` | Refill rate per source (frames/sec). `0` disables the feature — no limiter is constructed, no idle sweep runs. |
-| `WSS_MUX_WS_PUBLISH_BURST` | `2 × RATE` | Token-bucket capacity per source. An explicit value must be positive when the rate is nonzero. Embedded servers use twice the rate when `ws_publish_burst` is left at its default of zero. |
+| `WSS_MUX_WS_PUBLISH_BURST` | `min(2 × RATE, 4,294,967,295)` | Token-bucket capacity per source. An explicit environment value must be positive when the rate is nonzero. Embedded servers use this default when `ws_publish_burst` is zero. |
 | `WSS_MUX_WS_PUBLISH_REQUIRE_SUB` | `false` | When `true`, a token whose `sub` is empty is refused at publish time with `unauthorized_publish`. When `false`, such a connection falls back to a per-connection `conn:<id>` bucket. |
 | `WSS_MUX_WS_PUBLISH_IDLE_TTL_SECS` | `300` | A source's bucket is dropped after this long without activity. The sweep runs at one-tenth this cadence. |
 

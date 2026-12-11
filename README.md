@@ -190,7 +190,8 @@ Operational notes:
   `wss-mux validate-manifest <path> [<path> ...]` without starting the
   server. It prints a summary for each valid manifest, names every
   failing file, and exits 1 if any file fails. It exits 0 when all pass.
-  A missing path or an unknown command prints usage to stderr and exits 2.
+  Calling `validate-manifest` without path arguments or running an unknown
+  command prints usage to stderr and exits 2.
 
 - **`SIGHUP`** reloads and re-validates the manifest without dropping
   connections; subscriptions invalidated by the new manifest get an

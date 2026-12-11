@@ -154,7 +154,7 @@ pub struct Config {
     pub ws_publish_rate_per_sec: u32,
     /// Token-bucket capacity for the per-source WS publish limiter.
     /// For an enabled limiter, an unset env value or a programmatic
-    /// value of `0` defaults to twice the steady rate.
+    /// value of `0` defaults to twice the steady rate, capped at `u32::MAX`.
     pub ws_publish_burst: u32,
     /// When `true`, a connection whose token carries no `sub` (or an
     /// empty `sub`) is refused at publish time with `unauthorized_publish`.
