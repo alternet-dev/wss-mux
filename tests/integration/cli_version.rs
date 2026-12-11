@@ -41,3 +41,17 @@ fn help_lists_version_flag() {
         "expected a wss-mux --version entry in help output\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn unknown_command_prints_usage_and_exits_two() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wss-mux"))
+        .arg("unknown-command")
+        .env_clear()
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("usage:"), "{stderr}");
+    assert!(output.stdout.is_empty());
+}

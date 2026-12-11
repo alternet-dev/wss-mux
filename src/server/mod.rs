@@ -223,8 +223,13 @@ impl AppState {
         // eviction task. The eviction task is spawned by `main.rs` when
         // this is `Some`, on a cadence of one-tenth `idle_ttl`.
         let ws_publish_limiter = (config.ws_publish_rate_per_sec > 0).then(|| {
+            let burst = if config.ws_publish_burst == 0 {
+                config.ws_publish_rate_per_sec.saturating_mul(2)
+            } else {
+                config.ws_publish_burst
+            };
             Arc::new(PerSourceRateLimiter::new(
-                config.ws_publish_burst,
+                burst,
                 config.ws_publish_rate_per_sec,
                 config.ws_publish_idle_ttl,
             ))

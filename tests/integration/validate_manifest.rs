@@ -172,6 +172,30 @@ fn validate_manifest_rejects_unknown_stream_key() {
 }
 
 #[test]
+fn validate_manifest_checks_every_path() {
+    let tmp = tempdir();
+    let valid = tmp.path().join("valid.yaml");
+    let bad_yaml = tmp.path().join("bad.yaml");
+    let invalid_stream = tmp.path().join("invalid-stream.yaml");
+    let missing = tmp.path().join("missing.yaml");
+    fs::write(&valid, VALID_MANIFEST).unwrap();
+    fs::write(&bad_yaml, INVALID_MANIFEST_NOT_YAML).unwrap();
+    fs::write(&invalid_stream, MANIFEST_WITH_UNKNOWN_STREAM_KEY).unwrap();
+
+    let out = binary()
+        .arg("validate-manifest")
+        .args([&valid, &bad_yaml, &invalid_stream, &missing])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2 streams"));
+    for path in [&bad_yaml, &invalid_stream, &missing] {
+        assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+    }
+}
+
+#[test]
 fn validate_manifest_with_bad_yaml_exits_nonzero_and_prints_error() {
     let tmp = tempdir();
     let path = tmp.path().join("bad.yaml");

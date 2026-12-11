@@ -177,7 +177,9 @@ Signed with **HS256** using `WSS_MUX_HANDSHAKE_SIGNING_KEY` (a shared
 secret between your auth service and `wss-mux`) **or Ed25519 (EdDSA)**,
 where `wss-mux` holds only the public key:
 
-- `WSS_MUX_HANDSHAKE_SIGNING_KEY` — HS256 shared secret.
+- `WSS_MUX_HANDSHAKE_SIGNING_KEY` — HS256 shared secret. Blank counts
+  as unset. The server uses other values verbatim and warns at startup
+  when a key is shorter than 32 bytes.
 - `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY` — Ed25519 public key, inline
   PEM; or `WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY_FILE` — path to a PEM
   file (asymmetric: the private signing key never leaves your issuer —
@@ -198,6 +200,10 @@ Required claims:
 - `sub` — opaque actor identifier (used by `wss-mux` only in logs).
 - `principals` — array of role/identity strings used in
   subscribe-time audience checks.
+
+Omit `aud` from handshake tokens. Both handshake and OIDC tokens may
+include `nbf`. Validation accepts an `nbf` up to 30 seconds ahead of the
+server's clock. Expiration (`exp`) has no clock allowance.
 
 TTL recommendation: 3-5 minutes. Short enough to limit replay; long
 enough to absorb typical reconnect storms.
@@ -471,7 +477,7 @@ inert when unset:
 | Env var | Default | Meaning |
 |---|---|---|
 | `WSS_MUX_WS_PUBLISH_RATE` | `0` | Refill rate per source (frames/sec). `0` disables the feature — no limiter is constructed, no idle sweep runs. |
-| `WSS_MUX_WS_PUBLISH_BURST` | `2 × RATE` | Token-bucket capacity per source. Defaults to twice the rate when rate is set. |
+| `WSS_MUX_WS_PUBLISH_BURST` | `2 × RATE` | Token-bucket capacity per source. An explicit value must be positive when the rate is nonzero. Embedded servers use twice the rate when `ws_publish_burst` is left at its default of zero. |
 | `WSS_MUX_WS_PUBLISH_REQUIRE_SUB` | `false` | When `true`, a token whose `sub` is empty is refused at publish time with `unauthorized_publish`. When `false`, such a connection falls back to a per-connection `conn:<id>` bucket. |
 | `WSS_MUX_WS_PUBLISH_IDLE_TTL_SECS` | `300` | A source's bucket is dropped after this long without activity. The sweep runs at one-tenth this cadence. |
 

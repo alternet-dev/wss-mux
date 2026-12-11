@@ -642,7 +642,7 @@ async fn authenticate_before_deadline(
         jobs.join_next()
             .await
             .expect("one verification job was submitted")
-            .unwrap_or_else(|error| Err(AuthError::Invalid(error.to_string())))
+            .unwrap_or_else(|_| Err(AuthError::Invalid("token verification task failed".into())))
     };
     let result = if let Some(deadline) = deadline {
         time::timeout_at(deadline, validation)
@@ -792,10 +792,16 @@ async fn reader_loop(
                     }
                     Err(SignInError::Deadline) => break ReadEnd::AuthTimeout,
                     Err(SignInError::Token(err)) => {
-                        break ReadEnd::protocol_error(match err {
-                            AuthError::Expired => ProtocolError::ExpiredToken,
-                            AuthError::Invalid(_) => ProtocolError::Unauthenticated { id: None },
-                        });
+                        tracing::debug!(conn_id, error = %err, "WebSocket token validation failed");
+                        break match err {
+                            AuthError::Expired => {
+                                ReadEnd::protocol_error(ProtocolError::ExpiredToken)
+                            }
+                            AuthError::Invalid(_) => ReadEnd::Close(
+                                ProtocolError::Unauthenticated { id: None }
+                                    .to_outbound_with_message("auth failed"),
+                            ),
+                        };
                     }
                 }
             }

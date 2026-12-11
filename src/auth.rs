@@ -1,7 +1,11 @@
 use std::str::FromStr;
 
-use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
-use jsonwebtoken::{decode, decode_header, errors::ErrorKind, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::errors::{Error as JwtError, ErrorKind};
+use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet};
+use jsonwebtoken::{
+    decode, decode_header, get_current_timestamp, Algorithm, DecodingKey, Validation,
+};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -25,22 +29,41 @@ pub enum AuthError {
     Invalid(String),
 }
 
-/// Decode `Claims` with the algorithm **pinned** to `alg` and verified
-/// against `key`. The token's own `alg` header never widens what's
-/// accepted — it only ever selects *which* configured key (see
-/// [`HandshakeVerifier::validate`]), closing the JWT
-/// algorithm-confusion hole.
-fn decode_claims(token: &str, key: &DecodingKey, alg: Algorithm) -> Result<Claims, AuthError> {
-    let mut validation = Validation::new(alg);
-    validation.set_required_spec_claims(&["iss", "iat", "exp", "sub"]);
+#[derive(Deserialize)]
+struct ClaimsWithNotBefore<T> {
+    nbf: Option<f64>,
+    #[serde(flatten)]
+    claims: T,
+}
+
+fn decode_token<T: DeserializeOwned>(
+    token: &str,
+    key: &DecodingKey,
+    mut validation: Validation,
+) -> Result<T, AuthError> {
+    // Keep expiration strict. Apply clock allowance only to the signed nbf.
+    const NBF_LEEWAY_SECS: u64 = 30;
     validation.leeway = 0;
-    match decode::<Claims>(token, key, &validation) {
-        Ok(data) => Ok(data.claims),
-        Err(err) => match err.kind() {
-            ErrorKind::ExpiredSignature => Err(AuthError::Expired),
-            other => Err(AuthError::Invalid(format!("{other:?}"))),
-        },
+    let data = decode::<ClaimsWithNotBefore<T>>(token, key, &validation)
+        .map_err(token_error)?
+        .claims;
+    let latest_nbf = get_current_timestamp().saturating_add(NBF_LEEWAY_SECS);
+    if data.nbf.is_some_and(|nbf| nbf > latest_nbf as f64) {
+        return Err(AuthError::Invalid("token is not yet valid".into()));
     }
+    Ok(data.claims)
+}
+
+fn token_error(err: JwtError) -> AuthError {
+    // JSON and encoding errors can include bytes from the token.
+    let reason = match err.kind() {
+        ErrorKind::ExpiredSignature => return AuthError::Expired,
+        ErrorKind::Json(_) => "malformed token JSON",
+        ErrorKind::Base64(_) => "invalid token base64",
+        ErrorKind::Utf8(_) => "invalid token UTF-8",
+        _ => return AuthError::Invalid(err.to_string()),
+    };
+    AuthError::Invalid(reason.into())
 }
 
 /// Error building a [`HandshakeVerifier`] from configuration — surfaced
@@ -53,6 +76,8 @@ pub enum VerifierBuildError {
          and/or WSS_MUX_HANDSHAKE_ED25519_PUBLIC_KEY[_FILE]"
     )]
     NoKey,
+    #[error("WSS_MUX_HANDSHAKE_SIGNING_KEY must not be blank")]
+    BlankHs256Secret,
     #[error("invalid Ed25519 public key PEM: {0}")]
     Ed25519Pem(String),
 }
@@ -77,7 +102,18 @@ impl HandshakeVerifier {
         hs256_secret: Option<&str>,
         ed25519_pem: Option<&str>,
     ) -> Result<Self, VerifierBuildError> {
-        let hs = hs256_secret.map(|s| DecodingKey::from_secret(s.as_bytes()));
+        let hs = match hs256_secret {
+            Some(secret) if secret.trim().is_empty() => {
+                return Err(VerifierBuildError::BlankHs256Secret);
+            }
+            Some(secret) => {
+                if secret.len() < 32 {
+                    tracing::warn!("WSS_MUX_HANDSHAKE_SIGNING_KEY is shorter than 32 bytes");
+                }
+                Some(DecodingKey::from_secret(secret.as_bytes()))
+            }
+            None => None,
+        };
         let ed = match ed25519_pem {
             Some(pem) => Some(
                 DecodingKey::from_ed_pem(pem.as_bytes())
@@ -98,8 +134,7 @@ impl HandshakeVerifier {
             Self::Hs256(k) => (k, Algorithm::HS256),
             Self::Ed25519(k) => (k, Algorithm::EdDSA),
             Self::Both { hs256, ed25519 } => {
-                let header = decode_header(token)
-                    .map_err(|e| AuthError::Invalid(format!("{:?}", e.kind())))?;
+                let header = decode_header(token).map_err(token_error)?;
                 match header.alg {
                     Algorithm::HS256 => (hs256, Algorithm::HS256),
                     Algorithm::EdDSA => (ed25519, Algorithm::EdDSA),
@@ -107,7 +142,9 @@ impl HandshakeVerifier {
                 }
             }
         };
-        decode_claims(token, key, alg)
+        let mut validation = Validation::new(alg);
+        validation.set_required_spec_claims(&["iss", "iat", "exp", "sub"]);
+        decode_token(token, key, validation)
     }
 }
 
@@ -133,31 +170,24 @@ impl OidcVerifier {
     }
 
     pub fn validate(&self, token: &str, jwks: &JwkSet) -> Result<Claims, AuthError> {
-        let header =
-            decode_header(token).map_err(|e| AuthError::Invalid(format!("{:?}", e.kind())))?;
+        let header = decode_header(token).map_err(token_error)?;
         let kid = header
             .kid
             .ok_or_else(|| AuthError::Invalid("token has no `kid`".into()))?;
         let jwk = jwks
             .find(&kid)
-            .ok_or_else(|| AuthError::Invalid(format!("no JWK for kid `{kid}`")))?;
+            .ok_or_else(|| AuthError::Invalid("no JWK for the requested kid".into()))?;
         let alg = jwk_alg(jwk)
             .ok_or_else(|| AuthError::Invalid("JWK has no usable signing algorithm".into()))?;
-        let key = DecodingKey::from_jwk(jwk)
-            .map_err(|e| AuthError::Invalid(format!("{:?}", e.kind())))?;
+        let key = DecodingKey::from_jwk(jwk).map_err(token_error)?;
 
         let mut v = Validation::new(alg);
         v.set_issuer(&[&self.issuer]);
         v.set_audience(&[&self.audience]);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        v.validate_nbf = true;
-        v.leeway = 0;
-        let data = decode::<Value>(token, &key, &v).map_err(|e| match e.kind() {
-            ErrorKind::ExpiredSignature => AuthError::Expired,
-            other => AuthError::Invalid(format!("{other:?}")),
-        })?;
+        let claims = decode_token::<Value>(token, &key, v)?;
         Ok(map_oidc_claims(
-            &data.claims,
+            &claims,
             &self.groups_claim,
             &self.principal_prefix,
         ))
@@ -167,16 +197,29 @@ impl OidcVerifier {
 /// JWT `alg` for a JWK: the JWK's declared algorithm if present, else
 /// inferred from the key type. Returned `alg` is what `Validation` is
 /// locked to (never the token's header `alg`).
-fn jwk_alg(jwk: &Jwk) -> Option<Algorithm> {
-    if let Some(ka) = jwk.common.key_algorithm {
-        return Algorithm::from_str(&ka.to_string()).ok();
-    }
-    match &jwk.algorithm {
-        AlgorithmParameters::RSA(_) => Some(Algorithm::RS256),
-        AlgorithmParameters::EllipticCurve(_) => Some(Algorithm::ES256),
-        AlgorithmParameters::OctetKeyPair(_) => Some(Algorithm::EdDSA),
-        AlgorithmParameters::OctetKey(_) => Some(Algorithm::HS256),
-    }
+pub(crate) fn jwk_alg(jwk: &Jwk) -> Option<Algorithm> {
+    use Algorithm::*;
+
+    let alg = match jwk.common.key_algorithm {
+        Some(declared) => Algorithm::from_str(&declared.to_string()).ok()?,
+        None => match &jwk.algorithm {
+            AlgorithmParameters::RSA(_) => RS256,
+            AlgorithmParameters::EllipticCurve(_) => ES256,
+            AlgorithmParameters::OctetKeyPair(_) => EdDSA,
+            AlgorithmParameters::OctetKey(_) => HS256,
+        },
+    };
+    let compatible = match (&jwk.algorithm, alg) {
+        (AlgorithmParameters::RSA(_), RS256 | RS384 | RS512 | PS256 | PS384 | PS512) => true,
+        (AlgorithmParameters::EllipticCurve(params), ES256) => params.curve == EllipticCurve::P256,
+        (AlgorithmParameters::EllipticCurve(params), ES384) => params.curve == EllipticCurve::P384,
+        (AlgorithmParameters::OctetKeyPair(params), EdDSA) => {
+            params.curve == EllipticCurve::Ed25519
+        }
+        (AlgorithmParameters::OctetKey(params), HS256 | HS384 | HS512) => !params.value.is_empty(),
+        _ => false,
+    };
+    compatible.then_some(alg)
 }
 
 /// Map validated OIDC claims to the internal [`Claims`]. Principals are
@@ -407,6 +450,121 @@ mod tests {
             &EncodingKey::from_ed_pem(priv_pem.as_bytes()).expect("ed priv pem"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn verifier_refuses_blank_secrets() {
+        for secret in ["", " \t\n"] {
+            assert!(HandshakeVerifier::new(Some(secret), None).is_err());
+            assert!(HandshakeVerifier::new(Some(secret), Some(ED25519_PUB_PEM)).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_warns_about_short_hs256_without_logging_the_secret() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use crate::config::{Config, HandshakeKeyConfig};
+        use crate::server::AppState;
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Logs {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let secret = "  short-test-key  ";
+        let config = Config::new(
+            "push".into(),
+            HandshakeKeyConfig {
+                hs256_secret: Some(secret.into()),
+                ed25519_public_pem: None,
+            },
+            "test.yaml".into(),
+        );
+        let output = Logs::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let state = tracing::subscriber::with_default(subscriber, || AppState::try_new(config))
+            .expect("short key still starts");
+        let verifier = state.handshake_verifier().unwrap();
+        let claims = fresh_claims();
+        assert_eq!(verifier.validate(&sign(&claims, secret)).unwrap(), claims);
+        assert!(verifier.validate(&sign(&claims, secret.trim())).is_err());
+
+        let logs = output.0.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        assert!(logs.contains("WARN") && logs.contains("32 bytes"), "{logs}");
+        assert!(!logs.contains(secret.trim()));
+    }
+
+    #[test]
+    fn handshake_nbf_has_leeway() {
+        let verifier = HandshakeVerifier::new(Some(KEY), None).unwrap();
+        for (offset, valid) in [(30, true), (60, false)] {
+            let mut claims = serde_json::to_value(fresh_claims()).unwrap();
+            claims["nbf"] = json!(now() + offset);
+            let token = encode(
+                &Header::default(),
+                &claims,
+                &EncodingKey::from_secret(KEY.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(
+                verifier.validate(&token).is_ok(),
+                valid,
+                "nbf offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn oidc_nbf_has_leeway() {
+        let verifier = oidc_verifier();
+        let jwks = oidc_jwks();
+        for (offset, valid) in [(30, true), (60, false)] {
+            let mut claims = oidc_claims("https://idp.example", "wss-mux", 300, None);
+            claims["nbf"] = json!(now() + offset);
+            let token = sign_oidc(claims, Some("k1"));
+            assert_eq!(
+                verifier.validate(&token, &jwks).is_ok(),
+                valid,
+                "nbf offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn nbf_leeway_does_not_extend_expiration() {
+        let verifier = HandshakeVerifier::new(Some(KEY), None).unwrap();
+        let mut claims = serde_json::to_value(fresh_claims()).unwrap();
+        claims["exp"] = json!(now() - 1);
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(KEY.as_bytes()),
+        )
+        .unwrap();
+        assert!(matches!(verifier.validate(&token), Err(AuthError::Expired)));
+
+        let claims = oidc_claims("https://idp.example", "wss-mux", -1, None);
+        let token = sign_oidc(claims, Some("k1"));
+        assert!(matches!(
+            oidc_verifier().validate(&token, &oidc_jwks()),
+            Err(AuthError::Expired)
+        ));
     }
 
     #[test]

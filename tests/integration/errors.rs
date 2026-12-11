@@ -3,7 +3,7 @@ use wss_mux::envelope::{ClientFrame, ServerFrame};
 use wss_mux::error::ProtocolError;
 
 use crate::common::{
-    connect_ws, recv_close_code, recv_error_frame, send_frame, send_text, sign_token,
+    connect_ws, recv_close_code, recv_error_frame, recv_message, send_frame, send_text, sign_token,
     sign_token_with_offsets, spawn_server, test_state_with_manifest,
 };
 
@@ -110,9 +110,17 @@ async fn subscribe_before_auth_emits_unauthenticated_and_closes_4401() {
     )
     .await;
 
-    let (code, id) = recv_error_frame(&mut ws).await;
-    assert_eq!(code, "unauthenticated");
-    assert_eq!(id.as_deref(), Some("s1"));
+    let WsMessage::Text(frame) = recv_message(&mut ws).await else {
+        panic!("expected an error frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<ServerFrame>(frame.as_str()).unwrap(),
+        ServerFrame::Error {
+            code: "unauthenticated".into(),
+            message: "non-auth frame before auth".into(),
+            id: Some("s1".into()),
+        }
+    );
     assert_eq!(recv_close_code(&mut ws).await, 4401);
 }
 
@@ -146,8 +154,17 @@ async fn invalid_signature_emits_unauthenticated_and_closes_4401() {
     )
     .await;
 
-    let (code, _) = recv_error_frame(&mut ws).await;
-    assert_eq!(code, "unauthenticated");
+    let WsMessage::Text(frame) = recv_message(&mut ws).await else {
+        panic!("expected an error frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<ServerFrame>(frame.as_str()).unwrap(),
+        ServerFrame::Error {
+            code: "unauthenticated".into(),
+            message: "auth failed".into(),
+            id: None,
+        }
+    );
     assert_eq!(recv_close_code(&mut ws).await, 4401);
 }
 

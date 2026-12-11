@@ -7,10 +7,26 @@
 //! [`crate::auth`] (`OidcVerifier`). JSON is parsed with `serde_json`
 //! over raw bytes so no `reqwest` `json` feature is needed.
 
-use jsonwebtoken::jwk::JwkSet;
-use serde::Deserialize;
+use std::time::Duration;
 
+use anyhow::ensure;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::DecodingKey;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::auth::jwk_alg;
 use crate::config::OidcConfig;
+
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Build the HTTP client for OIDC discovery and JWKS refresh.
+pub fn jwks_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+}
 
 /// Minimal async HTTP GET so JWKS fetch/discovery is unit-testable
 /// with an injected fake — no network in tests.
@@ -28,8 +44,20 @@ impl HttpGet for reqwest::Client {
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send {
         let client = self.clone();
         async move {
-            let resp = client.get(&url).send().await?.error_for_status()?;
-            Ok(resp.bytes().await?.to_vec())
+            let mut resp = client.get(&url).send().await?.error_for_status()?;
+            ensure!(
+                resp.content_length().unwrap_or(0) <= MAX_RESPONSE_BYTES as u64,
+                "OIDC response exceeds 1 MiB"
+            );
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                ensure!(
+                    chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
+                    "OIDC response exceeds 1 MiB"
+                );
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
         }
     }
 }
@@ -37,6 +65,11 @@ impl HttpGet for reqwest::Client {
 #[derive(Deserialize)]
 struct Discovery {
     jwks_uri: String,
+}
+
+#[derive(Deserialize)]
+struct RawJwkSet {
+    keys: Vec<Value>,
 }
 
 /// The JWKS endpoint: the explicit `WSS_MUX_OIDC_JWKS_URL` override if
@@ -67,9 +100,25 @@ pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::
 pub async fn fetch_jwks(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::Result<JwkSet> {
     let url = resolve_jwks_url(http, cfg).await?;
     let body = http.get_bytes(url).await?;
-    let set: JwkSet =
+    let set: RawJwkSet =
         serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("JWKS parse failed: {e}"))?;
-    Ok(set)
+    let had_keys = !set.keys.is_empty();
+    let mut keys = Vec::new();
+    for raw in set.keys {
+        let kid = raw.get("kid").and_then(Value::as_str);
+        match Jwk::deserialize(&raw) {
+            Ok(key)
+                if key.common.key_id.is_some()
+                    && jwk_alg(&key).is_some()
+                    && DecodingKey::from_jwk(&key).is_ok() =>
+            {
+                keys.push(key);
+            }
+            _ => tracing::warn!(?kid, "skipping unusable OIDC signing key"),
+        }
+    }
+    ensure!(!had_keys || !keys.is_empty(), "JWKS has no usable keys");
+    Ok(JwkSet { keys })
 }
 
 #[cfg(test)]
@@ -115,6 +164,37 @@ mod tests {
     }
 
     const JWKS: &str = r#"{"keys":[{"kty":"oct","kid":"k1","alg":"HS256","k":"c2VjcmV0"}]}"#;
+
+    #[tokio::test]
+    async fn mixed_jwks_keeps_only_usable_keys() {
+        let body = br#"{"keys":[
+            {"kty":"OKP","kid":"unsupported","crv":"X25519","x":"AA"},
+            {"kty":"oct","kid":"bad-material","alg":"HS256","k":"!"},
+            {"kty":"oct","kid":"wrong-algorithm","alg":"RS256","k":"c2VjcmV0"},
+            {"kty":"oct","alg":"HS256","k":"c2VjcmV0"},
+            {"kty":"oct","kid":"k1","alg":"HS256","k":"c2VjcmV0"}
+        ]}"#;
+        let url = "https://idp.example/keys";
+        let http = Fake(HashMap::from([(url.to_string(), body.to_vec())]));
+        let set = fetch_jwks(&http, &cfg("https://idp.example", Some(url)))
+            .await
+            .unwrap();
+        assert_eq!(set.keys.len(), 1);
+        assert!(set.find("k1").is_some());
+    }
+
+    #[tokio::test]
+    async fn empty_jwks_can_clear_the_cache() {
+        let url = "https://idp.example/keys";
+        let http = Fake(HashMap::from([(
+            url.to_string(),
+            br#"{"keys":[]}"#.to_vec(),
+        )]));
+        let set = fetch_jwks(&http, &cfg("https://idp.example", Some(url)))
+            .await
+            .unwrap();
+        assert!(set.keys.is_empty());
+    }
 
     #[tokio::test]
     async fn explicit_jwks_url_skips_discovery() {
