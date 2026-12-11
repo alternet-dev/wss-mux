@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::cli::Cli;
 use crate::client::{self, Recv};
 use crate::report::{Finding, OddityReport, Percentiles, Report};
-use crate::scenarios::{oddity_meta, post_event, wait_for_subscriptions};
+use crate::scenarios::{oddity_meta, post_event, subscription_count, wait_for_subscriptions};
 use crate::{metrics, server, token};
 
 const STREAM: &str = "loadgen";
@@ -28,11 +28,12 @@ pub async fn run(cli: &Cli) -> Result<Report> {
     let base = target.instance_base(0).to_string();
     let ws_base = target.instance_ws(0).to_string();
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
+    let baseline = subscription_count(&http, &[base.as_str()]).await?;
 
     // A local subscriber, draining — local delivery must be unaffected.
     let mut sub = client::connect(&ws_base).await?;
     client::auth_and_subscribe(&mut sub, &token, "s0", STREAM, None).await?;
-    wait_for_subscriptions(&http, &[base.as_str()], 1).await?;
+    wait_for_subscriptions(&http, &[base.as_str()], baseline, 1).await?;
 
     let deadline = Instant::now() + Duration::from_secs(cli.duration);
     let delivered = Arc::new(AtomicU64::new(0));
@@ -72,7 +73,7 @@ pub async fn run(cli: &Cli) -> Result<Report> {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let snap = metrics::scrape(&http, &base).await?;
     let relay_failed = snap.relay_failed_connect as u64;
-    let push_p99 = Percentiles::from_millis(latency_ms).p99;
+    let push_p99 = Percentiles::from_millis(latency_ms).map(|latency| latency.p99);
     let delivered = delivered.load(Ordering::Relaxed);
 
     let findings = vec![
@@ -88,12 +89,12 @@ pub async fn run(cli: &Cli) -> Result<Report> {
             format!("{pushes_ok} ok / {pushes_failed} failed"),
             pushes_failed == 0,
         ),
-        Finding::new(
-            "producer POST p99",
-            "< 50ms",
-            format!("{push_p99:.2}ms"),
-            push_p99 < 50.0,
-        ),
+        Finding {
+            label: "producer POST p99".to_string(),
+            expected: "< 50ms".to_string(),
+            observed: push_p99.map(|p99| format!("{p99:.2}ms")),
+            ok: push_p99.is_some_and(|p99| p99 < 50.0),
+        },
         Finding::new(
             "local delivery intact",
             "> 0 events",

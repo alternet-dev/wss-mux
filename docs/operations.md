@@ -700,7 +700,10 @@ cargo run --bin wss-mux-loadgen -- coalesce-saturate
 
 For throughput, latency, and connection-count ceilings on your own
 hardware, the harness also has `throughput`, `latency`, and
-`connections` scenarios; point them at a real instance with `--target`
-for a representative number — an in-process run shares CPU with the
-load generator. Hot-path microbenchmarks are tracked over time at the
+`connections` scenarios. Point them at a real instance with `--target`
+to measure the server with the load generator in a separate process. The
+target instance must have no other traffic during the run because throughput
+and relay figures use server-wide counters. The harness waits for new
+subscriptions above the count observed before it connects.
+Hot-path microbenchmarks are tracked over time at the
 [benchmark dashboard](https://alternet-dev.github.io/wss-mux/dev/bench/).

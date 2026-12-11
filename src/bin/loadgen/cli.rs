@@ -43,9 +43,9 @@ pub struct Cli {
 
     /// Peer instances to spin up alongside the ingress (in-process
     /// only): `0` = single instance, `1` = a single-peer pair, `≥2` = a
-    /// multi-peer fleet. With a fleet, producers push to one instance
-    /// and subscribers connect to another, so the measured path crosses
-    /// a peer-relay hop.
+    /// multi-peer fleet. Producers push to the ingress and the topology
+    /// places subscribers. Latency reports distinguish ingress-local
+    /// deliveries from deliveries across a peer-relay hop.
     #[arg(long, global = true, default_value_t = 0)]
     pub peers: usize,
 

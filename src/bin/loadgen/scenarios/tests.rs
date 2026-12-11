@@ -22,6 +22,7 @@ pub(super) struct Behavior {
     pub fail_pushes: bool,
     pub drop_every: u64,
     pub stall: Duration,
+    pub delivery_delay: Duration,
     pub setup_delay: Duration,
     pub close_after: Option<Duration>,
     pub background_subscriptions: u64,
@@ -132,7 +133,17 @@ async fn events(State(state): State<Arc<TestState>>, Json(body): Json<Value>) ->
         tokio::time::sleep_until(end.into()).await;
     }
     if state.behavior.drop_every == 0 || post % state.behavior.drop_every != 0 {
-        let _ = state.events.send(body);
+        state
+            .delivered
+            .fetch_add(state.subscriptions.load(Relaxed), Relaxed);
+        if state.behavior.delivery_delay.is_zero() {
+            let _ = state.events.send(body);
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(state.behavior.delivery_delay).await;
+                let _ = state.events.send(body);
+            });
+        }
     }
     StatusCode::NO_CONTENT
 }
@@ -191,7 +202,6 @@ async fn stream(State(state): State<Arc<TestState>>, upgrade: WebSocketUpgrade) 
                         if socket.send(Message::Text(frame.to_string())).await.is_err() {
                             return;
                         }
-                        state.delivered.fetch_add(1, Relaxed);
                     }
                     if overflow {
                         let frame = json!({"type": "error", "code": "overflow", "message": "queue full", "id": id});
@@ -243,7 +253,7 @@ async fn latency_includes_a_stall_across_scheduled_pushes() {
         ..Behavior::default()
     })
     .await;
-    let report = latency::run(&cli("latency"), &server.target, 1, 5)
+    let report = latency::run(&cli("latency"), &server.target, 1, 25)
         .await
         .unwrap();
     let json = serialized(&report);
@@ -258,23 +268,24 @@ async fn latency_includes_a_stall_across_scheduled_pushes() {
 async fn latency_reports_received_against_expected_after_drain() {
     let server = TestServer::start(Behavior {
         drop_every: 2,
-        stall: Duration::from_millis(1_100),
+        delivery_delay: Duration::from_millis(300),
         ..Behavior::default()
     })
     .await;
-    let report = latency::run(&cli("latency"), &server.target, 2, 50)
+    let report = latency::run(&cli("latency"), &server.target, 2, 100)
         .await
         .unwrap();
     let json = serialized(&report);
-    assert_eq!(json["pushes_ok"], 20);
-    assert_eq!(json["local"]["deliveries_expected"], 40);
-    assert_eq!(json["local"]["deliveries_received"], 20);
+    assert_eq!(json["pushes_ok"], 10);
+    assert_eq!(json["local"]["deliveries_expected"], 20);
+    assert_eq!(json["local"]["deliveries_received"], 10);
 }
 
 #[tokio::test]
 async fn slow_setup_does_not_consume_the_throughput_window() {
     let server = TestServer::start(Behavior {
         setup_delay: Duration::from_millis(1_100),
+        stall: Duration::from_millis(1_200),
         ..Behavior::default()
     })
     .await;
@@ -282,11 +293,12 @@ async fn slow_setup_does_not_consume_the_throughput_window() {
         .await
         .unwrap();
     let json = serialized(&report);
-    assert!(
-        json["push_rate_per_sec"].as_f64().unwrap() > 0.0,
-        "{report}"
-    );
-    assert!(json["events_delivered"].as_u64().unwrap() > 0);
+    assert_eq!(json["pushes_ok"], 1);
+    assert_eq!(json["events_delivered"], 1);
+    let secs = json["measurement_secs"].as_f64().unwrap();
+    assert!((1.15..2.1).contains(&secs), "{report}");
+    assert!((json["push_rate_per_sec"].as_f64().unwrap() * secs - 1.0).abs() < 1e-6);
+    assert!((json["delivery_rate_per_sec"].as_f64().unwrap() * secs - 1.0).abs() < 1e-6);
 }
 
 #[tokio::test]

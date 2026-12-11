@@ -86,6 +86,7 @@ pub async fn scrape(http: &reqwest::Client, base_url: &str) -> Result<MetricsSna
         .get(format!("{base_url}/metrics"))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .context("GET /metrics")?
         .text()
         .await

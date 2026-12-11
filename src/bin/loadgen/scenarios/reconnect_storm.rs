@@ -1,7 +1,7 @@
 //! Reconnect-storm oddity: open, hold, and drop N connections in
 //! repeated waves, re-establishing the whole set each time. Confirms
 //! the server cleans up every dropped connection (no leak —
-//! `connections_active` settles low) and keeps admitting fresh waves.
+//! `connections_active` returns to zero) and keeps admitting fresh waves.
 //!
 //! `jitter_ms` spreads each wave's connects over a window, so the storm
 //! is a realistic staggered reconnect rather than a single-instant
@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use tokio::time;
 
 use crate::cli::Cli;
 use crate::client::{self, Ws};
@@ -49,7 +50,7 @@ pub(super) async fn run_against(
     let mut waves = 0u64;
     let mut attempts = 0u64;
     let mut connected = 0u64;
-    let mut resubscribe_ms = Vec::new();
+    let mut connect_and_subscribe_ms = Vec::new();
 
     while Instant::now() < deadline && attempts < MAX_CONNECTIONS {
         // A wave: open `count` connections, each staggered by up to
@@ -75,7 +76,7 @@ pub(super) async fn run_against(
             attempts += 1;
             if let Ok(Some((ws, ms))) = task.await {
                 connected += 1;
-                resubscribe_ms.push(ms);
+                connect_and_subscribe_ms.push(ms);
                 held.push(ws);
             }
         }
@@ -87,16 +88,27 @@ pub(super) async fn run_against(
         waves += 1;
     }
 
-    // Let the server reap the final wave before sampling.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let snap = metrics::scrape(&http, &base).await?;
-    let lingering = snap.connections_active as i64;
+    let mut lingering = None;
+    let cleanup = time::timeout(Duration::from_secs(5), async {
+        loop {
+            let active = metrics::scrape(&http, &base).await?.connections_active as i64;
+            lingering = Some(active);
+            if active == 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    if let Ok(result) = cleanup {
+        result?;
+    }
     let success_pct = if attempts == 0 {
         0.0
     } else {
         100.0 * connected as f64 / attempts as f64
     };
-    let resubscribe = Percentiles::from_millis(resubscribe_ms);
+    let connect_and_subscribe = Percentiles::from_millis(connect_and_subscribe_ms);
 
     let findings = vec![
         Finding::new(
@@ -105,18 +117,20 @@ pub(super) async fn run_against(
             format!("{success_pct:.1}% ({connected}/{attempts})"),
             success_pct >= 99.0,
         ),
-        Finding::new(
-            "reconnect latency",
-            "p99 < 1000ms",
-            format!("p50={:.0}ms p99={:.0}ms", resubscribe.p50, resubscribe.p99),
-            resubscribe.p99 < 1000.0,
-        ),
-        Finding::new(
-            "no connection leak",
-            format!("< {count} active after the storm"),
-            lingering.to_string(),
-            lingering < count as i64,
-        ),
+        Finding {
+            label: "time to connect and send subscribe".to_string(),
+            expected: "p99 < 1000ms".to_string(),
+            observed: connect_and_subscribe
+                .as_ref()
+                .map(|latency| format!("p50={:.0}ms p99={:.0}ms", latency.p50, latency.p99)),
+            ok: connect_and_subscribe.is_some_and(|latency| latency.p99 < 1000.0),
+        },
+        Finding {
+            label: "no connection leak".to_string(),
+            expected: "0 active within 5s after the storm".to_string(),
+            observed: lingering.map(|active| active.to_string()),
+            ok: lingering == Some(0),
+        },
         Finding::new("waves completed", "> 0", waves.to_string(), waves > 0),
     ];
     Ok(Report::Oddity(OddityReport::new(

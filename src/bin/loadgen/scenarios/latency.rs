@@ -1,18 +1,21 @@
-//! Latency: a paced producer stamps each event; subscribers measure the
-//! push→deliver time. With a fleet the path includes the cross-instance
-//! relay hop; `--topology` decides subscriber and key placement.
+//! Latency from each scheduled push to delivery. Fleet results separate
+//! ingress-local delivery from delivery through a relay hop.
 
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::json;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{self, Instant};
 use wss_mux::envelope::ServerFrame;
 
 use crate::cli::Cli;
 use crate::client::{self, Recv};
 use crate::metrics;
-use crate::report::{LatencyReport, Percentiles, RelayStats, Report, RunMeta};
-use crate::scenarios::{post_event, wait_for_subscriptions};
+use crate::report::{DeliveryLatency, LatencyReport, RelayStats, Report, RunMeta};
+use crate::scenarios::{delivery_drain, post_event, wait_for_subscriptions};
 use crate::server::Target;
 use crate::token;
 
@@ -22,23 +25,23 @@ pub async fn run(
     subscribers: usize,
     interval_ms: u64,
 ) -> Result<Report> {
-    let http = reqwest::Client::new();
-    let producer_base = target.producer_base().to_string();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
     let instance_bases = target.instance_bases();
+    let baseline = metrics::scrape_fleet(&http, &instance_bases).await?;
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
     let subscribers = subscribers.max(1);
+    let interval = Duration::from_millis(interval_ms.max(1));
 
-    // One process-wide clock origin: producer and subscribers run in
-    // this one process (even in external mode), so an `Instant` offset
-    // stamped into the payload is directly comparable on receipt.
+    // Producer and receivers share a monotonic clock, even in external mode.
     let origin = Instant::now();
-
-    // Place each subscriber per the topology, then wait for the server
-    // to register them before the producer starts pushing.
     let plan =
         cli.topology
             .subscriber_plan(subscribers, target.fleet_size(), target.subscriber_index());
-    let mut subs = Vec::with_capacity(subscribers);
+    let mut audience = HashMap::<_, [u64; 2]>::new();
+    let (finished, drain) = watch::channel(());
+    let mut readers = JoinSet::new();
     for (i, placement) in plan.iter().enumerate() {
         let mut ws = client::connect(target.instance_ws(placement.instance)).await?;
         client::auth_and_subscribe(
@@ -49,74 +52,102 @@ pub async fn run(
             placement.key.as_deref(),
         )
         .await?;
-        subs.push(ws);
-    }
-    wait_for_subscriptions(&http, &instance_bases, subscribers).await?;
-
-    let before = metrics::scrape_fleet(&http, &instance_bases).await?;
-    let deadline = Instant::now() + Duration::from_secs(cli.duration);
-
-    // Each subscriber measures its own deliveries.
-    let mut sub_tasks = Vec::with_capacity(subscribers);
-    for mut ws in subs {
-        sub_tasks.push(tokio::spawn(async move {
+        let path = usize::from(placement.instance != Target::INGRESS_INDEX);
+        audience.entry(placement.key.as_deref()).or_default()[path] += 1;
+        let drain = drain.clone();
+        readers.spawn(async move {
+            let end = delivery_drain(drain);
+            tokio::pin!(end);
             let mut samples = Vec::new();
-            while Instant::now() < deadline {
-                match client::next(&mut ws, Duration::from_millis(250)).await {
-                    Ok(Recv::Event(frame)) => {
-                        if let Some(ms) = delivery_latency_ms(&frame, origin) {
-                            samples.push(ms);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut end => break,
+                    next = client::next(&mut ws, Duration::from_millis(250)) => match next {
+                        Ok(Recv::Event(frame)) => {
+                            if let Some(ms) = delivery_latency_ms(&frame, origin) {
+                                samples.push(ms);
+                            }
                         }
+                        Ok(Recv::Closed) | Err(_) => break,
+                        Ok(_) => {}
                     }
-                    Ok(Recv::Closed) | Err(_) => break,
-                    Ok(_) => {}
                 }
             }
-            samples
-        }));
+            (path, samples)
+        });
     }
+    wait_for_subscriptions(
+        &http,
+        &instance_bases,
+        baseline.subscriptions_active as i64,
+        subscribers,
+    )
+    .await?;
+    let before = metrics::scrape_fleet(&http, &instance_bases).await?;
 
-    // Paced producer: one stamped event per tick, cycling the keys.
-    let producer = {
-        let http = http.clone();
-        let base = producer_base.clone();
-        let push_token = cli.push_token.clone();
-        let stream = cli.stream.clone();
-        let keys = cli.topology.producer_keys(subscribers);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(1)));
-            let mut cursor = 0usize;
-            while Instant::now() < deadline {
-                ticker.tick().await;
-                let stamp = origin.elapsed().as_nanos() as u64;
-                let key = &keys[cursor % keys.len()];
-                cursor += 1;
-                let body = match key {
-                    Some(k) => json!({"stream": stream, "key": k, "payload": {"t_nanos": stamp}}),
-                    None => json!({"stream": stream, "payload": {"t_nanos": stamp}}),
-                };
-                let Ok(bytes) = serde_json::to_vec(&body) else {
-                    continue;
-                };
-                let _ = post_event(&http, &base, &push_token, &bytes).await;
-            }
-        })
+    let keys = cli.topology.producer_keys(subscribers);
+    let mut audience_cycle = keys
+        .iter()
+        .map(|key| (key, audience[&key.as_deref()]))
+        .cycle();
+    let mut producers = JoinSet::new();
+    let mut pushes_ok = 0;
+    let mut pushes_failed = 0;
+    let mut expected = [0, 0];
+    let mut record_push = |(accepted, [local, relayed]): (bool, [u64; 2])| {
+        if accepted {
+            pushes_ok += 1;
+            expected[0] += local;
+            expected[1] += relayed;
+        } else {
+            pushes_failed += 1;
+        }
     };
 
-    let _ = producer.await;
-    let mut latency_ms = Vec::new();
-    for task in sub_tasks {
-        latency_ms.extend(task.await.expect("subscriber task panicked"));
+    // Schedule independently of HTTP completion. A late request keeps its
+    // intended timestamp so time spent waiting is part of the measured latency.
+    let mut scheduled = Instant::now();
+    let deadline = scheduled + Duration::from_secs(cli.duration);
+    while scheduled < deadline {
+        time::sleep_until(scheduled).await;
+        while let Some(result) = producers.try_join_next() {
+            record_push(result?);
+        }
+        let (key, audience) = audience_cycle.next().expect("at least one producer key");
+        let stamp = scheduled.duration_since(origin).as_nanos() as u64;
+        let mut body = json!({"stream": cli.stream, "payload": {"t_nanos": stamp}});
+        if let Some(key) = key {
+            body["key"] = json!(key);
+        }
+        let bytes = serde_json::to_vec(&body)?;
+        let http = http.clone();
+        let base = target.producer_base().to_string();
+        let push_token = cli.push_token.clone();
+        producers.spawn(async move {
+            let accepted = post_event(&http, &base, &push_token, &bytes)
+                .await
+                .is_ok_and(|status| status.is_success());
+            (accepted, audience)
+        });
+        scheduled += interval.min(deadline - scheduled);
+    }
+    time::sleep_until(deadline).await;
+    while let Some(result) = producers.join_next().await {
+        record_push(result?);
+    }
+    let _ = finished.send(());
+
+    let mut samples = [Vec::new(), Vec::new()];
+    while let Some(result) = readers.join_next().await {
+        let (path, received) = result?;
+        samples[path].extend(received);
     }
 
-    // Let in-flight cross-instance relays land before the final scrape.
-    if target.peers() > 0 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let delta = metrics::scrape_fleet(&http, &instance_bases)
-        .await?
-        .delta(&before);
     let relay = if target.peers() > 0 {
+        let delta = metrics::scrape_fleet(&http, &instance_bases)
+            .await?
+            .delta(&before);
         Some(RelayStats::new(
             delta.relay_events_relayed as u64,
             delta.relay_sent as u64,
@@ -125,6 +156,7 @@ pub async fn run(
     } else {
         None
     };
+    let [local_samples, relayed_samples] = samples;
 
     Ok(Report::Latency(LatencyReport {
         meta: RunMeta {
@@ -135,15 +167,15 @@ pub async fn run(
             duration_secs: cli.duration,
         },
         subscribers,
-        interval_ms,
-        samples: latency_ms.len(),
-        delivery_latency_ms: Percentiles::from_millis(latency_ms),
+        interval_ms: interval.as_millis() as u64,
+        pushes_ok,
+        pushes_failed,
+        local: DeliveryLatency::new(expected[0], local_samples),
+        relayed: (target.peers() > 0).then(|| DeliveryLatency::new(expected[1], relayed_samples)),
         relay,
     }))
 }
 
-/// Extract the producer stamp from an event payload and turn it into a
-/// push→deliver latency in milliseconds.
 fn delivery_latency_ms(frame: &ServerFrame, origin: Instant) -> Option<f64> {
     let ServerFrame::Event { payload, .. } = frame else {
         return None;

@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::json;
+use tokio::task::JoinSet;
 
 use crate::cli::Cli;
 use crate::client;
 use crate::metrics;
 use crate::report::{Percentiles, RelayStats, Report, RunMeta, ThroughputReport};
-use crate::scenarios::{post_event, wait_for_subscriptions};
+use crate::scenarios::{post_event, subscription_count, wait_for_subscriptions};
 use crate::server::Target;
 use crate::token;
 
@@ -38,14 +39,14 @@ pub async fn run(
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
     let producers = producers.max(1);
 
-    let deadline = Instant::now() + Duration::from_secs(cli.duration);
+    let baseline = subscription_count(&http, &instance_bases).await?;
 
     // Place each subscriber per the topology, holding a draining
     // connection so per-sub channels never fill (overflow ≠ throughput).
     let plan =
         cli.topology
             .subscriber_plan(subscribers, target.fleet_size(), target.subscriber_index());
-    let mut drains = Vec::with_capacity(subscribers);
+    let mut drains = JoinSet::new();
     for (i, placement) in plan.iter().enumerate() {
         let mut ws = client::connect(target.instance_ws(placement.instance)).await?;
         client::auth_and_subscribe(
@@ -56,17 +57,17 @@ pub async fn run(
             placement.key.as_deref(),
         )
         .await?;
-        drains.push(tokio::spawn(async move {
-            while Instant::now() < deadline {
+        drains.spawn(async move {
+            loop {
                 match client::next(&mut ws, Duration::from_secs(1)).await {
                     Ok(client::Recv::Closed) | Err(_) => break,
                     Ok(_) => {}
                 }
             }
-        }));
+        });
     }
 
-    wait_for_subscriptions(&http, &instance_bases, subscribers).await?;
+    wait_for_subscriptions(&http, &instance_bases, baseline, subscribers).await?;
 
     // One constant pre-serialized body per producer key — the harness
     // must not bottleneck on JSON encoding while measuring the server.
@@ -86,6 +87,8 @@ pub async fn run(
     let before = metrics::scrape_fleet(&http, &instance_bases).await?;
 
     let mut producer_tasks = Vec::with_capacity(producers);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(cli.duration);
     for _ in 0..producers {
         let http = http.clone();
         let base = producer_base.clone();
@@ -125,18 +128,17 @@ pub async fn run(
         pushes_failed += result.failed;
         latency_ms.extend(result.latency_ms);
     }
+    let secs = started.elapsed().as_secs_f64();
 
     // Let in-flight cross-instance relays land before the final scrape.
     if target.peers() > 0 {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let after = metrics::scrape_fleet(&http, &instance_bases).await?;
-    for drain in drains {
-        drain.abort();
-    }
+    drains.shutdown().await;
 
     let delta = after.delta(&before);
-    let secs = cli.duration.max(1) as f64;
+    let rate = |count: f64| if secs > 0.0 { count / secs } else { 0.0 };
     let relay = if target.peers() > 0 {
         Some(RelayStats::new(
             delta.relay_events_relayed as u64,
@@ -158,9 +160,10 @@ pub async fn run(
         producers,
         pushes_ok,
         pushes_failed,
-        push_rate_per_sec: pushes_ok as f64 / secs,
+        measurement_secs: secs,
+        push_rate_per_sec: rate(pushes_ok as f64),
         events_delivered: delta.events_dispatched as u64,
-        delivery_rate_per_sec: delta.events_dispatched / secs,
+        delivery_rate_per_sec: rate(delta.events_dispatched),
         overflow_drops: delta.overflow_drops as u64,
         push_latency_ms: Percentiles::from_millis(latency_ms),
         relay,
