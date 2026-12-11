@@ -63,10 +63,9 @@ impl Instance {
     }
 }
 
-/// Where the harness is pointed: a fleet of one or more instances. With
-/// a fleet (`> 1` instance), instance 0 is the producer ingress and
-/// instance 1 is where subscribers connect — so the measured path
-/// crosses a peer-relay hop.
+/// Where the harness is pointed: a fleet of one or more instances.
+/// Instance 0 receives pushes. Latency and throughput use the topology
+/// to place subscribers. Connections uses one instance.
 pub struct Target {
     instances: Vec<Instance>,
     mode: &'static str,
@@ -76,6 +75,8 @@ pub struct Target {
 }
 
 impl Target {
+    pub const INGRESS_INDEX: usize = 0;
+
     /// `in-process` or `external`.
     pub fn mode(&self) -> &'static str {
         self.mode
@@ -101,7 +102,7 @@ impl Target {
 
     /// REST base of the ingress instance — where producers push.
     pub fn producer_base(&self) -> &str {
-        self.instances[0].base_url.as_str()
+        self.instance_base(Self::INGRESS_INDEX)
     }
 
     /// REST base of instance `idx`.

@@ -71,9 +71,12 @@ pub struct Methodology {
     pub event_rate_max_per_sec: u64,
     pub slow_consumer_every: usize,
     pub memory_payload_bytes: usize,
+    pub slow_subscribers_reopened_each_step: bool,
+    pub memory_overflows_counted: String,
     pub available_cpus: usize,
     pub producer_concurrency: usize,
     pub latency_sample_limit: usize,
+    pub latency_sample_selection: String,
     pub delivery_settle_secs: u64,
     pub cpu_saturation_percent: u16,
     pub latency_cliff_multiplier: f64,
@@ -91,7 +94,9 @@ pub struct SizingRunReport {
     pub saturation_unit: String,
     pub saturated: bool,
     pub signals: Vec<String>,
-    pub p99_latency_ms: f64,
+    pub p99_latency_ms: Option<f64>,
+    pub latency_deliveries_expected: u64,
+    pub latency_deliveries_received: u64,
     pub achieved_event_rate_per_sec: f64,
     pub events_dropped: u64,
     pub rss: String,
@@ -109,26 +114,36 @@ pub struct Resources {
 #[derive(Clone)]
 struct DeliveryProbe {
     origin: Instant,
-    current_step: Arc<AtomicU64>,
-    next_step: Arc<AtomicU64>,
-    samples: Arc<Mutex<Vec<f64>>>,
+    step: Arc<Mutex<StepDeliveries>>,
+}
+
+struct StepDeliveries {
+    id: u64,
+    received: u64,
+    stride: u64,
+    samples: Vec<f64>,
 }
 
 impl DeliveryProbe {
     fn new() -> Self {
         Self {
             origin: Instant::now(),
-            current_step: Arc::new(AtomicU64::new(0)),
-            next_step: Arc::new(AtomicU64::new(1)),
-            samples: Arc::new(Mutex::new(Vec::new())),
+            step: Arc::new(Mutex::new(StepDeliveries {
+                id: 0,
+                received: 0,
+                stride: 1,
+                samples: Vec::new(),
+            })),
         }
     }
 
     fn begin_step(&self) -> u64 {
-        let step = self.next_step.fetch_add(1, Ordering::Relaxed);
-        self.current_step.store(step, Ordering::Release);
-        self.samples.lock().expect("latency probe lock").clear();
-        step
+        let mut step = self.step.lock().expect("latency probe lock");
+        step.id += 1;
+        step.received = 0;
+        step.stride = 1;
+        step.samples.clear();
+        step.id
     }
 
     fn record(&self, frame: &ServerFrame) {
@@ -138,26 +153,48 @@ impl DeliveryProbe {
         let Some(stamp) = payload.get("t_nanos").and_then(|value| value.as_u64()) else {
             return;
         };
-        let Some(step) = payload.get("sizing_step").and_then(|value| value.as_u64()) else {
+        let Some(step_id) = payload.get("sizing_step").and_then(|value| value.as_u64()) else {
             return;
         };
-        if step != self.current_step.load(Ordering::Acquire) {
+        let now = self.origin.elapsed().as_nanos() as u64;
+        let mut step = self.step.lock().expect("latency probe lock");
+        if step_id != step.id {
             return;
         }
-        let mut samples = self.samples.lock().expect("latency probe lock");
-        if samples.len() < MAX_LATENCY_SAMPLES {
-            let now = self.origin.elapsed().as_nanos() as u64;
-            samples.push(now.saturating_sub(stamp) as f64 / 1_000_000.0);
+        let index = step.received;
+        step.received += 1;
+        if index % step.stride != 0 {
+            return;
+        }
+        // Thin previously kept samples when the buffer fills. Continuing at
+        // the doubled stride keeps uniform spacing from the start of the step.
+        if step.samples.len() == MAX_LATENCY_SAMPLES {
+            let mut keep = false;
+            step.samples.retain(|_| {
+                keep = !keep;
+                keep
+            });
+            step.stride *= 2;
+        }
+        if index % step.stride == 0 {
+            step.samples
+                .push(now.saturating_sub(stamp) as f64 / 1_000_000.0);
         }
     }
 
-    fn p99(&self) -> f64 {
-        let samples = std::mem::take(&mut *self.samples.lock().expect("latency probe lock"));
-        Percentiles::from_millis(samples).p99
+    fn finish_step(&self) -> (u64, Option<f64>) {
+        let (received, samples) = {
+            let mut step = self.step.lock().expect("latency probe lock");
+            (step.received, std::mem::take(&mut step.samples))
+        };
+        (
+            received,
+            Percentiles::from_millis(samples).map(|latency| latency.p99),
+        )
     }
 
-    fn sample_count(&self) -> usize {
-        self.samples.lock().expect("latency probe lock").len()
+    fn received(&self) -> u64 {
+        self.step.lock().expect("latency probe lock").received
     }
 }
 
@@ -165,8 +202,7 @@ struct Subscribers {
     drains: Vec<JoinHandle<()>>,
     slow: Vec<Ws>,
     attempted: usize,
-    connected: usize,
-    probe_assigned: bool,
+    reader_overflows: Arc<AtomicU64>,
 }
 
 impl Subscribers {
@@ -175,12 +211,15 @@ impl Subscribers {
             drains: Vec::new(),
             slow: Vec::new(),
             attempted: 0,
-            connected: 0,
-            probe_assigned: false,
+            reader_overflows: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    async fn add_to(
+    fn connected(&self) -> usize {
+        self.drains.len() + self.slow.len()
+    }
+
+    async fn add_readers(
         &mut self,
         cli: &Cli,
         target: &Target,
@@ -188,13 +227,47 @@ impl Subscribers {
         slow_every: Option<usize>,
         probe: &DeliveryProbe,
     ) -> Result<()> {
+        let indexes = (self.attempted..desired)
+            .filter(|index| slow_every.map_or(true, |every| (index + 1) % every != 0));
+        self.open(cli, target, indexes, Some(probe)).await?;
+        self.attempted = desired;
+        Ok(())
+    }
+
+    async fn reopen_unread(
+        &mut self,
+        cli: &Cli,
+        target: &Target,
+        desired: usize,
+        every: usize,
+    ) -> Result<()> {
+        if !self.slow.is_empty() {
+            self.slow.clear();
+            let readers = self.drains.len();
+            let remaining =
+                wait_for_connection_state(target, |active, _| active <= readers).await?;
+            ensure!(
+                remaining <= readers,
+                "previous memory-step connections did not close"
+            );
+        }
+        self.open(cli, target, (every - 1..desired).step_by(every), None)
+            .await
+    }
+
+    async fn open(
+        &mut self,
+        cli: &Cli,
+        target: &Target,
+        mut indexes: impl Iterator<Item = usize>,
+        probe: Option<&DeliveryProbe>,
+    ) -> Result<()> {
         let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
         let ws_base = target.instance_ws(target.subscriber_index()).to_string();
+        let mut opens = JoinSet::new();
 
-        while self.attempted < desired {
-            let chunk_end = desired.min(self.attempted.saturating_add(256));
-            let mut opens = JoinSet::new();
-            for index in self.attempted..chunk_end {
+        loop {
+            for index in indexes.by_ref().take(256) {
                 let ws_base = ws_base.clone();
                 let token = token.clone();
                 let stream = cli.stream.clone();
@@ -208,31 +281,34 @@ impl Subscribers {
                         None,
                     )
                     .await?;
-                    Ok::<_, anyhow::Error>((index, ws))
+                    Ok::<_, anyhow::Error>(ws)
                 });
             }
-            self.attempted = chunk_end;
+            if opens.is_empty() {
+                break;
+            }
 
             while let Some(opened) = opens.join_next().await {
-                let Ok(Ok((index, mut ws))) = opened else {
+                let Ok(Ok(mut ws)) = opened else {
                     continue;
                 };
-                self.connected += 1;
-                let is_slow = slow_every
-                    .map(|every| (index + 1) % every == 0)
-                    .unwrap_or(false);
-                if is_slow {
+                let Some(probe) = probe else {
                     self.slow.push(ws);
                     continue;
-                }
-
-                let record_latency = !self.probe_assigned;
-                self.probe_assigned |= record_latency;
-                let probe = probe.clone();
+                };
+                let latency_probe = self.drains.is_empty().then(|| probe.clone());
+                let overflows = Arc::clone(&self.reader_overflows);
                 self.drains.push(tokio::spawn(async move {
                     loop {
                         match client::next(&mut ws, Duration::from_millis(500)).await {
-                            Ok(Recv::Event(frame)) if record_latency => probe.record(&frame),
+                            Ok(Recv::Event(frame)) => {
+                                if let Some(probe) = &latency_probe {
+                                    probe.record(&frame);
+                                }
+                            }
+                            Ok(Recv::Error { code }) if code == "overflow" => {
+                                overflows.fetch_add(1, Ordering::Relaxed);
+                            }
                             Ok(Recv::Closed) | Err(_) => break,
                             Ok(_) => {}
                         }
@@ -272,7 +348,9 @@ struct Usage {
 struct LoadResult {
     achieved_rate: f64,
     failed: u64,
-    p99_latency_ms: f64,
+    p99_latency_ms: Option<f64>,
+    deliveries_expected: u64,
+    deliveries_received: u64,
     events_dropped: u64,
 }
 
@@ -404,9 +482,12 @@ pub async fn run(cli: &Cli, args: &SizingArgs) -> Result<SizingReport> {
             event_rate_max_per_sec: args.event_rate_max,
             slow_consumer_every: args.slow_every,
             memory_payload_bytes: args.memory_payload_bytes,
+            slow_subscribers_reopened_each_step: true,
+            memory_overflows_counted: "reading_subscribers".to_string(),
             available_cpus,
             producer_concurrency: PRODUCER_WORKERS,
             latency_sample_limit: MAX_LATENCY_SAMPLES,
+            latency_sample_selection: "evenly_spaced_deliveries_across_step".to_string(),
             delivery_settle_secs: DELIVERY_SETTLE_SECS,
             cpu_saturation_percent: args.cpu_threshold_percent,
             latency_cliff_multiplier: LATENCY_CLIFF_MULTIPLIER,
@@ -421,6 +502,7 @@ pub async fn run(cli: &Cli, args: &SizingArgs) -> Result<SizingReport> {
                 "p99_latency_cliff",
                 "target_rate_missed",
                 "push_failures",
+                "latency_samples_missing",
             ]
             .map(str::to_string)
             .to_vec(),
@@ -559,9 +641,9 @@ async fn connection_sweep(
 
     for point in geometric_steps(args.connection_start as u64, args.connection_max as u64) {
         subscribers
-            .add_to(cli, target, point as usize, None, &probe)
+            .add_readers(cli, target, point as usize, None, &probe)
             .await?;
-        let active = wait_for_connections(target, subscribers.connected).await?;
+        let active = wait_for_connections(target, subscribers.connected()).await?;
         let (load, usage) = measure_step(
             cli,
             target,
@@ -569,6 +651,7 @@ async fn connection_sweep(
             64,
             &probe,
             server_pid,
+            None,
         )
         .await?;
         let observation = Observation {
@@ -585,8 +668,8 @@ async fn connection_sweep(
             args.cpu_threshold_percent,
             available_cpus,
         );
-        if signals.is_empty() && baseline_p99.is_none() && observation.load.p99_latency_ms > 0.0 {
-            baseline_p99 = Some(observation.load.p99_latency_ms);
+        if signals.is_empty() && baseline_p99.is_none() {
+            baseline_p99 = observation.load.p99_latency_ms;
         }
         let terminal = !signals.is_empty();
         let saturated = server_saturated(&signals);
@@ -621,7 +704,7 @@ async fn event_rate_sweep(
     let probe = DeliveryProbe::new();
     let mut subscribers = Subscribers::new();
     subscribers
-        .add_to(
+        .add_readers(
             cli,
             target,
             args.fixed_connections,
@@ -629,18 +712,29 @@ async fn event_rate_sweep(
             &probe,
         )
         .await?;
-    let active = wait_for_connections(target, subscribers.connected).await?;
     let mut baseline_p99 = None;
     let mut final_report = None;
 
     for point in geometric_steps(args.event_rate_start, args.event_rate_max) {
         let payload_bytes = if memory {
+            subscribers
+                .reopen_unread(cli, target, args.fixed_connections, args.slow_every)
+                .await?;
             args.memory_payload_bytes
         } else {
             64
         };
-        let (load, usage) =
-            measure_step(cli, target, point, payload_bytes, &probe, server_pid).await?;
+        let active = wait_for_connections(target, subscribers.connected()).await?;
+        let (load, usage) = measure_step(
+            cli,
+            target,
+            point,
+            payload_bytes,
+            &probe,
+            server_pid,
+            memory.then_some(subscribers.reader_overflows.as_ref()),
+        )
+        .await?;
         let observation = Observation {
             point,
             intended_rate: point,
@@ -655,8 +749,8 @@ async fn event_rate_sweep(
             args.cpu_threshold_percent,
             available_cpus,
         );
-        if signals.is_empty() && baseline_p99.is_none() && observation.load.p99_latency_ms > 0.0 {
-            baseline_p99 = Some(observation.load.p99_latency_ms);
+        if signals.is_empty() && baseline_p99.is_none() {
+            baseline_p99 = observation.load.p99_latency_ms;
         }
         let terminal = !signals.is_empty();
         let saturated = server_saturated(&signals);
@@ -687,6 +781,7 @@ async fn measure_step(
     payload_bytes: usize,
     probe: &DeliveryProbe,
     server_pid: u32,
+    memory_overflows: Option<&AtomicU64>,
 ) -> Result<(LoadResult, Usage)> {
     let sizing_step = probe.begin_step();
     let http = reqwest::Client::new();
@@ -694,12 +789,12 @@ async fn measure_step(
     let before = metrics::scrape(&http, &base).await?;
     let (stop_tx, stop_rx) = watch::channel(false);
     let sampler = tokio::spawn(sample_usage(server_pid, stop_rx));
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(cli.duration);
     let period = Duration::from_secs_f64(1.0 / event_rate as f64).max(Duration::from_nanos(1));
     let padding = "x".repeat(payload_bytes.saturating_sub(64));
     let mut producers = JoinSet::new();
     let permits = Arc::new(Semaphore::new(PRODUCER_WORKERS));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(cli.duration);
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ok = 0u64;
@@ -748,23 +843,35 @@ async fn measure_step(
         ok += worker_ok;
         failed += worker_failed;
     }
-    let expected_samples = (ok as usize).min(MAX_LATENCY_SAMPLES);
+    let push_secs = started.elapsed().as_secs_f64();
     let settle_deadline = Instant::now() + Duration::from_secs(DELIVERY_SETTLE_SECS);
-    while probe.sample_count() < expected_samples && Instant::now() < settle_deadline {
+    // In a memory step, leave the entire grace period for overflow reports
+    // from any reader, even after the latency probe has all its deliveries.
+    while Instant::now() < settle_deadline && (memory_overflows.is_some() || probe.received() < ok)
+    {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let elapsed = cli.duration as f64;
+    let (deliveries_received, p99_latency_ms) = probe.finish_step();
     let after = metrics::scrape(&http, &base).await?;
     let _ = stop_tx.send(true);
     let usage = sampler.await.context("resource sampler task panicked")??;
     let delta = after.delta(&before);
-
+    let events_dropped = if let Some(overflows) = memory_overflows {
+        // Any reader overflow ends the sweep. Keep the count across steps
+        // so an overflow read while reopening unread sockets still counts.
+        let non_overflow_drops = (delta.events_dropped - delta.overflow_drops).max(0.0) as u64;
+        non_overflow_drops + overflows.load(Ordering::Relaxed)
+    } else {
+        delta.events_dropped.max(0.0) as u64
+    };
     Ok((
         LoadResult {
-            achieved_rate: ok as f64 / elapsed,
+            achieved_rate: ok as f64 / push_secs,
             failed,
-            p99_latency_ms: probe.p99(),
-            events_dropped: delta.events_dropped.max(0.0) as u64,
+            p99_latency_ms,
+            deliveries_expected: ok,
+            deliveries_received,
+            events_dropped,
         },
         usage,
     ))
@@ -787,10 +894,15 @@ fn saturation_signals(
     if observation.usage.peak_cpu_percent >= cpu_ceiling {
         signals.push("cpu_pegged".to_string());
     }
-    if let Some(baseline) = baseline_p99 {
+    let missing_deliveries =
+        observation.load.deliveries_received < observation.load.deliveries_expected;
+    if let Some((baseline, p99)) = baseline_p99
+        .zip(observation.load.p99_latency_ms)
+        .filter(|_| !missing_deliveries)
+    {
         let cliff =
             (baseline * LATENCY_CLIFF_MULTIPLIER).max(baseline + LATENCY_CLIFF_MIN_INCREASE_MS);
-        if observation.load.p99_latency_ms >= cliff {
+        if p99 >= cliff {
             signals.push("p99_latency_cliff".to_string());
         }
     }
@@ -800,12 +912,15 @@ fn saturation_signals(
     if observation.load.failed > 0 {
         signals.push("push_failures".to_string());
     }
+    if missing_deliveries {
+        signals.push("latency_samples_missing".to_string());
+    }
     signals
 }
 
 fn server_saturated(signals: &[String]) -> bool {
-    // Producer-side failures and missed rates stop the sweep, but cannot
-    // distinguish the harness's own ceiling from the server's capacity.
+    // Incomplete measurements stop the sweep. These signals identify
+    // saturation through observed drops, CPU use, or complete latency data.
     signals.iter().any(|signal| {
         matches!(
             signal.as_str(),
@@ -829,6 +944,8 @@ fn to_report(
         saturated,
         signals,
         p99_latency_ms: observation.load.p99_latency_ms,
+        latency_deliveries_expected: observation.load.deliveries_expected,
+        latency_deliveries_received: observation.load.deliveries_received,
         achieved_event_rate_per_sec: observation.load.achieved_rate,
         events_dropped: observation.load.events_dropped,
         rss: format_memory(observation.usage.peak_rss_kib),
@@ -872,6 +989,16 @@ fn geometric_steps(start: u64, max: u64) -> Vec<u64> {
 }
 
 async fn wait_for_connections(target: &Target, expected: usize) -> Result<usize> {
+    wait_for_connection_state(target, |active, subscriptions| {
+        active == expected && subscriptions >= expected
+    })
+    .await
+}
+
+async fn wait_for_connection_state(
+    target: &Target,
+    ready: impl Fn(usize, usize) -> bool,
+) -> Result<usize> {
     let http = reqwest::Client::new();
     let base = target.instance_base(target.subscriber_index());
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -880,9 +1007,7 @@ async fn wait_for_connections(target: &Target, expected: usize) -> Result<usize>
         let snapshot = metrics::scrape(&http, base).await?;
         active = snapshot.connections_active as usize;
         let subscriptions = snapshot.subscriptions_active as usize;
-        if (expected == 0 && active == 0)
-            || (expected > 0 && active >= expected && subscriptions >= expected)
-        {
+        if ready(active, subscriptions) {
             return Ok(active);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1106,7 +1231,9 @@ mod tests {
             load: LoadResult {
                 achieved_rate: 395.0,
                 failed: 0,
-                p99_latency_ms: 4.0,
+                p99_latency_ms: Some(4.0),
+                deliveries_expected: 395,
+                deliveries_received: 395,
                 events_dropped: 0,
             },
             usage: Usage {
@@ -1114,6 +1241,203 @@ mod tests {
                 peak_rss_kib: 100 * 1024,
             },
         }
+    }
+
+    fn sizing_cli() -> Cli {
+        use clap::Parser;
+        Cli::parse_from([
+            "wss-mux-loadgen",
+            "--duration",
+            "1",
+            "sizing-run",
+            "--instance-label",
+            "test",
+            "--out",
+            "unused.json",
+            "--fixed-connections",
+            "2",
+            "--slow-every",
+            "2",
+            "--event-rate-start",
+            "10",
+            "--event-rate-max",
+            "40",
+            "--cpu-threshold-percent",
+            "100",
+        ])
+    }
+
+    #[tokio::test]
+    async fn memory_sweep_reopens_unread_subscribers_and_stops_on_reader_overflow() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            memory_overflow: true,
+            reader_overflow_step: Some(2),
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), true)
+            .await
+            .unwrap();
+
+        assert_eq!(report.saturation_point, 20);
+        assert_eq!(server.unread_overflows(), 2);
+        assert_eq!(report.events_dropped, 1);
+        assert!(report.saturated);
+        assert!(report.latency_deliveries_expected > 0);
+        assert_eq!(
+            report.latency_deliveries_received,
+            report.latency_deliveries_expected
+        );
+        assert_eq!(report.signals, ["events_dropped"]);
+    }
+
+    #[tokio::test]
+    async fn memory_step_counts_overflow_read_between_steps() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            memory_overflow: true,
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let probe = DeliveryProbe::new();
+        let mut subscribers = Subscribers::new();
+        subscribers
+            .add_readers(&cli, &server.target, 2, Some(2), &probe)
+            .await
+            .unwrap();
+        subscribers
+            .reopen_unread(&cli, &server.target, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wait_for_connections(&server.target, 2).await.unwrap(), 2);
+        let (load, _) = measure_step(
+            &cli,
+            &server.target,
+            10,
+            64,
+            &probe,
+            std::process::id(),
+            Some(subscribers.reader_overflows.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(load.events_dropped, 0);
+        assert_eq!(server.unread_overflows(), 1);
+
+        // Model a reader consuming a pending overflow after the first
+        // measurement and before the next step reopens unread sockets.
+        subscribers.reader_overflows.fetch_add(1, Ordering::Relaxed);
+        subscribers
+            .reopen_unread(&cli, &server.target, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wait_for_connections(&server.target, 2).await.unwrap(), 2);
+        let (load, _) = measure_step(
+            &cli,
+            &server.target,
+            20,
+            64,
+            &probe,
+            std::process::id(),
+            Some(subscribers.reader_overflows.as_ref()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(load.events_dropped, 1);
+        assert_eq!(server.unread_overflows(), 2);
+        subscribers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sizing_rate_includes_late_acknowledgments() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            ack_delay: Duration::from_millis(1_200),
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.signals, ["target_rate_missed"]);
+        assert_eq!(report.saturation_point, 10);
+        assert_eq!(report.latency_deliveries_received, 10);
+        assert!(!report.saturated);
+    }
+
+    #[tokio::test]
+    async fn missing_sizing_deliveries_stop_without_implying_saturation() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            drop_every: 2,
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.signals, ["latency_samples_missing"]);
+        assert_eq!(report.saturation_point, 10);
+        assert!(!report.saturated);
+    }
+
+    #[test]
+    fn sizing_samples_are_spaced_across_the_step_above_the_cap() {
+        let mut probe = DeliveryProbe::new();
+        probe.origin -= Duration::from_secs(3_000);
+        let step = probe.begin_step();
+        // Give each third of the step a distinct latency band so the
+        // retained samples show how much of each part survived thinning.
+        for stamp in [u64::MAX, 2_000_000_000_000, 0] {
+            let frame = ServerFrame::Event {
+                id: "probe".to_string(),
+                stream: "loadgen".to_string(),
+                key: None,
+                payload: json!({"sizing_step": step, "t_nanos": stamp}),
+            };
+            for _ in 0..MAX_LATENCY_SAMPLES {
+                probe.record(&frame);
+            }
+        }
+        let mut by_third = [0; 3];
+        for &sample in &probe.step.lock().unwrap().samples {
+            let third = if sample == 0.0 {
+                0
+            } else if sample < 2_000_000.0 {
+                1
+            } else {
+                2
+            };
+            by_third[third] += 1;
+        }
+        let retained: usize = by_third.iter().sum();
+        assert!((1..=MAX_LATENCY_SAMPLES).contains(&retained));
+        let expected_share = 1.0 / by_third.len() as f64;
+        for count in by_third {
+            let share = count as f64 / retained as f64;
+            assert!((share - expected_share).abs() <= 0.02, "{by_third:?}");
+        }
+        let (received, p99) = probe.finish_step();
+        assert_eq!(received as usize, 3 * MAX_LATENCY_SAMPLES);
+        let p99 = p99.unwrap();
+        assert!(p99 >= 3_000_000.0, "p99 was {p99} ms");
     }
 
     #[test]
@@ -1127,7 +1451,7 @@ mod tests {
         let mut observed = observation();
         observed.active_connections = 99;
         observed.load.events_dropped = 2;
-        observed.load.p99_latency_ms = 31.0;
+        observed.load.p99_latency_ms = Some(31.0);
         observed.load.achieved_rate = 300.0;
         observed.load.failed = 1;
         observed.usage.peak_cpu_percent = 95.0;

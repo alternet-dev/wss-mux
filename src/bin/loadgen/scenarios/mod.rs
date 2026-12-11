@@ -11,13 +11,35 @@ pub mod sizing_run;
 pub mod slow_consumer;
 pub mod throughput;
 
-use std::time::{Duration, Instant};
+#[cfg(test)]
+mod tests;
+
+use std::time::Duration;
 
 use anyhow::{bail, Result};
+use tokio::sync::watch;
+use tokio::time::{self, Instant};
 
 use crate::cli::Cli;
 use crate::metrics;
 use crate::report::RunMeta;
+
+pub const DELIVERY_DRAIN: Duration = Duration::from_secs(2);
+
+/// Let readers drain for a bounded interval after the last producer finishes.
+async fn delivery_drain(mut finished: watch::Receiver<Option<Instant>>) {
+    let _ = finished.changed().await;
+    let deadline = *finished.borrow();
+    if let Some(deadline) = deadline {
+        time::sleep_until(deadline).await;
+    }
+}
+
+pub async fn subscription_count(http: &reqwest::Client, bases: &[&str]) -> Result<i64> {
+    Ok(metrics::scrape_fleet(http, bases)
+        .await?
+        .subscriptions_active as i64)
+}
 
 /// `RunMeta` for an in-process traffic-oddity scenario — topology and
 /// peer count do not apply, so they carry their inert defaults.
@@ -32,28 +54,33 @@ pub fn oddity_meta(cli: &Cli, scenario: &str) -> RunMeta {
 }
 
 /// Poll the fleet's `/metrics` until `wss_mux_subscriptions_active`,
-/// summed across `bases`, reaches `expected`, or fail after ~10s. The
+/// summed across `bases`, increases by `expected`, or fail after 10s. The
 /// black-box readiness gate before a producer starts pushing — there is
 /// no per-frame ack.
 pub async fn wait_for_subscriptions(
     http: &reqwest::Client,
     bases: &[&str],
+    baseline: i64,
     expected: usize,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut last = 0i64;
-    while Instant::now() < deadline {
-        last = metrics::scrape_fleet(http, bases)
-            .await?
-            .subscriptions_active as i64;
-        if last >= expected as i64 {
-            return Ok(());
+    let mut added = 0;
+    if let Ok(result) = time::timeout_at(deadline, async {
+        loop {
+            added = subscription_count(http, bases).await? - baseline;
+            if added >= expected as i64 {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    })
+    .await
+    {
+        return result;
     }
     bail!(
-        "only {last} of {expected} subscriptions registered within 10s — check the \
-         signing key and that the stream exists in the server's manifest"
+        "only {} of {expected} new subscriptions registered within 10s (baseline {baseline}) — check the \
+         signing key and that the stream exists in the server's manifest", added.max(0)
     );
 }
 

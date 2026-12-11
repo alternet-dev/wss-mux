@@ -3,15 +3,18 @@
 //! scenario generates no event traffic, so it connects every client to
 //! a single instance.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time;
 
 use crate::cli::Cli;
-use crate::client::{self, Recv};
+use crate::client::{self, Recv, Ws};
 use crate::metrics;
 use crate::report::{ConnectionsReport, Report, RunMeta};
-use crate::scenarios::wait_for_subscriptions;
+use crate::scenarios::{subscription_count, wait_for_subscriptions};
 use crate::server::Target;
 use crate::token;
 
@@ -22,55 +25,51 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
     let ws_base = target.instance_ws(idx).to_string();
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
 
-    let deadline = Instant::now() + Duration::from_secs(cli.duration);
-
-    // One task per connection: connect, auth + subscribe, then drain
-    // until the window closes (draining keeps tungstenite answering
-    // pings). Each task reports whether its connection came up.
-    let mut holders = Vec::with_capacity(count);
+    let bases = [base.as_str()];
+    let baseline = subscription_count(&http, &bases).await?;
+    let mut opening = JoinSet::new();
     for _ in 0..count {
         let ws_base = ws_base.clone();
         let token = token.clone();
         let stream = cli.stream.clone();
-        holders.push(tokio::spawn(async move {
-            let mut ws = match client::connect(&ws_base).await {
-                Ok(ws) => ws,
-                Err(_) => return false,
-            };
-            if client::auth_and_subscribe(&mut ws, &token, "s0", &stream, None)
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            while Instant::now() < deadline {
-                match client::next(&mut ws, Duration::from_millis(500)).await {
-                    Ok(Recv::Closed) | Err(_) => return true,
-                    Ok(_) => {}
-                }
-            }
-            true
-        }));
+        opening.spawn(async move {
+            let mut ws = client::connect(&ws_base).await?;
+            client::auth_and_subscribe(&mut ws, &token, "s0", &stream, None).await?;
+            Ok::<_, anyhow::Error>(ws)
+        });
     }
 
-    // Let the connections reach the server, then sample the sustained
-    // counts around the middle of the hold window.
-    let _ = wait_for_subscriptions(&http, &[base.as_str()], count).await;
-    tokio::time::sleep(hold_midpoint(deadline)).await;
+    let (finish, finished) = watch::channel(());
+    let mut holders = JoinSet::new();
+    let mut opened = 0;
+    while let Some(result) = opening.join_next().await {
+        let Ok(ws) = result? else {
+            continue;
+        };
+        opened += 1;
+        holders.spawn(hold_until_finished(ws, finished.clone()));
+    }
+
+    let subscription_wait_error = wait_for_subscriptions(&http, &bases, baseline, count)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"));
+    time::sleep(Duration::from_secs(cli.duration)).await;
+    let _ = finish.send(());
+
+    // Keep surviving sockets open while taking the final server snapshot.
+    let mut held = Vec::with_capacity(opened);
+    while let Some(result) = holders.join_next().await {
+        if let Some(ws) = result? {
+            held.push(ws);
+        }
+    }
     let snap = metrics::scrape(&http, &base).await?;
     let rss_kib = if target.mode() == "in-process" {
         rss_kib()
     } else {
         None
     };
-
-    // Drain the rest of the window, then collect how many came up.
-    let mut connected = 0usize;
-    for holder in holders {
-        if holder.await.unwrap_or(false) {
-            connected += 1;
-        }
-    }
 
     Ok(Report::Connections(ConnectionsReport {
         meta: RunMeta {
@@ -81,18 +80,31 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
             duration_secs: cli.duration,
         },
         requested: count,
-        connected,
+        connected: held.len(),
+        early_closes: opened - held.len(),
+        subscriptions_ready: subscription_wait_error.is_none(),
+        subscription_wait_error,
         connections_active: snap.connections_active as i64,
         subscriptions_active: snap.subscriptions_active as i64,
         rss_kib,
     }))
 }
 
-/// How long to wait before sampling the sustained counts: half the time
-/// left until `deadline`, clamped so it is never zero.
-fn hold_midpoint(deadline: Instant) -> Duration {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    (remaining / 2).max(Duration::from_millis(100))
+pub(super) async fn hold_until_finished(
+    mut ws: Ws,
+    mut finished: watch::Receiver<()>,
+) -> Option<Ws> {
+    loop {
+        tokio::select! {
+            // Process a readable close before counting the socket as held.
+            biased;
+            next = client::next(&mut ws, Duration::from_millis(500)) => match next {
+                Ok(Recv::Closed) | Err(_) => return None,
+                Ok(_) => {}
+            },
+            _ = finished.changed() => return Some(ws),
+        }
+    }
 }
 
 /// Resident set size of this process, in KiB, via `ps`. Best-effort —
