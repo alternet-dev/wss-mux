@@ -1,19 +1,73 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientFrame {
-    Auth {
+// Generate the tagged wire type and the direct decoders from the same
+// fields. The socket probes the tag first, so the direct decoders can skip
+// unused fields without buffering the message as Serde's tagged enum does.
+macro_rules! client_frames {
+    ($(
+        $(#[$variant_attr:meta])*
+        $variant:ident = $wire_name:literal {
+            $($(#[$field_attr:meta])* $field:ident: $field_type:ty),* $(,)?
+        }
+    ),* $(,)?) => {
+        #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+        #[serde(tag = "type")]
+        pub enum ClientFrame {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $wire_name)]
+                $variant { $($(#[$field_attr])* $field: $field_type),* },
+            )*
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum ClientFrameKind {
+            $($variant,)*
+            Unknown,
+        }
+
+        impl ClientFrameKind {
+            fn from_wire_name(name: &str) -> Self {
+                match name {
+                    $($wire_name => Self::$variant,)*
+                    _ => Self::Unknown,
+                }
+            }
+        }
+
+        impl ClientMessage<'_> {
+            pub(crate) fn parse(
+                &self,
+                kind: ClientFrameKind,
+            ) -> Result<ClientFrame, BadClientMessage> {
+                match kind {
+                    $(
+                        ClientFrameKind::$variant => {
+                            #[derive(Deserialize)]
+                            struct Fields { $($(#[$field_attr])* $field: $field_type),* }
+                            let Fields { $($field),* } = self.decode()?;
+                            Ok(ClientFrame::$variant { $($field),* })
+                        }
+                    )*
+                    ClientFrameKind::Unknown => Err(BadClientMessage),
+                }
+            }
+        }
+    };
+}
+
+client_frames! {
+    Auth = "auth" {
         token: String,
     },
-    Subscribe {
+    Subscribe = "subscribe" {
         id: String,
         stream: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
-    Unsubscribe {
+    Unsubscribe = "unsubscribe" {
         id: String,
     },
     /// WS-side publish: a connected client emits an event without
@@ -26,13 +80,62 @@ pub enum ClientFrame {
     /// any error frame so the client can match failures back to its
     /// originating call. There is no success ack — same ack-by-absence
     /// pattern as subscribe.
-    Publish {
+    Publish = "publish" {
         id: String,
         stream: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         payload: Value,
     },
+}
+
+pub(crate) enum ClientMessage<'a> {
+    Json(&'a str),
+    Cbor(&'a [u8]),
+}
+
+pub(crate) struct BadClientMessage;
+
+// The pre-auth error can echo an ID even if the rest of the frame is invalid.
+#[derive(Deserialize)]
+struct IdField {
+    id: String,
+}
+
+impl ClientMessage<'_> {
+    fn decode<T: DeserializeOwned>(&self) -> Result<T, BadClientMessage> {
+        match self {
+            Self::Json(text) => serde_json::from_str(text).map_err(|_| BadClientMessage),
+            Self::Cbor(mut bytes) => {
+                let frame = ciborium::from_reader(&mut bytes).map_err(|_| BadClientMessage)?;
+                if bytes.is_empty() {
+                    Ok(frame)
+                } else {
+                    Err(BadClientMessage)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn kind(&self) -> Result<ClientFrameKind, BadClientMessage> {
+        #[derive(Deserialize)]
+        struct TypeField {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+
+        // Serde also accepts JSON arrays for structs. The wire type probe
+        // requires a JSON object or a CBOR map.
+        if matches!(self, Self::Json(text) if !text.trim_start().starts_with('{')) {
+            return Err(BadClientMessage);
+        }
+        let TypeField { kind } = self.decode()?;
+        Ok(ClientFrameKind::from_wire_name(&kind))
+    }
+
+    pub(crate) fn id(&self) -> Option<String> {
+        self.decode::<IdField>().ok().map(|field| field.id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -59,6 +162,18 @@ pub struct EventEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub payload: Value,
+}
+
+/// Serialization-only view of a queued event. Inbound API types continue
+/// to own their payloads, while writers serialize the shared envelope.
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "event")]
+pub(crate) struct EventFrame<'a> {
+    id: &'a str,
+    stream: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    payload: &'a Value,
 }
 
 /// Where to find each field inside a producer's push body. Dotted paths
@@ -95,6 +210,15 @@ pub fn pluck<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 impl EventEnvelope {
+    pub(crate) fn frame<'a>(&'a self, id: &'a str) -> EventFrame<'a> {
+        EventFrame {
+            id,
+            stream: &self.stream,
+            key: self.key.as_deref(),
+            payload: &self.payload,
+        }
+    }
+
     /// Build an envelope from an arbitrary push body using the configured
     /// paths. With the default paths (`stream`/`key`/`payload`) this is
     /// equivalent to deserializing the body directly into `EventEnvelope`:
@@ -130,6 +254,36 @@ impl EventEnvelope {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wire_parser_uses_the_serialized_client_frame_fields() {
+        let frames = [
+            ClientFrame::Auth {
+                token: "jwt".into(),
+            },
+            ClientFrame::Subscribe {
+                id: "s1".into(),
+                stream: "events".into(),
+                key: Some("room".into()),
+            },
+            ClientFrame::Unsubscribe { id: "s1".into() },
+            ClientFrame::Publish {
+                id: "p1".into(),
+                stream: "events".into(),
+                key: None,
+                payload: json!({"value": [1, true, null]}),
+            },
+        ];
+        for frame in frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&frame, &mut cbor).unwrap();
+            for message in [ClientMessage::Json(&json), ClientMessage::Cbor(&cbor)] {
+                let kind = message.kind().ok().expect("expected a client frame type");
+                assert_eq!(message.parse(kind).as_ref().ok(), Some(&frame));
+            }
+        }
+    }
 
     #[test]
     fn auth_roundtrips() {
