@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796319703440,
+  "lastUpdate": 1796947731607,
   "repoUrl": "https://github.com/alternet-dev/wss-mux",
   "entries": {
     "wss-mux benchmarks": [
@@ -9827,6 +9827,36 @@ window.BENCHMARK_DATA = {
             "name": "registry_subscribe_unsubscribe",
             "value": 113,
             "range": "± 0",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "315291739+holy-metatron[bot]@users.noreply.github.com",
+            "name": "holy-metatron[bot]",
+            "username": "holy-metatron[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d1eb1691208699af869c04aa2befacfd19dee760",
+          "message": "Bound per-connection WebSocket resources (#151)\n\n* test: cover WebSocket connection resource limits\n\n* Bound per-connection WebSocket resources\n\n* Document WebSocket idle timeouts for single instances\n\n* Preserve WebSocket limits across reload and sign-in\n\nReserve capacity for manifest revocations, resize only live subscriptions, and count inbound traffic before message assembly. Apply the sign-in deadline through token verification and preserve the library event frame while server queues share the envelope.\n\n* Preserve WebSocket close deadlines and live subscription state\n\n* Keep WebSocket limits independent of verification and fanout\n\n* Release WebSocket subscriptions before sending close 1009\n\n* Use one WebSocket route and shared subscription queues\n\n* Verify WebSocket upgrades use the application router\n\n* Keep registry mutations and control replies internal\n\nRoute subscription changes through AppState and restrict control replies to errors and closes. Check the library boundary with compile-fail tests and exercise reply saturation through dispatch.\n\n* Refuse a subscription ID that is already in use\n\n* Leave no stream entry behind when a subscription is refused\n\n* Fix the token export example and restore relay coverage\n\nQuote and export the peer interest token in the operations example. Check both WebSocket clients for duplicate events during the same observation window in both relay modes.\n\n* Enforce shared WebSocket reply and subscription limits\n\nUse one bounded queue for all control replies. Check the subscription count and ID under the same registration guard.\n\nShare client frame fields across encoding and direct decoding, and test that signed-in connections survive their deadline. Restore the earlier peer interest example and relay assertion.\n\n* Enforce WebSocket limits during Pong writes and teardown\n\n* Cover stalled WebSocket Pongs and concurrent subscription teardown\n\n* Keep WebSocket reads active while Pongs await a write\n\n* Clarify WebSocket limit behavior and test current private APIs\n\n---------\n\nCo-authored-by: holy-metatron[bot] <315291739+holy-metatron[bot]@users.noreply.github.com>\nCo-authored-by: holy-sandalphon[bot] <321602186+holy-sandalphon[bot]@users.noreply.github.com>\nCo-authored-by: Evan MacGregor <167108037+evan-macgregor@users.noreply.github.com>",
+          "timestamp": "2026-12-10T17:59:19-06:00",
+          "tree_id": "b534fbd84c0c1b2187e020d9dd89744a543cfa47",
+          "url": "https://github.com/alternet-dev/wss-mux/commit/d1eb1691208699af869c04aa2befacfd19dee760"
+        },
+        "date": 1796947730257,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "subscription_churn",
+            "value": 654,
+            "range": "± 5",
             "unit": "ns/iter"
           }
         ]
