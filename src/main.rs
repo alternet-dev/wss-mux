@@ -247,6 +247,12 @@ mod tests {
         Rotated,
     }
 
+    #[derive(Clone, Copy)]
+    enum FaultEndpoint {
+        Discovery,
+        Jwks,
+    }
+
     async fn wait_for_refresh(condition: impl Fn() -> bool, timeout: Duration) {
         tokio::time::timeout(timeout, async {
             while !condition() {
@@ -257,7 +263,11 @@ mod tests {
         .expect("expected JWKS refresh did not occur");
     }
 
-    async fn assert_refresh_recovers(faulty_body: fn() -> Body, failure_timeout: Duration) {
+    async fn assert_refresh_recovers(
+        fault_endpoint: FaultEndpoint,
+        faulty_body: fn() -> Body,
+        failure_timeout: Duration,
+    ) {
         const INITIAL: &str =
             r#"{"keys":[{"kty":"oct","kid":"initial","alg":"HS256","k":"c2VjcmV0"}]}"#;
         const ROTATED: &str =
@@ -265,19 +275,39 @@ mod tests {
         let (endpoint, response) = watch::channel(EndpointState::Initial);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route(
+        let jwks_url = format!("{issuer}/jwks");
+        let jwks_response = response.clone();
+        let mut app = Router::new().route(
             "/jwks",
             get(move || {
-                let response = *response.borrow();
+                let response = *jwks_response.borrow();
                 async move {
                     match response {
-                        EndpointState::Initial => Body::from(INITIAL),
-                        EndpointState::Faulty => faulty_body(),
+                        EndpointState::Faulty if matches!(fault_endpoint, FaultEndpoint::Jwks) => {
+                            faulty_body()
+                        }
                         EndpointState::Rotated => Body::from(ROTATED),
+                        _ => Body::from(INITIAL),
                     }
                 }
             }),
         );
+        if matches!(fault_endpoint, FaultEndpoint::Discovery) {
+            let discovery = format!(r#"{{"jwks_uri":"{jwks_url}"}}"#);
+            app = app.route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let discovery = discovery.clone();
+                    let response = *response.borrow();
+                    async move {
+                        match response {
+                            EndpointState::Faulty => faulty_body(),
+                            _ => Body::from(discovery),
+                        }
+                    }
+                }),
+            );
+        }
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let mut config = Config::new(
@@ -289,7 +319,7 @@ mod tests {
             "test.yaml".into(),
         );
         config.oidc = Some(OidcConfig {
-            jwks_url: Some(format!("{issuer}/jwks")),
+            jwks_url: matches!(fault_endpoint, FaultEndpoint::Jwks).then_some(jwks_url),
             issuer,
             audience: "wss-mux".into(),
             discovery_url: None,
@@ -320,15 +350,22 @@ mod tests {
         assert!(state.jwks().find("initial").is_none());
     }
 
+    fn stalled_body() -> Body {
+        Body::from_stream(
+            stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"{"))]).chain(stream::pending()),
+        )
+    }
+
     #[tokio::test]
     async fn jwks_refresh_recovers_after_body_timeout() {
+        assert_refresh_recovers(FaultEndpoint::Jwks, stalled_body, Duration::from_secs(15)).await;
+    }
+
+    #[tokio::test]
+    async fn jwks_refresh_recovers_after_discovery_body_timeout() {
         assert_refresh_recovers(
-            || {
-                Body::from_stream(
-                    stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"{"))])
-                        .chain(stream::pending()),
-                )
-            },
+            FaultEndpoint::Discovery,
+            stalled_body,
             Duration::from_secs(15),
         )
         .await;
@@ -337,6 +374,7 @@ mod tests {
     #[tokio::test]
     async fn jwks_refresh_recovers_after_oversize_streamed_body() {
         assert_refresh_recovers(
+            FaultEndpoint::Jwks,
             || {
                 Body::from_stream(stream::iter([
                     Ok::<_, io::Error>(Bytes::from_static(br#"{"keys":[]}"#)),
@@ -351,6 +389,7 @@ mod tests {
     #[tokio::test]
     async fn jwks_refresh_recovers_after_no_usable_keys() {
         assert_refresh_recovers(
+            FaultEndpoint::Jwks,
             || Body::from(r#"{"keys":[{"kty":"oct","kid":"bad","alg":"HS256","k":"!"}]}"#),
             Duration::from_secs(2),
         )
@@ -360,6 +399,7 @@ mod tests {
     #[tokio::test]
     async fn jwks_refresh_keeps_last_good_when_rsa_modulus_is_truncated() {
         assert_refresh_recovers(
+            FaultEndpoint::Jwks,
             || {
                 Body::from(
                     r#"{"keys":[{"kty":"RSA","kid":"truncated","alg":"RS256","n":"AQAB","e":"AQAB"}]}"#,
@@ -373,6 +413,7 @@ mod tests {
     #[tokio::test]
     async fn jwks_refresh_keeps_last_good_when_keys_are_restricted() {
         assert_refresh_recovers(
+            FaultEndpoint::Jwks,
             || {
                 Body::from(
                     r#"{"keys":[

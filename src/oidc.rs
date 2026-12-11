@@ -22,7 +22,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Build the HTTP client for OIDC discovery and JWKS refresh.
-/// It limits connection establishment to 5 seconds.
+/// It limits connection establishment to 5 seconds and the full request to 10 seconds.
 pub fn jwks_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -30,8 +30,11 @@ pub fn jwks_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// Minimal async HTTP GET so JWKS fetch/discovery is unit-testable
-/// with an injected fake — no network in tests.
+/// Async HTTP GET for OIDC discovery and JWKS fetching. Tests can inject a fake
+/// to exercise parsing without network access.
+///
+/// Custom transports manage request deadlines and any runtime requirements.
+/// They can enforce the 1 MiB limit during reads to bound memory use.
 pub trait HttpGet {
     fn get_bytes(
         &self,
@@ -46,28 +49,35 @@ impl HttpGet for reqwest::Client {
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send {
         let client = self.clone();
         async move {
-            let mut resp = client.get(&url).send().await?.error_for_status()?;
-            ensure!(
-                resp.content_length().unwrap_or(0) <= MAX_RESPONSE_BYTES as u64,
-                "OIDC response exceeds 1 MiB"
-            );
-            let mut body = Vec::new();
-            while let Some(chunk) = resp.chunk().await? {
+            tokio::time::timeout(REQUEST_TIMEOUT, async {
+                let mut resp = client.get(&url).send().await?.error_for_status()?;
                 ensure!(
-                    chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
+                    resp.content_length().unwrap_or(0) <= MAX_RESPONSE_BYTES as u64,
                     "OIDC response exceeds 1 MiB"
                 );
-                body.extend_from_slice(&chunk);
-            }
-            Ok(body)
+                let mut body = Vec::new();
+                while let Some(chunk) = resp.chunk().await? {
+                    ensure!(
+                        chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
+                        "OIDC response exceeds 1 MiB"
+                    );
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(body)
+            })
+            .await
+            .context("OIDC request timed out")?
         }
     }
 }
 
-async fn get_with_deadline(http: &impl HttpGet, url: String) -> anyhow::Result<Vec<u8>> {
-    tokio::time::timeout(REQUEST_TIMEOUT, http.get_bytes(url))
-        .await
-        .context("OIDC request timed out")?
+async fn get_bounded(http: &impl HttpGet, url: String) -> anyhow::Result<Vec<u8>> {
+    let body = http.get_bytes(url).await?;
+    ensure!(
+        body.len() <= MAX_RESPONSE_BYTES,
+        "OIDC response exceeds 1 MiB"
+    );
+    Ok(body)
 }
 
 #[derive(Deserialize)]
@@ -90,8 +100,9 @@ struct RawJwkSet {
 /// targets an in-cluster endpoint that hands back jwks_uri pointing
 /// at the same in-cluster host.
 ///
-/// The discovery request has a 10-second deadline, including body reads.
-/// Use [`jwks_client`] for a 5-second connect timeout.
+/// Discovery accepts response bodies up to 1 MiB. With `reqwest::Client`,
+/// the deadline is 10 seconds including body reads. Use [`jwks_client`]
+/// for a 5-second connect timeout.
 pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::Result<String> {
     if let Some(url) = &cfg.jwks_url {
         return Ok(url.clone());
@@ -101,7 +112,7 @@ pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::
         "{}/.well-known/openid-configuration",
         base.trim_end_matches('/')
     );
-    let body = get_with_deadline(http, discovery_url).await?;
+    let body = get_bounded(http, discovery_url).await?;
     let disc: Discovery = serde_json::from_slice(&body)
         .map_err(|e| anyhow::anyhow!("OIDC discovery document parse failed: {e}"))?;
     Ok(disc.jwks_uri)
@@ -109,11 +120,12 @@ pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::
 
 /// Resolve the JWKS endpoint and fetch + parse the key set.
 ///
-/// Each request has a 10-second deadline, including body reads.
-/// Use [`jwks_client`] for a 5-second connect timeout.
+/// Each response body is limited to 1 MiB. With `reqwest::Client`, each
+/// request has a 10-second deadline including body reads. Use [`jwks_client`]
+/// for a 5-second connect timeout.
 pub async fn fetch_jwks(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::Result<JwkSet> {
     let url = resolve_jwks_url(http, cfg).await?;
-    let body = get_with_deadline(http, url).await?;
+    let body = get_bounded(http, url).await?;
     let set: RawJwkSet =
         serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("JWKS parse failed: {e}"))?;
     let had_keys = !set.keys.is_empty();
@@ -226,6 +238,53 @@ mod tests {
     }
 
     const JWKS: &str = r#"{"keys":[{"kty":"oct","kid":"k1","alg":"HS256","k":"c2VjcmV0"}]}"#;
+
+    #[tokio::test]
+    async fn custom_transport_obeys_discovery_and_jwks_response_limit() {
+        let issuer = "https://idp.example";
+        let discovery = format!("{issuer}/.well-known/openid-configuration");
+        let keys = format!("{issuer}/keys");
+        let config = cfg(issuer, None);
+
+        for size in [MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES + 1] {
+            let mut discovery_body = format!(r#"{{"jwks_uri":"{keys}"}}"#).into_bytes();
+            discovery_body.resize(size, b' ');
+            let mut keys_body = JWKS.as_bytes().to_vec();
+            keys_body.resize(size, b' ');
+            let http = Fake(HashMap::from([
+                (discovery.clone(), discovery_body),
+                (keys.clone(), keys_body),
+            ]));
+            let endpoint = resolve_jwks_url(&http, &config).await;
+            let set = fetch_jwks(&http, &cfg(issuer, Some(&keys))).await;
+
+            if size == MAX_RESPONSE_BYTES {
+                assert_eq!(endpoint.unwrap(), keys);
+                assert!(set.unwrap().find("k1").is_some());
+            } else {
+                assert!(endpoint.unwrap_err().to_string().contains("exceeds 1 MiB"));
+                assert!(set.unwrap_err().to_string().contains("exceeds 1 MiB"));
+            }
+        }
+    }
+
+    #[test]
+    fn custom_transport_can_discover_and_fetch_without_tokio() {
+        use futures_util::FutureExt;
+
+        let issuer = "https://idp.example";
+        let keys = format!("{issuer}/keys");
+        let http = Fake(HashMap::from([
+            (
+                format!("{issuer}/.well-known/openid-configuration"),
+                format!(r#"{{"jwks_uri":"{keys}"}}"#).into_bytes(),
+            ),
+            (keys, JWKS.as_bytes().to_vec()),
+        ]));
+        let config = cfg(issuer, None);
+        let set = fetch_jwks(&http, &config).now_or_never().unwrap().unwrap();
+        assert!(set.find("k1").is_some());
+    }
 
     #[tokio::test]
     async fn mixed_jwks_keeps_only_usable_keys() {
