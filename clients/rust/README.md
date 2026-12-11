@@ -48,9 +48,9 @@ async fn main() -> Result<(), WssMuxError> {
 }
 ```
 
-The `get_token` callback is invoked on the initial connect and whenever
-the server closes the connection with code `4401`. Other reconnects
-reuse the cached token.
+The client calls `get_token` on the initial connect. When it reads a
+`4401` close, it clears the cached token and calls `get_token` on the
+next reconnect attempt. Other reconnects reuse the cached token.
 
 ## API
 
@@ -60,14 +60,34 @@ Returns a `ClientBuilder`. Required: `.url(...)` and `.get_token(...)`.
 Optional:
 
 - `.reconnect(ReconnectOptions { .. })` overrides the default backoff
-  (`1s` initial, `30s` cap, `2x` multiplier, no attempt cap).
+  (`1s` initial, `30s` cap, `2x` multiplier, no attempt cap). Each
+  retry waits a random duration from zero through the current backoff.
+  Receiving an event or staying connected for five seconds resets the
+  attempt count.
 - `.publish_settle(Duration)` overrides the publish settle window
   (default `250 ms`).
+- `.subscription_capacity(usize)` limits the number of buffered events
+  per subscription (default 1024, minimum 1).
+- `.token_timeout(Duration)` limits the token request.
+  `.connect_timeout(Duration)` covers the WebSocket upgrade and auth
+  write together. Both default to `30s`. A timeout fails the initial
+  build or consumes a reconnect attempt.
+- `.ping_interval(Duration)` sets the WebSocket Ping interval (default
+  `30s`, must be positive). Two intervals without an incoming frame
+  end the connection with code `1006`. The client reconnects if the
+  retry budget allows. If reconnects are disabled or the budget is
+  exhausted, active subscriptions and calls waiting for a connection
+  receive `WssMuxError::ReconnectExhausted`.
+
+Authentication is acknowledged by absence. The drive task writes auth
+and enters `Ready`, then replays subscriptions and processes calls
+waiting on that connection. Heartbeat timing starts after the auth write.
 
 ### `client.subscribe(stream, key) -> Subscription`
 
 Binds a subscription. `key` is `Option<&str>` — pass `None` to receive
-all events on the stream.
+all events on the stream. During an outage, the call waits for a
+connection. Dropping a queued call removes it from the queue.
 
 ### `client.publish(stream, key, payload) -> ()`
 
@@ -77,12 +97,21 @@ peer fanout. The connection's principals must intersect the stream's
 `publish` audience on the server; otherwise the call rejects with
 `WssMuxError::Protocol { code: ErrorCode::UnauthorizedPublish, .. }`.
 
-Ack-by-absence: the server does not send a success frame. The returned
-future resolves once the configured publish settle window
-(`publish_settle`, default 250 ms) elapses without an error frame
-matching the publish's id. Error frames inside the window reject with
-the matching `Protocol` error. Connection drops reject with
-`WssMuxError::ConnectionClosed`.
+The server acknowledges publishes by absence. After the settle window
+(`publish_settle`, default 250 ms) elapses, the publish returns `Ok(())` if
+no matching error has been processed. Readable replies have priority within
+a read burst, so a matching error processed after the deadline and before
+settlement still rejects the publish with the corresponding `Protocol` error.
+
+While the client stays open, a queued publish waits for the next connection
+during an outage even if its caller stops waiting. An explicit `close()`
+discards queued publishes. A write already in progress may still reach the
+server.
+
+Once the SDK takes a publish from the queue to write it, a failed write
+or a disconnect before settlement rejects with
+`WssMuxError::ConnectionClosed`. A publish still in the queue when the
+connection drops, such as during subscription replay, waits for recovery.
 
 ### `Subscription::recv() -> Option<Result<EventFrame, WssMuxError>>`
 
@@ -92,16 +121,27 @@ unsubscribe, or client close).
 
 Per-subscription fatal codes (`unauthorized_subscribe`, `unknown_stream`,
 `duplicate_subscription_id`, `overflow`) deliver one `Err(Protocol { .. })`
-on the channel and then close it. Other codes (e.g. `rate_limited`) are
-keep-open at the wire level and don't terminate the subscription.
+after any buffered events. If a subscribe is `rate_limited`, the SDK
+resends it after a backoff, up to eight retries on that connection.
+If the last retry is throttled, `recv()` yields the `rate_limited` error
+and then `None`.
 
-Drop on `Subscription` sends an unsubscribe over the wire (best-effort
-if the connection has already been torn down).
+If another event arrives while the local buffer is full, the SDK sends
+`unsubscribe` for that subscription. `recv()` drains the buffer,
+yields one `Protocol` error with `ErrorCode::Overflow`, and then
+returns `None`.
+
+Dropping a subscription cancels its pending retry and sends a best-effort
+unsubscribe. During an outage, a dropped subscription is skipped on
+replay.
 
 ### `client.close() -> ()`
 
-Graceful shutdown. Sends a close frame, then waits briefly for the
-drive task to exit.
+Graceful shutdown. Takes priority over queued calls and interrupts an
+in-progress token request, connect, or backoff. Sends a best-effort close
+frame on an open socket and returns within two seconds. If the drive
+cannot confirm shutdown in time, the call returns a transport error.
+State observers can receive the `Closed` notification after `close()` returns.
 
 ### `client.state() -> ConnectionState`
 
@@ -116,7 +156,7 @@ until `Ready`, etc.) off the transition stream:
 # async fn run(client: wss_mux_client::WssMuxClient) {
 let mut rx = client.state_changes();
 while rx.changed().await.is_ok() {
-    println!("state -> {:?}", *rx.borrow());
+    println!("state -> {:?}", *rx.borrow_and_update());
 }
 # }
 ```
@@ -125,6 +165,7 @@ Variants — `Idle`, `Connecting`, `Authenticating`, `Ready`,
 `Reconnecting`, `Closing`, `Closed` — match the TypeScript SDK's
 `onStateChange` callback vocabulary for parity across transports.
 
+Each new receiver starts with the current connection state marked as seen.
 `watch::Receiver` coalesces rapid transitions: a consumer parked on
 `changed().await` reads the *latest* state when it wakes. If the
 drive task crosses two phases between two polls (e.g. the brief
@@ -132,23 +173,23 @@ drive task crosses two phases between two polls (e.g. the brief
 sees only the later one. For "always Ready or not" UI logic the
 coalescing is the right behavior; for transition-stream logging
 where every step matters, sample more often or accept that the
-sequence you see may be a sparse subset of the true path. The
-sender itself emits every transition unconditionally.
+sequence you see may be a sparse subset of the true path.
 
 ## Error handling
 
 `WssMuxError::Protocol { code, message, id }` wraps server-sent error
-frames. The `code` field is a typed `ErrorCode` enum covering every
-code documented in `docs/protocol.md`.
+frames and local subscription overflow. The `code` field is a typed
+`ErrorCode` enum covering every code documented in `docs/protocol.md`.
 
 `WssMuxError::ConnectionClosed { code, reason }` is surfaced when the
 server closes with code `4400` (`bad_frame`) — which indicates a
 protocol bug on the client side and where the SDK does not reconnect —
-or as the rejection reason for a pending `publish()` whose connection
-dropped before it could settle.
+or as the rejection reason for a `publish()` whose connection dropped
+after the SDK took it from the queue to write and before it could settle.
 
-`WssMuxError::ReconnectExhausted` surfaces when the configured
-`max_attempts` cap is hit.
+`WssMuxError::ReconnectExhausted` reaches active subscriptions and
+calls waiting for a connection when the configured `max_attempts` cap
+is hit.
 
 ## Development
 
