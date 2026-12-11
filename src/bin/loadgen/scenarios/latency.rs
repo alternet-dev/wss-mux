@@ -15,7 +15,7 @@ use crate::cli::Cli;
 use crate::client::{self, Recv};
 use crate::metrics;
 use crate::report::{DeliveryLatency, LatencyReport, RelayStats, Report, RunMeta};
-use crate::scenarios::{delivery_drain, post_event, wait_for_subscriptions};
+use crate::scenarios::{delivery_drain, post_event, subscription_count, wait_for_subscriptions};
 use crate::server::Target;
 use crate::token;
 
@@ -25,11 +25,9 @@ pub async fn run(
     subscribers: usize,
     interval_ms: u64,
 ) -> Result<Report> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let http = reqwest::Client::new();
     let instance_bases = target.instance_bases();
-    let baseline = metrics::scrape_fleet(&http, &instance_bases).await?;
+    let baseline = subscription_count(&http, &instance_bases).await?;
     let token = token::mint_token(&cli.signing_key, &["role:loadgen"])?;
     let subscribers = subscribers.max(1);
     let interval = Duration::from_millis(interval_ms.max(1));
@@ -77,13 +75,7 @@ pub async fn run(
             (path, samples)
         });
     }
-    wait_for_subscriptions(
-        &http,
-        &instance_bases,
-        baseline.subscriptions_active as i64,
-        subscribers,
-    )
-    .await?;
+    wait_for_subscriptions(&http, &instance_bases, baseline, subscribers).await?;
     let before = metrics::scrape_fleet(&http, &instance_bases).await?;
 
     let keys = cli.topology.producer_keys(subscribers);

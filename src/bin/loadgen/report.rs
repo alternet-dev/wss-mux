@@ -4,7 +4,8 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 /// Header stamped onto every result.
 #[derive(Debug, Serialize)]
@@ -170,11 +171,14 @@ pub struct ThroughputReport {
     pub producers: usize,
     pub pushes_ok: u64,
     pub pushes_failed: u64,
+    /// Elapsed time through the last producer's completion.
     pub measurement_secs: f64,
     pub push_rate_per_sec: f64,
     /// `wss_mux_events_dispatched_total` delta — per-subscription
     /// deliveries fleet-wide.
     pub events_delivered: u64,
+    /// Elapsed time through the final delivery counter scrape.
+    pub delivery_measurement_secs: f64,
     pub delivery_rate_per_sec: f64,
     /// `wss_mux_events_dropped_total{reason="overflow"}` delta — a
     /// subscriber that could not keep up with the dispatch rate.
@@ -185,7 +189,7 @@ pub struct ThroughputReport {
     pub relay: Option<RelayStats>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct LatencyReport {
     pub meta: RunMeta,
     pub subscribers: usize,
@@ -193,11 +197,32 @@ pub struct LatencyReport {
     pub pushes_ok: u64,
     pub pushes_failed: u64,
     pub local: DeliveryLatency,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relayed: Option<DeliveryLatency>,
     /// Cross-instance relay outcome — `Some` only for a fleet run.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayStats>,
+}
+
+impl Serialize for LatencyReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut report = serializer.serialize_map(None)?;
+        report.serialize_entry("meta", &self.meta)?;
+        report.serialize_entry("subscribers", &self.subscribers)?;
+        report.serialize_entry("interval_ms", &self.interval_ms)?;
+        report.serialize_entry("pushes_ok", &self.pushes_ok)?;
+        report.serialize_entry("pushes_failed", &self.pushes_failed)?;
+        report.serialize_entry("local", &self.local)?;
+        if let Some(relayed) = &self.relayed {
+            report.serialize_entry("relayed", relayed)?;
+        } else {
+            // Preserve the top-level fields used by single-instance consumers.
+            report.serialize_entry("samples", &self.local.deliveries_received)?;
+            report.serialize_entry("delivery_latency_ms", &self.local.delivery_latency_ms)?;
+        }
+        if let Some(relay) = &self.relay {
+            report.serialize_entry("relay", relay)?;
+        }
+        report.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -285,8 +310,8 @@ impl fmt::Display for ThroughputReport {
         )?;
         writeln!(
             f,
-            "  deliveries:        {}  ({:.0}/s fan-out)",
-            self.events_delivered, self.delivery_rate_per_sec
+            "  deliveries:        {}  ({:.0}/s fan-out over {:.3}s)",
+            self.events_delivered, self.delivery_rate_per_sec, self.delivery_measurement_secs
         )?;
         writeln!(f, "  overflow drops:    {}", self.overflow_drops)?;
         write!(

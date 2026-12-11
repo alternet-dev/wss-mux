@@ -33,12 +33,9 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
         let token = token.clone();
         let stream = cli.stream.clone();
         opening.spawn(async move {
-            time::timeout(Duration::from_secs(10), async {
-                let mut ws = client::connect(&ws_base).await?;
-                client::auth_and_subscribe(&mut ws, &token, "s0", &stream, None).await?;
-                Ok::<_, anyhow::Error>(ws)
-            })
-            .await
+            let mut ws = client::connect(&ws_base).await?;
+            client::auth_and_subscribe(&mut ws, &token, "s0", &stream, None).await?;
+            Ok::<_, anyhow::Error>(ws)
         });
     }
 
@@ -46,7 +43,7 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
     let mut holders = JoinSet::new();
     let mut opened = 0;
     while let Some(result) = opening.join_next().await {
-        let Ok(Ok(mut ws)) = result? else {
+        let Ok(mut ws) = result? else {
             continue;
         };
         opened += 1;

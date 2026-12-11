@@ -84,9 +84,8 @@ pub async fn run(
         })
         .collect();
 
-    let before = metrics::scrape_fleet(&http, &instance_bases).await?;
-
     let mut producer_tasks = Vec::with_capacity(producers);
+    let before = metrics::scrape_fleet(&http, &instance_bases).await?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(cli.duration);
     for _ in 0..producers {
@@ -128,17 +127,18 @@ pub async fn run(
         pushes_failed += result.failed;
         latency_ms.extend(result.latency_ms);
     }
-    let secs = started.elapsed().as_secs_f64();
+    let push_secs = started.elapsed().as_secs_f64();
 
     // Let in-flight cross-instance relays land before the final scrape.
     if target.peers() > 0 {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let after = metrics::scrape_fleet(&http, &instance_bases).await?;
+    let delivery_secs = started.elapsed().as_secs_f64();
     drains.shutdown().await;
 
     let delta = after.delta(&before);
-    let rate = |count: f64| if secs > 0.0 { count / secs } else { 0.0 };
+    let rate = |count: f64, secs: f64| if secs > 0.0 { count / secs } else { 0.0 };
     let relay = if target.peers() > 0 {
         Some(RelayStats::new(
             delta.relay_events_relayed as u64,
@@ -160,10 +160,11 @@ pub async fn run(
         producers,
         pushes_ok,
         pushes_failed,
-        measurement_secs: secs,
-        push_rate_per_sec: rate(pushes_ok as f64),
+        measurement_secs: push_secs,
+        push_rate_per_sec: rate(pushes_ok as f64, push_secs),
         events_delivered: delta.events_dispatched as u64,
-        delivery_rate_per_sec: rate(delta.events_dispatched),
+        delivery_measurement_secs: delivery_secs,
+        delivery_rate_per_sec: rate(delta.events_dispatched, delivery_secs),
         overflow_drops: delta.overflow_drops as u64,
         push_latency_ms: Percentiles::from_millis(latency_ms),
         relay,
