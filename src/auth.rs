@@ -197,7 +197,7 @@ impl OidcVerifier {
 }
 
 /// JWT `alg` for a JWK permitted to verify signatures: the declared algorithm if present, else
-/// inferred from the key type. Returned `alg` is what `Validation` is
+/// inferred from the key type and curve. Returned `alg` is what `Validation` is
 /// locked to (never the token's header `alg`).
 pub(crate) fn jwk_alg(jwk: &Jwk) -> Option<Algorithm> {
     use Algorithm::*;
@@ -220,6 +220,9 @@ pub(crate) fn jwk_alg(jwk: &Jwk) -> Option<Algorithm> {
         Some(declared) => Algorithm::from_str(&declared.to_string()).ok()?,
         None => match &jwk.algorithm {
             AlgorithmParameters::RSA(_) => RS256,
+            AlgorithmParameters::EllipticCurve(params) if params.curve == EllipticCurve::P384 => {
+                ES384
+            }
             AlgorithmParameters::EllipticCurve(_) => ES256,
             AlgorithmParameters::OctetKeyPair(_) => EdDSA,
             AlgorithmParameters::OctetKey(_) => HS256,

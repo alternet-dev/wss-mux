@@ -358,6 +358,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jwks_refresh_keeps_last_good_when_rsa_modulus_is_truncated() {
+        assert_refresh_recovers(
+            || {
+                Body::from(
+                    r#"{"keys":[{"kty":"RSA","kid":"truncated","alg":"RS256","n":"AQAB","e":"AQAB"}]}"#,
+                )
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn jwks_refresh_keeps_last_good_when_keys_are_restricted() {
         assert_refresh_recovers(
             || {
