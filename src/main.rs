@@ -357,6 +357,22 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn jwks_refresh_keeps_last_good_when_keys_are_restricted() {
+        assert_refresh_recovers(
+            || {
+                Body::from(
+                    r#"{"keys":[
+                        {"kty":"RSA","kid":"encryption","n":"AQAB","e":"AQAB","use":"enc"},
+                        {"kty":"oct","kid":"sign-only","k":"c2VjcmV0","key_ops":["sign"]}
+                    ]}"#,
+                )
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn static_membership_is_published_once_for_broadcast_streams() {
         let mut config = Config::new(

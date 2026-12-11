@@ -322,6 +322,10 @@ fn non_blank(value: Option<String>) -> Option<String> {
 }
 
 impl Config {
+    pub(crate) fn default_ws_publish_burst(rate_per_sec: u32) -> u32 {
+        rate_per_sec.saturating_mul(2)
+    }
+
     /// Construct a `Config` programmatically from the genuinely-required
     /// fields, with every optional knob at its documented default (the
     /// same `DEFAULT_*` constants `from_env` uses). The production path
@@ -540,7 +544,7 @@ impl Config {
         // matching the rest of the codebase's TokenBucket sizing.
         let ws_publish_burst = parse_u32(
             "WSS_MUX_WS_PUBLISH_BURST",
-            ws_publish_rate_per_sec.saturating_mul(2),
+            Self::default_ws_publish_burst(ws_publish_rate_per_sec),
         )?;
         if ws_publish_rate_per_sec > 0 && ws_publish_burst == 0 {
             return Err(ConfigError::ZeroWhileEnabled("WSS_MUX_WS_PUBLISH_BURST"));

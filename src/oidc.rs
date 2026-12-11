@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::DecodingKey;
 use serde::Deserialize;
@@ -19,12 +19,14 @@ use crate::auth::jwk_alg;
 use crate::config::OidcConfig;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Build the HTTP client for OIDC discovery and JWKS refresh.
+/// It limits connection establishment to 5 seconds.
 pub fn jwks_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
         .build()
 }
 
@@ -62,6 +64,12 @@ impl HttpGet for reqwest::Client {
     }
 }
 
+async fn get_with_deadline(http: &impl HttpGet, url: String) -> anyhow::Result<Vec<u8>> {
+    tokio::time::timeout(REQUEST_TIMEOUT, http.get_bytes(url))
+        .await
+        .context("OIDC request timed out")?
+}
+
 #[derive(Deserialize)]
 struct Discovery {
     jwks_uri: String,
@@ -81,6 +89,9 @@ struct RawJwkSet {
 /// public issuer (which `set_issuer` pins in auth) while discovery
 /// targets an in-cluster endpoint that hands back jwks_uri pointing
 /// at the same in-cluster host.
+///
+/// The discovery request has a 10-second deadline, including body reads.
+/// Use [`jwks_client`] for a 5-second connect timeout.
 pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::Result<String> {
     if let Some(url) = &cfg.jwks_url {
         return Ok(url.clone());
@@ -90,16 +101,19 @@ pub async fn resolve_jwks_url(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::
         "{}/.well-known/openid-configuration",
         base.trim_end_matches('/')
     );
-    let body = http.get_bytes(discovery_url).await?;
+    let body = get_with_deadline(http, discovery_url).await?;
     let disc: Discovery = serde_json::from_slice(&body)
         .map_err(|e| anyhow::anyhow!("OIDC discovery document parse failed: {e}"))?;
     Ok(disc.jwks_uri)
 }
 
 /// Resolve the JWKS endpoint and fetch + parse the key set.
+///
+/// Each request has a 10-second deadline, including body reads.
+/// Use [`jwks_client`] for a 5-second connect timeout.
 pub async fn fetch_jwks(http: &impl HttpGet, cfg: &OidcConfig) -> anyhow::Result<JwkSet> {
     let url = resolve_jwks_url(http, cfg).await?;
-    let body = http.get_bytes(url).await?;
+    let body = get_with_deadline(http, url).await?;
     let set: RawJwkSet =
         serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("JWKS parse failed: {e}"))?;
     let had_keys = !set.keys.is_empty();
@@ -181,6 +195,68 @@ mod tests {
             .unwrap();
         assert_eq!(set.keys.len(), 1);
         assert!(set.find("k1").is_some());
+    }
+
+    #[tokio::test]
+    async fn jwks_respects_issuer_key_use_and_operations() {
+        let body = br#"{"keys":[
+            {"kty":"oct","kid":"unrestricted","k":"c2VjcmV0"},
+            {"kty":"oct","kid":"signature-use","k":"c2VjcmV0","use":"sig"},
+            {"kty":"oct","kid":"verify-operation","k":"c2VjcmV0","key_ops":["verify"]},
+            {"kty":"oct","kid":"both-allow","k":"c2VjcmV0","use":"sig","key_ops":["sign","verify"]},
+            {"kty":"oct","kid":"encryption","k":"c2VjcmV0","use":"enc"},
+            {"kty":"oct","kid":"unknown-use","k":"c2VjcmV0","use":"other"},
+            {"kty":"oct","kid":"sign-only","k":"c2VjcmV0","key_ops":["sign"]},
+            {"kty":"oct","kid":"no-operations","k":"c2VjcmV0","key_ops":[]},
+            {"kty":"oct","kid":"no-verify","k":"c2VjcmV0","use":"sig","key_ops":["sign"]},
+            {"kty":"oct","kid":"conflicting-use","k":"c2VjcmV0","use":"enc","key_ops":["verify"]}
+        ]}"#;
+        let url = "https://idp.example/keys";
+        let http = Fake(HashMap::from([(url.to_string(), body.to_vec())]));
+        let set = fetch_jwks(&http, &cfg("https://idp.example", Some(url)))
+            .await
+            .unwrap();
+        let kids: Vec<_> = set
+            .keys
+            .iter()
+            .map(|key| key.common.key_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            kids,
+            [
+                "unrestricted",
+                "signature-use",
+                "verify-operation",
+                "both-allow"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn jwks_fetch_bounds_body_read_with_an_ordinary_client() {
+        use axum::body::Body;
+        use axum::{routing::get, Router};
+        use futures_util::{stream, StreamExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/jwks",
+            get(|| async {
+                Body::from_stream(
+                    stream::iter([Ok::<_, std::io::Error>("{")]).chain(stream::pending()),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = reqwest::Client::new();
+        let config = cfg("https://idp.example", Some(&url));
+        let error = tokio::time::timeout(Duration::from_secs(15), fetch_jwks(&http, &config))
+            .await
+            .expect("JWKS fetch should end within its own deadline")
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
     }
 
     #[tokio::test]

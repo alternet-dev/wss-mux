@@ -1,7 +1,9 @@
 use std::str::FromStr;
 
 use jsonwebtoken::errors::{Error as JwtError, ErrorKind};
-use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet};
+use jsonwebtoken::jwk::{
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyOperations, PublicKeyUse,
+};
 use jsonwebtoken::{
     decode, decode_header, get_current_timestamp, Algorithm, DecodingKey, Validation,
 };
@@ -194,11 +196,25 @@ impl OidcVerifier {
     }
 }
 
-/// JWT `alg` for a JWK: the JWK's declared algorithm if present, else
+/// JWT `alg` for a JWK permitted to verify signatures: the declared algorithm if present, else
 /// inferred from the key type. Returned `alg` is what `Validation` is
 /// locked to (never the token's header `alg`).
 pub(crate) fn jwk_alg(jwk: &Jwk) -> Option<Algorithm> {
     use Algorithm::*;
+
+    if jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_some_and(|intended_use| *intended_use != PublicKeyUse::Signature)
+        || jwk
+            .common
+            .key_operations
+            .as_ref()
+            .is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
+    {
+        return None;
+    }
 
     let alg = match jwk.common.key_algorithm {
         Some(declared) => Algorithm::from_str(&declared.to_string()).ok()?,
