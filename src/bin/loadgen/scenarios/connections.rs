@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 
 use crate::cli::Cli;
-use crate::client::{self, Recv};
+use crate::client::{self, Recv, Ws};
 use crate::metrics;
 use crate::report::{ConnectionsReport, Report, RunMeta};
 use crate::scenarios::{subscription_count, wait_for_subscriptions};
@@ -43,22 +43,11 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
     let mut holders = JoinSet::new();
     let mut opened = 0;
     while let Some(result) = opening.join_next().await {
-        let Ok(mut ws) = result? else {
+        let Ok(ws) = result? else {
             continue;
         };
         opened += 1;
-        let mut finished = finished.clone();
-        holders.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = finished.changed() => return Some(ws),
-                    next = client::next(&mut ws, Duration::from_millis(500)) => match next {
-                        Ok(Recv::Closed) | Err(_) => return None,
-                        Ok(_) => {}
-                    }
-                }
-            }
-        });
+        holders.spawn(hold_until_finished(ws, finished.clone()));
     }
 
     let subscription_wait_error = wait_for_subscriptions(&http, &bases, baseline, count)
@@ -99,6 +88,21 @@ pub async fn run(cli: &Cli, target: &Target, count: usize) -> Result<Report> {
         subscriptions_active: snap.subscriptions_active as i64,
         rss_kib,
     }))
+}
+
+pub(super) async fn hold_until_finished(
+    mut ws: Ws,
+    mut finished: watch::Receiver<()>,
+) -> Option<Ws> {
+    loop {
+        tokio::select! {
+            _ = finished.changed() => return Some(ws),
+            next = client::next(&mut ws, Duration::from_millis(500)) => match next {
+                Ok(Recv::Closed) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
 }
 
 /// Resident set size of this process, in KiB, via `ps`. Best-effort —

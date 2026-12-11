@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::{cli::Cli, report::Report, server};
+use crate::{cli::Cli, client, report::Report, server};
 
 use super::{connections, latency, reconnect_storm, slow_consumer, throughput};
 
@@ -55,6 +55,7 @@ impl TestServer {
             before_ready: AtomicU64::new(0),
             metrics_calls: AtomicU64::new(0),
             stall_end: Mutex::new(None),
+            posts_during_stall: AtomicU64::new(0),
             events: broadcast::channel(1024).0,
         });
         let app = Router::new()
@@ -95,6 +96,7 @@ struct TestState {
     before_ready: AtomicU64,
     metrics_calls: AtomicU64,
     stall_end: Mutex<Option<Instant>>,
+    posts_during_stall: AtomicU64,
     events: broadcast::Sender<Value>,
 }
 
@@ -132,6 +134,9 @@ async fn events(State(state): State<Arc<TestState>>, Json(body): Json<Value>) ->
             .lock()
             .unwrap()
             .get_or_insert_with(|| Instant::now() + state.behavior.stall);
+        if Instant::now() < end {
+            state.posts_during_stall.fetch_add(1, Relaxed);
+        }
         tokio::time::sleep_until(end.into()).await;
     }
     if state.behavior.drop_every == 0 || post % state.behavior.drop_every != 0 {
@@ -283,6 +288,25 @@ async fn latency_counts_a_push_with_a_slow_acknowledgment() {
 }
 
 #[tokio::test]
+async fn latency_caps_outstanding_pushes_without_waiting_for_an_ack() {
+    let server = TestServer::start(Behavior {
+        ack_delay: Duration::from_millis(1_500),
+        ..Behavior::default()
+    })
+    .await;
+    let report = latency::run(&cli("latency"), &server.target, 1, 1)
+        .await
+        .unwrap();
+    let json = serialized(&report);
+    let posts = server.state.posts.load(Relaxed);
+    assert!((2..=64).contains(&posts), "observed {posts} POSTs");
+    assert_eq!(json["pushes_ok"], posts);
+    assert_eq!(json["pushes_failed"], 0);
+    assert_eq!(json["pushes_skipped"], 1_000 - posts);
+    assert_eq!(json["local"]["deliveries_expected"], posts);
+}
+
+#[tokio::test]
 async fn latency_includes_a_stall_across_scheduled_pushes() {
     let server = TestServer::start(Behavior {
         stall: Duration::from_millis(350),
@@ -292,12 +316,30 @@ async fn latency_includes_a_stall_across_scheduled_pushes() {
     let report = latency::run(&cli("latency"), &server.target, 1, 25)
         .await
         .unwrap();
+    assert!(server.state.posts_during_stall.load(Relaxed) > 1);
     let json = serialized(&report);
     let latency = json.get("local").unwrap_or(&json);
     assert!(
         latency["delivery_latency_ms"]["p90"].as_f64().unwrap() > 100.0,
         "{report}"
     );
+}
+
+#[tokio::test]
+async fn latency_excludes_deliveries_after_the_last_push_drain() {
+    let server = TestServer::start(Behavior {
+        delivery_delay: Duration::from_secs(3),
+        ..Behavior::default()
+    })
+    .await;
+    let mut cli = cli("latency");
+    cli.duration = 4;
+    let report = latency::run(&cli, &server.target, 1, 4_000).await.unwrap();
+    let json = serialized(&report);
+    assert_eq!(json["pushes_ok"], 1);
+    assert_eq!(json["local"]["deliveries_expected"], 1);
+    assert_eq!(json["local"]["deliveries_received"], 0);
+    assert!(json["local"]["delivery_latency_ms"].is_null());
 }
 
 #[tokio::test]
@@ -374,15 +416,49 @@ async fn closed_connections_are_not_held() {
 }
 
 #[tokio::test]
+async fn a_readable_close_takes_priority_over_finishing_the_hold() {
+    let server = TestServer::start(Behavior {
+        close_after: Some(Duration::ZERO),
+        ..Behavior::default()
+    })
+    .await;
+    for _ in 0..24 {
+        let mut ws = client::connect(server.target.instance_ws(0)).await.unwrap();
+        client::auth_and_subscribe(&mut ws, "unused", "s0", "loadgen", None)
+            .await
+            .unwrap();
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            panic!("expected loopback TCP socket");
+        };
+        let mut byte = [0];
+        let size = tokio::time::timeout(Duration::from_secs(1), tcp.peek(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((size, byte[0]), (1, 0x88)); // Final WebSocket close frame.
+
+        let (finish, finished) = tokio::sync::watch::channel(());
+        finish.send(()).unwrap();
+        assert!(connections::hold_until_finished(ws, finished)
+            .await
+            .is_none());
+    }
+}
+
+#[tokio::test]
 async fn connections_holds_a_socket_after_a_slow_handshake() {
     let server = TestServer::start(Behavior {
         handshake_delay: Duration::from_millis(10_500),
         ..Behavior::default()
     })
     .await;
-    let report = connections::run(&cli("connections"), &server.target, 1)
-        .await
-        .unwrap();
+    let cli = cli("connections");
+    let started = Instant::now();
+    let report = connections::run(&cli, &server.target, 1).await.unwrap();
+    assert!(
+        started.elapsed()
+            >= server.state.behavior.handshake_delay + Duration::from_secs(cli.duration)
+    );
     let json = serialized(&report);
     assert_eq!(json["connected"], 1, "{report}");
     assert_eq!(json["early_closes"], 0);
@@ -472,6 +548,8 @@ async fn fleet_latency_separates_local_and_relayed_deliveries() {
         .as_u64()
         .expect("accepted pushes reported");
     assert!(accepted > 0);
+    assert_eq!(json["local"]["deliveries_expected"], 2 * accepted);
+    assert_eq!(json["relayed"]["deliveries_expected"], accepted);
     assert_eq!(json["local"]["deliveries_received"], 2 * accepted);
     assert_eq!(json["relayed"]["deliveries_received"], accepted);
     assert!(json["local"]["delivery_latency_ms"]["p99"].is_number());

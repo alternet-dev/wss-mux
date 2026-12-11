@@ -1294,6 +1294,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_step_counts_overflow_read_between_steps() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior::default()).await;
+        let cli = sizing_cli();
+        let probe = DeliveryProbe::new();
+        let mut subscribers = Subscribers::new();
+        subscribers
+            .add_readers(&cli, &server.target, 1, None, &probe)
+            .await
+            .unwrap();
+        wait_for_connections(&server.target, 1).await.unwrap();
+        // The previous step observed zero. A reader can consume its pending
+        // overflow while setup for the next step is still in progress.
+        subscribers.reader_overflows.fetch_add(1, Ordering::Relaxed);
+        let (load, _) = measure_step(
+            &cli,
+            &server.target,
+            10,
+            64,
+            &probe,
+            std::process::id(),
+            Some(subscribers.reader_overflows.as_ref()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(load.events_dropped, 1);
+        subscribers.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sizing_rate_includes_late_acknowledgments() {
+        use crate::scenarios::tests::{Behavior, TestServer};
+        let server = TestServer::start(Behavior {
+            ack_delay: Duration::from_millis(1_200),
+            ..Behavior::default()
+        })
+        .await;
+        let cli = sizing_cli();
+        let crate::cli::Scenario::SizingRun(args) = &cli.scenario else {
+            unreachable!()
+        };
+        let report = event_rate_sweep(&cli, args, &server.target, 100, std::process::id(), false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.signals, ["target_rate_missed"]);
+        assert_eq!(report.saturation_point, 10);
+        assert_eq!(report.latency_deliveries_received, 10);
+        assert!(!report.saturated);
+    }
+
+    #[tokio::test]
     async fn missing_sizing_deliveries_stop_without_implying_saturation() {
         use crate::scenarios::tests::{Behavior, TestServer};
         let server = TestServer::start(Behavior {
