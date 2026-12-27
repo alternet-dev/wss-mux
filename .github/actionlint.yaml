@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      # GitHub accepts `queue: max` on a concurrency group. actionlint 1.7.12
+      # does not list the key yet.
+      - 'unexpected key "queue" for "concurrency" section'

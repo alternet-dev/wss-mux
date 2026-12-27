@@ -1,9 +1,16 @@
 name: Release
 
+# A release is one run on trunk. A push that changes a version file plans the
+# release, creates the v<version> tag with the workflow token, then builds and
+# publishes from that commit. Tags pushed with the workflow token start no other
+# workflow, and a tag pushed by hand starts nothing here.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [trunk]
+    paths:
+      - Cargo.toml
+      - clients/rust/Cargo.toml
+      - clients/typescript/package.json
 
 permissions:
   contents: write
@@ -15,31 +22,57 @@ env:
   REGISTRY_IMAGE: ghcr.io/alternet-dev/wss-mux
 
 jobs:
-  validate-release:
+  # ---------- Release plan: version, tag, and whether to release ----------
+
+  plan:
+    name: plan
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify tag is on trunk
+      - id: plan
+        name: Plan release
+        run: bash scripts/release/plan-release.sh
+
+  # Creates the tag on the planned commit. An existing tag on that commit is a
+  # no-op; an existing tag on another commit fails the push.
+
+  tag:
+    name: tag
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: wss-mux-release-tag-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Create release tag
         env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/trunk; then
-            echo "Release tag $REF_NAME is not on trunk. Tag a commit reachable from trunk." >&2
-            exit 1
-          fi
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: git push origin "$GITHUB_SHA:refs/tags/$TAG"
 
   # ---------- Docker images (existing) ----------
 
   build:
     name: build (${{ matrix.arch }})
-    needs: validate-release
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -53,6 +86,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
@@ -90,7 +125,8 @@ jobs:
 
   manifest:
     name: manifest
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: wss-mux-image-manifest
@@ -98,6 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -118,7 +155,7 @@ jobs:
       - name: Check latest stable tag
         id: image-tags
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           newest_stable="$(git tag --merged refs/remotes/origin/trunk --sort=-version:refname --list 'v*' |
@@ -135,7 +172,7 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE }}
           flavor: latest=false
           tags: |
-            type=ref,event=tag
+            type=raw,value=${{ needs.plan.outputs.tag }}
             type=raw,value=latest,enable=${{ steps.image-tags.outputs.latest }}
 
       - name: Create manifest list and push
@@ -156,7 +193,8 @@ jobs:
 
   build-binaries:
     name: build-binary (${{ matrix.target }})
-    needs: validate-release
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -168,6 +206,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -185,7 +225,7 @@ jobs:
 
       - name: Package tarball
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -213,20 +253,22 @@ jobs:
 
   # ---------- GitHub Release with binary tarballs ----------
   #
-  # The body combines the macOS source build link with the tag annotation.
-  # Tags containing `-` are marked prerelease. Re-running after
+  # The body combines the macOS source build link with the tagged commit's
+  # message. Tags containing `-` are marked prerelease. Re-running after
   # a partial release verifies the published assets before uploading
   # any missing files.
 
   github-release:
     name: github-release
-    needs: build-binaries
+    needs: [plan, build-binaries]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -238,7 +280,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
           BINARIES_DIR: ${{ runner.temp }}/binaries
         run: |
           set -euo pipefail
@@ -278,7 +320,8 @@ jobs:
 
   npm-publish:
     name: npm-publish
-    needs: validate-release
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     # OIDC for npm Trusted Publishing — the runner mints a short-lived
     # token that npm exchanges for publish capability via the trusted
@@ -292,6 +335,8 @@ jobs:
         working-directory: clients/typescript
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -321,12 +366,12 @@ jobs:
         # Publishing; visible as a "Provenance" badge on npmjs.com.
         #
         # Idempotent: if the package@version is already on the registry
-        # (e.g. on a retag of an already-published version), skip rather
-        # than fail. Matches the github-release job's same posture, so a
-        # retag re-runs binaries + Homebrew + GH Release without erroring
+        # (e.g. when a failed run is re-run after this job published), skip
+        # rather than fail. Matches the github-release job's same posture, so
+        # a re-run resumes binaries + Homebrew + GH Release without erroring
         # on the one job that can't republish.
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
@@ -349,13 +394,16 @@ jobs:
 
   cargo-publish:
     name: cargo-publish
-    needs: validate-release
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: clients/rust
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -385,12 +433,12 @@ jobs:
 
       - name: Publish to crates.io
         # Idempotent: if wss-mux-client@$VERSION already exists on the
-        # registry (e.g. on a retag of an already-published version),
-        # skip rather than fail. Matches the npm-publish + github-
-        # release jobs' same posture.
+        # registry (e.g. when a failed run is re-run after this job
+        # published), skip rather than fail. Matches the npm-publish +
+        # github-release jobs' same posture.
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="$(grep '^version' Cargo.toml | head -1 | sed -E 's/version *= *"([^"]+)".*/\1/')"
@@ -400,7 +448,7 @@ jobs:
           TAG_VERSION="${REF_NAME#v}"
           if [ "$VERSION" != "$TAG_VERSION" ]; then
             echo "Tag ($TAG_VERSION) does not match Cargo.toml version ($VERSION)." >&2
-            echo "Bump Cargo.toml to $TAG_VERSION (or retag) before re-running." >&2
+            echo "Set Cargo.toml to $TAG_VERSION before releasing." >&2
             exit 1
           fi
           # crates.io publishes a /versions/$VER endpoint that 200s when
@@ -417,7 +465,8 @@ jobs:
   # ---------- Homebrew tap formula update ----------
 
   homebrew-tap:
-    needs: github-release
+    needs: [plan, github-release]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: wss-mux-homebrew-formula
@@ -425,7 +474,7 @@ jobs:
     permissions:
       contents: read
     env:
-      REF_NAME: ${{ github.ref_name }}
+      REF_NAME: ${{ needs.plan.outputs.tag }}
       REPO: ${{ github.repository }}
     steps:
       - name: Checkout tap
