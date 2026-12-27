@@ -386,4 +386,110 @@ Dir.mktmpdir("release-workflow.") do |tmp|
     end
   end
 end
+
+GUARD_PATH = File.join(ROOT, ".github/workflows/release-guard.yml")
+GUARD_STEP = "Cancel a release run that did not start from a push to trunk".freeze
+
+def guard
+  YAML.load_file(GUARD_PATH)
+end
+
+def guard_job
+  guard.fetch("jobs").values.first
+end
+
+check("the guard watches every Release run from the default branch") do
+  expect(File.file?(GUARD_PATH), "release-guard.yml is missing")
+  trigger = guard["on"] || guard[true]
+  expect(trigger.keys == ["workflow_run"], "the guard must only react to workflow runs: #{trigger.inspect}")
+  expect(trigger["workflow_run"]["workflows"] == [WORKFLOW.fetch("name")],
+         "the guard must watch the #{WORKFLOW['name']} workflow by name")
+  expect(trigger["workflow_run"]["types"] == ["requested"], "the guard must act when a run is requested")
+end
+
+check("the guard can only cancel runs and runs no code from the run it checks") do
+  expect(guard["permissions"] == {}, "the guard must grant nothing by default")
+  expect(guard.fetch("jobs").size == 1 && guard_job["permissions"] == {"actions" => "write"},
+         "the guard job needs actions: write and nothing else")
+  expect(guard_job.fetch("steps").none? { |item| item.key?("uses") }, "the guard must not check out or run actions")
+  expect(!guard_job.to_s.match?(/secrets\.|vars\.|create-github-app-token/), "the guard must use the workflow token only")
+  commands = guard_job.fetch("steps").map { |item| item["run"].to_s }.join
+  expect(!commands.include?("${{"), "run data must reach the shell through env, not through expressions")
+end
+
+def run_guard(tmp, event:, ref:, repository: "alternet-dev/wss-mux", states: ["completed cancelled"], cancel_fails: false)
+  bin = File.join(tmp, "bin")
+  FileUtils.mkdir_p(bin)
+  calls = File.join(tmp, "calls")
+  state_file = File.join(tmp, "states")
+  File.write(calls, "")
+  File.write(state_file, states.join("\n") + "\n")
+  mock(bin, "sleep", "exit 0")
+  mock(bin, "gh", <<~'SH')
+    echo "$*" >> "$FIXTURE_CALLS"
+    if [[ $* == *"--method POST"* ]]; then
+      [[ -z ${FIXTURE_CANCEL_FAILS:-} ]] || { echo "cancel refused" >&2; exit 1; }
+      exit 0
+    fi
+    head -n 1 "$FIXTURE_STATES"
+    if [[ $(wc -l < "$FIXTURE_STATES") -gt 1 ]]; then
+      tail -n +2 "$FIXTURE_STATES" > "$FIXTURE_STATES.next"
+      mv "$FIXTURE_STATES.next" "$FIXTURE_STATES"
+    fi
+  SH
+  env = {"PATH" => "#{bin}:#{ENV.fetch('PATH')}", "FIXTURE_CALLS" => calls, "FIXTURE_STATES" => state_file,
+         "GH_TOKEN" => "fixture", "REPOSITORY" => "alternet-dev/wss-mux", "RUN_ID" => "4242",
+         "RUN_EVENT" => event, "RUN_REF" => ref, "RUN_REPOSITORY" => repository,
+         "FIXTURE_CANCEL_FAILS" => (cancel_fails ? "1" : nil)}
+  command = guard_job.fetch("steps").find { |item| item["name"] == GUARD_STEP }.fetch("run")
+  success, log = run(["bash", "-c", command], tmp, env)
+  [success, log, File.readlines(calls, chomp: true)]
+end
+
+check("the guard leaves a push to trunk alone") do
+  Dir.mktmpdir("guard.") do |tmp|
+    success, log, calls = run_guard(tmp, event: "push", ref: "trunk")
+    expect(success && calls.empty?, "expected no API calls for a trunk push: #{log} #{calls.inspect}")
+  end
+end
+
+[
+  ["a tag pushed on an old branch", {event: "push", ref: "v9.9.9"}],
+  ["a push to another branch", {event: "push", ref: "release/old"}],
+  ["a manual run on trunk", {event: "workflow_dispatch", ref: "trunk"}],
+  ["a trunk push from another repository", {event: "push", ref: "trunk", repository: "someone/wss-mux"}]
+].each do |description, options|
+  check("the guard cancels #{description} and waits for the cancellation") do
+    Dir.mktmpdir("guard.") do |tmp|
+      success, log, calls = run_guard(tmp, **options, states: ["in_progress ", "in_progress ", "completed cancelled"])
+      expect(success, "expected the guard to succeed once the run is cancelled: #{log}")
+      posts = calls.select { |call| call.include?("--method POST") }
+      expect(posts.size >= 1 && posts.all? { |call| call.include?("repos/alternet-dev/wss-mux/actions/runs/4242/cancel") },
+             "expected a cancel request for run 4242: #{calls.inspect}")
+      expect(calls.size > posts.size, "expected the guard to read the run state back: #{calls.inspect}")
+    end
+  end
+end
+
+check("the guard fails when the run finished before it could cancel") do
+  Dir.mktmpdir("guard.") do |tmp|
+    success, log, = run_guard(tmp, event: "push", ref: "v9.9.9", states: ["completed success"])
+    expect(!success && log.include?("finished as success"), "expected a failure naming the conclusion: #{log}")
+  end
+end
+
+check("the guard fails when the run stays active") do
+  Dir.mktmpdir("guard.") do |tmp|
+    success, log, = run_guard(tmp, event: "push", ref: "v9.9.9", states: ["in_progress "])
+    expect(!success && log.include?("still active"), "expected a failure for a run that is not cancelled: #{log}")
+  end
+end
+
+check("the guard reports a refused cancel request") do
+  Dir.mktmpdir("guard.") do |tmp|
+    success, log, = run_guard(tmp, event: "push", ref: "v9.9.9", states: ["in_progress "], cancel_fails: true)
+    expect(!success && log.include?("cancel refused"), "expected the API error in the log: #{log}")
+  end
+end
+
 exit 1 if @failed
