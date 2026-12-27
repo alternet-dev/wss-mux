@@ -2,6 +2,8 @@
 
 require_relative "test-support"
 
+RETRY_ENV = {"GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "2"}.freeze
+
 def plan(fixture, tmp, *flags, env: {})
   run_with_outputs("bash #{PLAN_SCRIPT} #{flags.join(' ')}", fixture.work, tmp, env)
 end
@@ -98,11 +100,11 @@ end
 
 check("resume a tagged commit after trunk moved on") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
-    fixture.push_tag("v1.2.3")
+    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
     fixture.commit("Trunk moved on")
     git(fixture.work, "push", "-q", "origin", "trunk")
     git(fixture.work, "reset", "-q", "--hard", "HEAD~1")
-    success, log, values = plan(fixture, tmp)
+    success, log, values = plan(fixture, tmp, env: RETRY_ENV)
     expect(success, log)
     expect_plan(values, "1.2.3", true)
   end
@@ -120,12 +122,38 @@ check("fail on a tagged commit that is not reachable from trunk") do
   end
 end
 
-check("resume the release when the tag already points at this commit") do
+check("a preexisting lightweight tag on the trunk tip is a no-op") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
     fixture.push_tag("v1.2.3")
-    success, log, values = plan(fixture, tmp)
+    [{"GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "1"}, RETRY_ENV].each do |env|
+      success, log, values = plan(fixture, tmp, env: env)
+      expect(success, log)
+      expect_plan(values, "1.2.3", false)
+    end
+  end
+end
+
+check("resume only a retry of the run recorded on the tag") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    [
+      [RETRY_ENV.merge("GITHUB_RUN_ATTEMPT" => "1"), false],
+      [RETRY_ENV.merge("GITHUB_RUN_ID" => "43"), false],
+      [RETRY_ENV, true]
+    ].each do |env, release|
+      success, log, values = plan(fixture, tmp, env: env)
+      expect(success, log)
+      expect_plan(values, "1.2.3", release)
+    end
+  end
+end
+
+check("a pull request dry run never resumes an existing release") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    success, log, values = plan(fixture, tmp, "--dry-run", env: RETRY_ENV)
     expect(success, log)
-    expect_plan(values, "1.2.3", true)
+    expect_plan(values, "1.2.3", false)
   end
 end
 
@@ -146,9 +174,11 @@ check("fail when this commit is not reachable from trunk") do
     write_versions(fixture.work, package: "1.2.4")
     fixture.commit("Bump the version off trunk")
     git(fixture.work, "push", "-q", "origin", "feature")
-    success, log, values = plan(fixture, tmp)
-    expect(!success && values.empty?, "expected an off-trunk commit to fail: #{log}")
-    expect(log.include?("not reachable from trunk"), "missing reachability error: #{log}")
+    [{}, {"RELEASE_BRANCH" => "feature", "RELEASE_REMOTE" => "origin"}].each do |env|
+      success, log, values = plan(fixture, tmp, env: env)
+      expect(!success && values.empty?, "expected an off-trunk commit to fail: #{log}")
+      expect(log.include?("not reachable from trunk"), "missing reachability error: #{log}")
+    end
     expect(fixture.remote_tags.empty?, "an off-trunk commit must not be tagged")
   end
 end

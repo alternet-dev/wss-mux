@@ -84,6 +84,8 @@ end
 check("publish jobs depend on tag and plan directly") do
   PUBLISH_JOBS.each do |job|
     expect((%w[plan tag] - needs(job)).empty?, "#{job} needs plan and tag, has #{needs(job).inspect}")
+    expect(JOBS.fetch(job)["if"].include?("needs.tag.outputs.release == 'true'"),
+           "#{job} must wait for the tag job to confirm ownership")
   end
 end
 
@@ -127,6 +129,13 @@ check("tag the image with the planned tag") do
   expect(!metadata.fetch("tags").include?("type=ref"), "the image tag must not follow the pushed ref")
 end
 
+check("rebuilds can refresh their same-run digest and binary artifacts") do
+  %w[build build-binaries].each do |job|
+    upload = JOBS.fetch(job).fetch("steps").find { |item| item["uses"].to_s.start_with?("actions/upload-artifact@") }
+    expect(upload.dig("with", "overwrite") == true, "#{job} must be able to upload its artifact on retry")
+  end
+end
+
 check("plan fails when the package and Cargo versions differ") do
   with_fixture(package: "1.2.3", server: "1.2.4") do |fixture, tmp|
     success, log, values = run_with_outputs(step("plan", "Plan release").fetch("run"), fixture.work, tmp)
@@ -151,15 +160,32 @@ check("tag step creates the tag, repeats safely and refuses another commit") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
     run_step = step("tag", "Create release tag").fetch("run")
     released = fixture.head
-    env = {"TAG" => "v1.2.3", "GITHUB_SHA" => released}
-    success, log, = run_with_outputs(run_step, fixture.work, tmp, env)
-    expect(success && fixture.remote_tag("v1.2.3") == released, "expected the tag at the release commit: #{log}")
-    success, log, = run_with_outputs(run_step, fixture.work, tmp, env)
-    expect(success && fixture.remote_tag("v1.2.3") == released, "expected a repeated tag step to be a no-op: #{log}")
+    env = {"TAG" => "v1.2.3", "GITHUB_SHA" => released, "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "1"}
+    success, log, values = run_with_outputs(run_step, fixture.work, tmp, env)
+    expect(success && values["release"] == "true", "expected tag creation to authorize the release: #{log}")
+    tag = fixture.remote_tag("v1.2.3")
+    expect(git(fixture.origin, "rev-parse", "#{tag}^{}").strip == released, "tag points at the wrong commit")
+    expect(git(fixture.origin, "cat-file", "tag", tag).lines.last.strip == "Release run: 42",
+           "tag must record the run that created it")
+    success, log, values = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_RUN_ATTEMPT" => "2"))
+    expect(success && values["release"] == "true", "expected the original run to resume: #{log}")
+    success, log, values = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_RUN_ID" => "43"))
+    expect(success && values["release"] == "false", "expected another run to skip the release: #{log}")
     other = fixture.commit("Another commit")
+    git(fixture.work, "push", "-q", "origin", "trunk")
     success, log, = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_SHA" => other))
     expect(!success, "expected an existing tag on another commit to fail: #{log}")
-    expect(fixture.remote_tag("v1.2.3") == released, "the existing tag must not move")
+    expect(fixture.remote_tag("v1.2.3") == tag, "the existing tag must not move")
+  end
+end
+
+check("tag step skips a version tagged by someone else after planning") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3")
+    env = {"TAG" => "v1.2.3", "GITHUB_SHA" => fixture.head, "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "1"}
+    success, log, values = run_with_outputs(step("tag", "Create release tag").fetch("run"), fixture.work, tmp, env)
+    expect(success && values["release"] == "false", "expected the existing tag to stop publication: #{log}")
+    expect(fixture.remote_tag("v1.2.3") == fixture.head, "the existing tag must not move")
   end
 end
 
@@ -237,6 +263,56 @@ Dir.mktmpdir("release-workflow.") do |tmp|
                             GIT.merge(local_env).merge("REF_NAME" => tag))
       expect(success, log)
       expect(File.read(output) == "latest=#{latest}\n", "expected latest=#{latest}")
+    end
+  end
+
+  digests = File.join(tmp, "digests")
+  FileUtils.mkdir_p(digests)
+  %w[a b].each { |digit| File.write(File.join(digests, digit * 64), "") }
+  image = "ghcr.io/alternet-dev/wss-mux"
+  image_tags = ["#{image}:v1.10.0", "#{image}:latest"]
+  mock(bin, "docker", <<~'SH')
+    [[ "$1 $2" == "buildx imagetools" ]]
+    case "$3:$4" in
+      create:--dry-run) printf '%s\n' "$PLANNED_MANIFEST" ;;
+      create:-t)
+        shift 3
+        while [[ "$1" == -t ]]; do
+          printf '%s\n' "$2" >> "$GITHUB_OUTPUT"
+          shift 2
+        done
+        [[ "$#" == 2 && "$1" == "$REGISTRY_IMAGE@sha256:"* && "$2" == "$REGISTRY_IMAGE@sha256:"* ]]
+        ;;
+      inspect:--raw)
+        manifest="$VERSION_MANIFEST"
+        [[ "$5" != *:latest ]] || manifest="$LATEST_MANIFEST"
+        case "$manifest" in
+          missing) printf 'ERROR: %s: not found\n' "$5" >&2; exit 1 ;;
+          denied) printf 'ERROR: access denied\n' >&2; exit 1 ;;
+          *) printf '%s' "$manifest" ;;
+        esac
+        ;;
+      *) exit 2 ;;
+    esac
+  SH
+  planned = '{"schemaVersion":2,"manifests":[{"digest":"sha256:planned"}]}'
+  previous = '{"schemaVersion":2,"manifests":[{"digest":"sha256:previous"}]}'
+  [
+    ["publish missing image tags", "missing", "missing", image_tags, nil],
+    ["skip an identical version and latest on retry", planned, planned, [], nil],
+    ["update latest by itself when the version already matches", planned, previous, [image_tags.last], nil],
+    ["fail if a published version manifest differs", previous, previous, [], "differs"],
+    ["fail when the version manifest cannot be read", "denied", "missing", [], "access denied"]
+  ].each do |description, version, latest, pushes, error|
+    check(description) do
+      File.write(output, "")
+      success, log = script("manifest", "Create manifest list and push", digests,
+                            local_env.merge("REGISTRY_IMAGE" => image, "PLANNED_MANIFEST" => planned,
+                                            "VERSION_MANIFEST" => version, "LATEST_MANIFEST" => latest,
+                                            "DOCKER_METADATA_OUTPUT_JSON" => JSON.generate(tags: image_tags)))
+      expect(success == error.nil?, "unexpected publication result: #{log}")
+      expect(File.readlines(output, chomp: true) == pushes, "expected only these tags to be pushed: #{pushes.inspect}")
+      expect(!error || log.include?(error), "expected the error to mention #{error}: #{log}")
     end
   end
 

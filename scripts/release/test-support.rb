@@ -86,9 +86,9 @@ class ReleaseFixture
     git(@work, "rev-parse", "HEAD").strip
   end
 
-  def push_tag(tag, sha = head, annotated: false)
+  def push_tag(tag, sha = head, annotated: false, message: tag)
     if annotated
-      git(@work, "tag", "-a", tag, "-m", tag, sha)
+      git(@work, "tag", "-a", tag, "-m", message, sha)
     else
       git(@work, "tag", tag, sha)
     end
