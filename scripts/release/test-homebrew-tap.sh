@@ -2,8 +2,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-mkdir -p "$root/target"
-tmp=$(mktemp -d "$root/target/test-homebrew-tap.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-homebrew-tap.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 ruby -ryaml - "$root/.github/workflows" "$tmp" <<'RUBY'
@@ -53,13 +52,13 @@ jobs = YAML.load_file(File.join(ARGV[0], "release.yml")).fetch("jobs")
 release = jobs.fetch("github-release")
 publish_release = release.fetch("steps").find { |step| step["name"] == "Create or update GitHub Release" }
 File.write(File.join(ARGV[1], "release.sh"), publish_release.fetch("run"))
-abort "Expected GitHub publication to depend on Linux binaries" unless release.fetch("needs") == "build-binaries"
+abort "Expected GitHub publication to depend on Linux binaries" unless Array(release.fetch("needs")).sort == %w[build-binaries plan]
 targets = jobs.dig("build-binaries", "strategy", "matrix", "include").map { |entry| entry.fetch("target") }
 abort "Expected only Linux release binaries" unless targets.sort == %w[aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu]
 abort "Expected GitHub publication to run independently of the tap" if release.fetch("steps").any? { |step| step["name"].to_s.include?("Homebrew") }
 
 tap = jobs["homebrew-tap"]
-abort "Expected a separate Homebrew job after GitHub publication" unless tap && tap["needs"] == "github-release"
+abort "Expected a separate Homebrew job after GitHub publication" unless tap && Array(tap["needs"]).sort == %w[github-release plan]
 concurrency = tap.fetch("concurrency")
 abort "Expected all tap updates to wait in one concurrency group" unless
   concurrency.fetch("group") == "wss-mux-homebrew-formula" && concurrency["queue"] == "max" && !concurrency["cancel-in-progress"]
@@ -129,7 +128,7 @@ if [[ $# == 3 && $1 == auth && $2 == git-credential && $3 == get ]]; then
   printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN"
   exit 0
 fi
-if [[ $# == 3 && $1 == release && $2 == view && $3 == "$REF_NAME" ]]; then
+if [[ $# == 7 && $1 == release && $2 == view && $3 == "$REF_NAME" ]]; then
   exit 1
 fi
 if [[ $1 == release && $2 == create && $3 == "$REF_NAME" ]]; then
@@ -403,9 +402,10 @@ bash "$tmp/render.sh"
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 test "$(grep -c '^push$' "$tmp/pushes")" -eq 3
 
-GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
+(cd source && BINARIES_DIR="$tmp" GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh")
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
   echo 'Expected the release notes to identify the prebuilt archives as Linux archives' >&2
   exit 1
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
+grep -Fxq 'Release source' "$tmp/release-notes"

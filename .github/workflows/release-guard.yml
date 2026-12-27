@@ -1,0 +1,63 @@
+name: Release guard
+
+# A tag push runs the Release workflow stored at the tagged commit. A branch
+# that predates the trunk-only release still carries a copy that publishes from
+# a tag. This workflow runs from the default branch and requests cancellation
+# of releases from outside trunk after GitHub queues them. Reruns also emit
+# in_progress, while only initial runs emit requested.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [requested, in_progress]
+
+permissions: {}
+
+jobs:
+  cancel-off-trunk-release:
+    name: cancel-off-trunk-release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel a release run that did not start from a push to trunk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_REF: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ $RUN_EVENT == push && $RUN_REF == trunk && $RUN_REPOSITORY == "$REPOSITORY" ]]; then
+            echo "Release run $RUN_ID started from a push to trunk. Leaving it alone."
+            exit 0
+          fi
+
+          echo "Release run $RUN_ID attempt $RUN_ATTEMPT started from a $RUN_EVENT on $RUN_REF in $RUN_REPOSITORY. Only a push to trunk releases. Cancelling it."
+
+          # The run can still be queued when this job starts. Check the exact
+          # attempt so an earlier cancellation cannot satisfy a rerun check.
+          run="repos/$REPOSITORY/actions/runs/$RUN_ID"
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            if ! output=$(gh api --method POST "$run/cancel" 2>&1); then
+              echo "Cancel request: $output"
+            fi
+            state=$(gh api "$run/attempts/$RUN_ATTEMPT" --jq '[.status, (.conclusion // "")] | join(" ")')
+            case $state in
+              "completed cancelled")
+                echo "Release run $RUN_ID attempt $RUN_ATTEMPT is cancelled."
+                exit 0
+                ;;
+              completed*)
+                echo "::error::Release run $RUN_ID attempt $RUN_ATTEMPT finished as ${state#completed } before it could be cancelled."
+                exit 1
+                ;;
+            esac
+            sleep 5
+          done
+
+          echo "::error::Release run $RUN_ID attempt $RUN_ATTEMPT is still active after the cancel requests."
+          exit 1

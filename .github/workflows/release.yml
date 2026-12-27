@@ -1,26 +1,96 @@
 name: Release
 
+# A release is one run on trunk. A push that changes a version file plans the
+# release, creates the v<version> tag with the workflow token, then builds and
+# publishes from that commit. Tags pushed with the workflow token start no other
+# workflow. This revision of the workflow listens only for trunk pushes.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [trunk]
+    paths:
+      - Cargo.toml
+      - clients/rust/Cargo.toml
+      - clients/typescript/package.json
 
 permissions:
   contents: write
   packages: write
 
 env:
-  # Force JS actions to Node 24 ahead of GHA's June 2026 default flip. The
-  # pinned action majors below haven't published Node-24 tags yet; this env
-  # var opts each one in without us tracking version bumps.
+  # Run pinned JavaScript actions on Node 24.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   REGISTRY_IMAGE: ghcr.io/alternet-dev/wss-mux
 
 jobs:
+  # ---------- Release plan: version, tag, and whether to release ----------
+
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        name: Plan release
+        run: bash scripts/release/plan-release.sh
+
+  # Record the exact tag object in this run before pushing it under the lock.
+
+  tag:
+    name: tag
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.tag.outputs.release }}
+    concurrency:
+      group: wss-mux-release-tag-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - id: prepare
+        name: Prepare release tag
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bash scripts/release/plan-release.sh --prepare-tag "$TAG"
+
+      - name: Record prepared tag
+        if: steps.prepare.outputs.record_name != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.prepare.outputs.record_name }}
+          path: ${{ runner.temp }}/release-tag-record
+          retention-days: 30
+          if-no-files-found: error
+
+      - id: tag
+        name: Create release tag
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bash scripts/release/plan-release.sh --create-tag "$TAG"
+
   # ---------- Docker images (existing) ----------
 
   build:
     name: build (${{ matrix.arch }})
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -33,18 +103,20 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -62,51 +134,106 @@ jobs:
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
 
   manifest:
     name: manifest
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: wss-mux-image-manifest
+      queue: max
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check latest stable tag
+        id: image-tags
+        env:
+          REF_NAME: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          newest_stable="$(git tag --merged refs/remotes/origin/trunk --sort=-version:refname --list 'v*' |
+            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found = 1 }')"
+          if [[ "$REF_NAME" == "$newest_stable" ]]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
+          flavor: latest=false
           tags: |
-            type=ref,event=tag
-            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+            type=raw,value=${{ needs.plan.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.image-tags.outputs.latest }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf "$REGISTRY_IMAGE@sha256:%s " *)
+          set -euo pipefail
+          tags="$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          shopt -s nullglob
+          sources=()
+          for digest in *; do
+            sources+=("$REGISTRY_IMAGE@sha256:$digest")
+          done
+          planned="$(docker buildx imagetools create --dry-run "${sources[@]}")"
+          inspect_error="$(mktemp "${TMPDIR:-/tmp}/release-manifest.XXXXXX")"
+          trap 'rm -f "$inspect_error"' EXIT
+          args=()
+          while IFS= read -r tag; do
+            if published="$(docker buildx imagetools inspect --raw "$tag" 2>"$inspect_error")"; then
+              if [[ "$published" == "$planned" ]]; then
+                echo "$tag already has the planned manifest."
+                continue
+              fi
+              if [[ "$tag" != "$REGISTRY_IMAGE:latest" ]]; then
+                echo "Published image manifest for $tag differs from the new build." >&2
+                exit 1
+              fi
+            elif ! grep -Fxq -- "ERROR: $tag: not found" "$inspect_error"; then
+              cat "$inspect_error" >&2
+              exit 1
+            fi
+            args+=(-t "$tag")
+          done <<< "$tags"
+          if (( ${#args[@]} )); then
+            docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          fi
 
   # ---------- Server binaries for GitHub Release + Homebrew ----------
 
   build-binaries:
     name: build-binary (${{ matrix.target }})
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -117,13 +244,16 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
@@ -134,20 +264,24 @@ jobs:
 
       - name: Package tarball
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           STAGE="wss-mux-${REF_NAME}-${TARGET}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${TARGET}/release/wss-mux" "dist/${STAGE}/"
+          cp "${CARGO_TARGET_DIR:-target}/${TARGET}/release/wss-mux" "dist/${STAGE}/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          # Preserve archive bytes across retries when the build inputs match.
+          commit_time="$(git show -s --format=%ct HEAD)"
+          tar --sort=name --mtime="@$commit_time" \
+            --owner=0 --group=0 --numeric-owner -C dist -cf - "${STAGE}" |
+            gzip -n > "dist/${STAGE}.tar.gz"
           cd dist
           shasum -a 256 "${STAGE}.tar.gz" | tee "${STAGE}.tar.gz.sha256"
           shasum -a 256 -c "${STAGE}.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binary-${{ matrix.target }}
           path: |
@@ -155,59 +289,79 @@ jobs:
             dist/*.sha256
           retention-days: 7
           if-no-files-found: error
+          overwrite: true
 
   # ---------- GitHub Release with binary tarballs ----------
   #
-  # The body combines the macOS source build link with the tag annotation.
-  # Tags containing `-` are marked prerelease. Re-running after
-  # a partial release uploads any missing binaries to the existing
-  # release entry rather than failing.
+  # The body combines the macOS source build link with the tagged commit's
+  # message. Tags containing `-` are marked prerelease. Re-running after
+  # a partial release verifies the published assets before uploading
+  # any missing files.
 
   github-release:
     name: github-release
-    needs: build-binaries
+    needs: [plan, build-binaries]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          path: /tmp/binaries
+          path: ${{ runner.temp }}/binaries
           pattern: binary-*
           merge-multiple: true
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
+          BINARIES_DIR: ${{ runner.temp }}/binaries
         run: |
           set -euo pipefail
-          if gh release view "$REF_NAME" >/dev/null 2>&1; then
-            echo "release $REF_NAME already exists; uploading binaries (--clobber)"
-            gh release upload "$REF_NAME" \
-              /tmp/binaries/*.tar.gz /tmp/binaries/*.sha256 \
-              --clobber
+          files=("$BINARIES_DIR"/*.tar.gz "$BINARIES_DIR"/*.sha256)
+          if published="$(gh release view "$REF_NAME" --json assets --jq '.assets[].name')"; then
+            downloads="$(mktemp -d "$BINARIES_DIR/published.XXXXXX")"
+            trap 'rm -rf "$downloads"' EXIT
+            missing=()
+            for file in "${files[@]}"; do
+              name="${file##*/}"
+              if grep -Fxq -- "$name" <<< "$published"; then
+                gh release download "$REF_NAME" --pattern "$name" --dir "$downloads"
+                if ! cmp -s -- "$file" "$downloads/$name"; then
+                  echo "Published asset $name differs from the new build for $REF_NAME." >&2
+                  exit 1
+                fi
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$REF_NAME" "${missing[@]}"
+            fi
             exit 0
           fi
           flags=(--verify-tag)
           [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
           build_guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releasing.md#build-from-source-on-macos"
+          commit_notes="$(git show -s --format=%B "$GITHUB_SHA")"
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
-            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n' \
-            --notes-from-tag \
+            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n\n'"$commit_notes" \
             "${flags[@]}" \
-            /tmp/binaries/*.tar.gz \
-            /tmp/binaries/*.sha256
+            "${files[@]}"
 
   # ---------- npm publish for @alternet/wss-mux-client ----------
 
   npm-publish:
     name: npm-publish
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     runs-on: ubuntu-latest
     # OIDC for npm Trusted Publishing — the runner mints a short-lived
     # token that npm exchanges for publish capability via the trusted
@@ -220,9 +374,11 @@ jobs:
       run:
         working-directory: clients/typescript
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
@@ -250,31 +406,48 @@ jobs:
         # Publishing; visible as a "Provenance" badge on npmjs.com.
         #
         # Idempotent: if the package@version is already on the registry
-        # (e.g. on a retag of an already-published version), skip rather
-        # than fail. Matches the github-release job's same posture, so a
-        # retag re-runs binaries + Homebrew + GH Release without erroring
+        # (e.g. when a failed run is re-run after this job published), skip
+        # rather than fail. Matches the github-release job's same posture, so
+        # a re-run resumes binaries + Homebrew + GH Release without erroring
         # on the one job that can't republish.
+        env:
+          REF_NAME: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${REF_NAME#v}"
+          if [[ "$VERSION" != "$TAG_VERSION" ]]; then
+            echo "Tag ($TAG_VERSION) does not match package.json version ($VERSION)." >&2
+            exit 1
+          fi
+          dist_tag=latest
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            dist_tag=next
+          fi
           if npm view "@alternet/wss-mux-client@${VERSION}" version >/dev/null 2>&1; then
             echo "@alternet/wss-mux-client@${VERSION} already published; skipping."
             exit 0
           fi
-          npm publish --provenance --access public
+          npm publish --provenance --access public --tag "$dist_tag"
 
   # ---------- crates.io publish for wss-mux-client ----------
 
   cargo-publish:
     name: cargo-publish
+    needs: [plan, tag]
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: clients/rust
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: clients/rust
 
@@ -300,12 +473,12 @@ jobs:
 
       - name: Publish to crates.io
         # Idempotent: if wss-mux-client@$VERSION already exists on the
-        # registry (e.g. on a retag of an already-published version),
-        # skip rather than fail. Matches the npm-publish + github-
-        # release jobs' same posture.
+        # registry (e.g. when a failed run is re-run after this job
+        # published), skip rather than fail. Matches the npm-publish +
+        # github-release jobs' same posture.
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="$(grep '^version' Cargo.toml | head -1 | sed -E 's/version *= *"([^"]+)".*/\1/')"
@@ -315,7 +488,7 @@ jobs:
           TAG_VERSION="${REF_NAME#v}"
           if [ "$VERSION" != "$TAG_VERSION" ]; then
             echo "Tag ($TAG_VERSION) does not match Cargo.toml version ($VERSION)." >&2
-            echo "Bump Cargo.toml to $TAG_VERSION (or retag) before re-running." >&2
+            echo "Set Cargo.toml to $TAG_VERSION before releasing." >&2
             exit 1
           fi
           # crates.io publishes a /versions/$VER endpoint that 200s when
@@ -332,7 +505,8 @@ jobs:
   # ---------- Homebrew tap formula update ----------
 
   homebrew-tap:
-    needs: github-release
+    needs: [plan, github-release]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: wss-mux-homebrew-formula
@@ -340,18 +514,18 @@ jobs:
     permissions:
       contents: read
     env:
-      REF_NAME: ${{ github.ref_name }}
+      REF_NAME: ${{ needs.plan.outputs.tag }}
       REPO: ${{ github.repository }}
     steps:
       - name: Checkout tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: alternet-dev/homebrew-tap
           path: tap
           persist-credentials: false
 
       - name: Checkout release source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           path: source
@@ -373,7 +547,7 @@ jobs:
       - name: Mint tap-write token
         if: steps.formula-version.outputs.update == 'true'
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
