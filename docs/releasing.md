@@ -16,9 +16,17 @@ starts one workflow run, which:
    it with the workflow token, and builds and publishes from that commit.
 
 A hand-pushed tag does not start the trunk release workflow. This trigger
-applies to the workflow revision on `trunk`. Repository-wide enforcement
-across historical workflow revisions requires an active `v*` tag ruleset with
-**Restrict creations** and **Restrict updates**. The repository administrator
+applies to the workflow revision on `trunk`. A tag push runs the workflow stored
+at the tagged commit, so a branch that predates this change still carries a copy
+that publishes from a tag. The `Release guard` workflow lives on `trunk` and
+runs for every `Release` run, whichever revision started it. It cancels each
+run that is not a push to `trunk` and fails if it cannot confirm the
+cancellation. A job that starts before the cancellation lands is stopped, so a
+window of seconds remains. If the guard job fails, open the `Release` run in the
+Actions tab, cancel it, and check what it published.
+
+An active `v*` tag ruleset with **Restrict creations** and **Restrict updates**
+closes that window across historical revisions. The repository administrator
 needs to confirm that the built-in workflow token can be the sole bypass.
 The tag, the npm package version, the crate version, and the image tag all
 come from the planned version.
