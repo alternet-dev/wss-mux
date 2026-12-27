@@ -26,40 +26,70 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn subscribe(&self, stream: &str, conn_id: ConnId, sub_id: SubId, key: Option<String>) {
-        self.streams
-            .entry(stream.to_string())
-            .or_default()
-            .push(Binding {
-                conn_id,
-                sub_id,
-                key,
-            });
+    pub(crate) fn subscribe_if<T, E>(
+        &self,
+        stream: &str,
+        binding: Binding,
+        register: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        // The entry holds the stream's lock but adds nothing until the push.
+        let entry = self.streams.entry(stream.to_owned());
+        let registered = register()?;
+        entry.or_default().push(binding);
+        Ok(registered)
     }
 
-    pub fn unsubscribe(&self, stream: &str, conn_id: ConnId, sub_id: &str) {
-        if let Some(mut entry) = self.streams.get_mut(stream) {
-            entry.retain(|b| !(b.conn_id == conn_id && b.sub_id == sub_id));
+    pub(crate) fn unsubscribe_if(
+        &self,
+        stream: &str,
+        conn_id: ConnId,
+        sub_id: &str,
+        remove: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut bindings = self.streams.get_mut(stream);
+        if !remove() {
+            return false;
         }
+        if let Some(bindings) = &mut bindings {
+            bindings.retain(|b| !(b.conn_id == conn_id && b.sub_id == sub_id));
+        }
+        true
     }
 
     pub fn matches(&self, stream: &str, event_key: Option<&str>) -> Vec<(ConnId, SubId)> {
+        self.map_matches(stream, event_key, |b| (b.conn_id, b.sub_id.clone()))
+    }
+
+    // Keep the matched bindings stable while the callback captures senders.
+    // Registration and removal take this lock. A resize leaves the binding
+    // in place and can replace its sender while holding the sender map guard.
+    pub(crate) fn map_matches<T>(
+        &self,
+        stream: &str,
+        event_key: Option<&str>,
+        map: impl FnMut(&Binding) -> T,
+    ) -> Vec<T> {
         let Some(bindings) = self.streams.get(stream) else {
             return Vec::new();
         };
         bindings
             .iter()
             .filter(|b| b.key.is_none() || b.key.as_deref() == event_key)
-            .map(|b| (b.conn_id, b.sub_id.clone()))
+            .map(map)
             .collect()
     }
 
     pub fn binding_count(&self, stream: &str) -> usize {
         self.streams.get(stream).map(|e| e.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_lock_stream_for_write(&self, stream: &str) -> bool {
+        self.streams.try_entry(stream.to_owned()).is_some()
     }
 
     /// Summarize local interest without exposing connection or
@@ -114,12 +144,47 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    fn add_binding(
+        registry: &Registry,
+        stream: &str,
+        conn_id: ConnId,
+        sub_id: &str,
+        key: Option<&str>,
+    ) {
+        registry
+            .subscribe_if(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id: sub_id.into(),
+                    key: key.map(str::to_owned),
+                },
+                || Ok::<_, ()>(()),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn subscribe_then_match_returns_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
+        add_binding(&r, "chat_messages", 1, "s1", None);
         let m = r.matches("chat_messages", None);
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
+    }
+
+    #[test]
+    fn refused_subscribe_leaves_no_stream_entry() {
+        let r = Registry::new();
+        let binding = Binding {
+            conn_id: 1,
+            sub_id: "s1".into(),
+            key: None,
+        };
+        assert_eq!(
+            r.subscribe_if("chat_messages", binding, || Err::<(), _>("refused")),
+            Err("refused")
+        );
+        assert!(r.streams.is_empty());
     }
 
     #[test]
@@ -131,8 +196,8 @@ mod tests {
     #[test]
     fn multiple_subs_same_stream_all_match() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.subscribe("chat_messages", 2, "s2".into(), None);
+        add_binding(&r, "chat_messages", 1, "s1", None);
+        add_binding(&r, "chat_messages", 2, "s2", None);
         let m = r.matches("chat_messages", None);
         assert_eq!(m.len(), 2);
         assert!(m.contains(&(1u64, "s1".to_string())));
@@ -142,7 +207,7 @@ mod tests {
     #[test]
     fn keyless_sub_matches_keyed_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
+        add_binding(&r, "chat_messages", 1, "s1", None);
         let m = r.matches("chat_messages", Some("room-42"));
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
     }
@@ -150,7 +215,7 @@ mod tests {
     #[test]
     fn keyed_sub_matches_same_key_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, "chat_messages", 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", Some("room-42"));
         assert_eq!(m, vec![(1u64, "s1".to_string())]);
     }
@@ -158,7 +223,7 @@ mod tests {
     #[test]
     fn keyed_sub_does_not_match_different_key() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, "chat_messages", 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", Some("room-43"));
         assert!(m.is_empty());
     }
@@ -166,7 +231,7 @@ mod tests {
     #[test]
     fn keyed_sub_does_not_match_keyless_event() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-42".into()));
+        add_binding(&r, "chat_messages", 1, "s1", Some("room-42"));
         let m = r.matches("chat_messages", None);
         assert!(m.is_empty());
     }
@@ -174,17 +239,17 @@ mod tests {
     #[test]
     fn unsubscribe_removes_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.unsubscribe("chat_messages", 1, "s1");
+        add_binding(&r, "chat_messages", 1, "s1", None);
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         assert!(r.matches("chat_messages", None).is_empty());
     }
 
     #[test]
     fn unsubscribe_only_removes_matching_binding() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), None);
-        r.subscribe("chat_messages", 2, "s2".into(), None);
-        r.unsubscribe("chat_messages", 1, "s1");
+        add_binding(&r, "chat_messages", 1, "s1", None);
+        add_binding(&r, "chat_messages", 2, "s2", None);
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         let m = r.matches("chat_messages", None);
         assert_eq!(m, vec![(2u64, "s2".to_string())]);
     }
@@ -192,7 +257,7 @@ mod tests {
     #[test]
     fn unsubscribe_unknown_is_noop() {
         let r = Registry::new();
-        r.unsubscribe("chat_messages", 1, "s1");
+        r.unsubscribe_if("chat_messages", 1, "s1", || true);
         assert!(r.matches("chat_messages", None).is_empty());
     }
 
@@ -204,7 +269,7 @@ mod tests {
                 let r = Arc::clone(&r);
                 thread::spawn(move || {
                     for j in 0..32 {
-                        r.subscribe("chat_messages", i as u64, format!("s{j}"), None);
+                        add_binding(&r, "chat_messages", i as u64, &format!("s{j}"), None);
                     }
                 })
             })
@@ -218,9 +283,9 @@ mod tests {
     #[test]
     fn interest_is_sorted_deduplicated_and_key_specific() {
         let r = Registry::new();
-        r.subscribe("chat_messages", 1, "s1".into(), Some("room-b".into()));
-        r.subscribe("chat_messages", 2, "s2".into(), Some("room-a".into()));
-        r.subscribe("chat_messages", 3, "s3".into(), Some("room-b".into()));
+        add_binding(&r, "chat_messages", 1, "s1", Some("room-b"));
+        add_binding(&r, "chat_messages", 2, "s2", Some("room-a"));
+        add_binding(&r, "chat_messages", 3, "s3", Some("room-b"));
         assert_eq!(
             r.interest("chat_messages", 10, usize::MAX),
             Some(RegistryInterest {
@@ -233,7 +298,7 @@ mod tests {
     #[test]
     fn keyless_or_over_bound_interest_fails_open_to_all_keys() {
         let r = Registry::new();
-        r.subscribe("keyless", 1, "s1".into(), None);
+        add_binding(&r, "keyless", 1, "s1", None);
         assert_eq!(
             r.interest("keyless", 1, usize::MAX),
             Some(RegistryInterest {
@@ -242,8 +307,8 @@ mod tests {
             })
         );
 
-        r.subscribe("many", 1, "s1".into(), Some("a".into()));
-        r.subscribe("many", 2, "s2".into(), Some("b".into()));
+        add_binding(&r, "many", 1, "s1", Some("a"));
+        add_binding(&r, "many", 2, "s2", Some("b"));
         assert!(r.interest("many", 1, usize::MAX).unwrap().all_keys);
         assert!(r.interest("missing", 1, usize::MAX).is_none());
     }

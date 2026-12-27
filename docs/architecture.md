@@ -77,16 +77,17 @@ Also serves `/health` (200 if the process is alive) and `/ready`
 
 Receives validated events from the HTTP server. For each event, looks
 up the set of subscriptions matching the event's `stream` (and `key`,
-if narrowed) in the registry. Each subscription has its own bounded
-channel (sized at subscribe time from the stream's effective
-`queue_depth`); the dispatcher sends a copy of the event straight onto
-that channel. A full channel means that one subscription is
-overflowing — handled per-subscription, with no shared per-connection
-queue.
+if narrowed) in the registry. Each subscription has its own event
+queue (sized at subscribe time from the stream's effective
+`queue_depth`). The dispatcher sends a reference to the shared event
+envelope over every subscription channel. WebSocket and SSE writers
+serialize directly from the envelope.
 
 The dispatcher does not block on slow consumers. A subscription that
-cannot reserve a slot has overflowed and is dropped on its own — the
-connection and its other subscriptions are unaffected.
+cannot reserve a slot is dropped, and its `overflow` error uses the
+control reply queue. If that queue is already full on a WebSocket
+connection, the reply-queue limit ends the connection and releases its
+remaining subscriptions.
 
 ### Registry
 
@@ -112,14 +113,12 @@ Accepts WebSocket connections at `/stream`. For each connection:
     `publish` field, applies the per-stream payload cap and the
     optional per-source rate limit, then forwards the event to the
     dispatcher — the same code path HTTP `POST /events` uses.
-- Each subscription has its own channel; a per-connection control
-  channel carries closes + connection-level / keep-open `overflow`
-  errors.
-- One writer task fairly merges the control channel and a
-  `tokio_stream::StreamMap` of the per-subscription receivers onto the
-  socket. A subscription's receiver ends when its sender is dropped
-  (unsubscribe / overflow / teardown / SIGHUP cap-recreate), and the
-  `StreamMap` evicts it.
+- Each subscription has its own channel. One bounded control channel
+  carries manifest revocations, closes, and other replies.
+- The writer prioritizes control replies and uses a
+  `tokio_stream::StreamMap` to merge event queues fairly. The reader and
+  writer keep the receiver set inside the connection, and the
+  dispatcher signals retirement through the subscription's channel.
 
 When a subscription exceeds its send-queue depth, the server sends an
 `error` frame with `code: overflow` (carrying that subscription's
@@ -173,35 +172,53 @@ on it keep working, and the client may re-subscribe.
 
 ## Concurrency model
 
-- One tokio task per connection per direction (read, write).
+- One Tokio task per WebSocket connection polls the reader and writer
+  concurrently. A terminal socket error or connection limit cancels
+  pending I/O and releases the connection's subscriptions. If the
+  connection ends because a message or frame is too large, cleanup
+  happens before the `1009` write is attempted.
+- WebSocket token verification runs on Tokio's blocking pool, with at
+  most one submitted job per available CPU. Time waiting for a worker
+  counts toward the sign-in deadline, and a connection can close while
+  its verifier is still running.
 - One shared `Arc<Registry>` (using a concurrent map like `DashMap`).
 - One `watch`-held `Arc<Manifest>` — immutable between `SIGHUP` reloads;
   a reload swaps the `Arc` atomically.
 - HTTP and WebSocket share the listen port (the HTTP server upgrades
   on the WebSocket path).
 
-No locks are held across awaits. No background tasks beyond the
-per-connection ones and any optional metric pushers.
+No locks are held across awaits.
 
 ## Memory bounds
 
-Per subscription: `effective_queue_depth × avg_frame_size` bytes
-(default 1024 × ~1KB ≈ 1MB per subscription). A connection's ceiling
-is therefore the sum over its subscriptions — bounding load-shedding
-per stream rather than pooling it. Closed connections (and dropped
-subscriptions) release memory immediately. A `queue_depth` of `0`
-(per-stream or global "unlimited") makes that subscription's channel
-unbounded, so a stalled or non-reading subscription can grow memory
-without limit — an opt-in tradeoff for streams that must never drop
-and whose consumers are trusted to keep up.
+Each WebSocket connection can hold up to `WSS_MUX_MAX_SUBSCRIPTIONS`
+active subscription records (default 256) and up to that many event
+queue receivers. For bounded queues, the total number of queued event
+references is bounded by the sum of the retained receivers' queue
+depths. Include retired receivers that still hold buffered events after
+their subscriptions are removed. Dropping a receiver releases its
+buffered references. With the default subscription limit and all queue
+depths set to 1,024, the event queues can hold up to 262,144 references
+per connection. Fanout shares each event envelope across matching
+subscriptions, and each queue entry carries its subscription ID.
 
-Per stream: O(active subscriptions). Each subscription is a small
-struct (≈64 bytes).
+The connection also holds up to `WSS_MUX_MAX_SUBSCRIPTIONS + 64` queued
+control replies (default 320). Ordinary replies can use all free slots.
+A full set of manifest revocations fits alongside up to 64 pending replies.
 
-Worst-case sanity check: 10k connected clients × 5 subscriptions each
-gives 50k entries in the registry plus 10k × 1MB queue ceilings ≈ 10
-GB if every client is maximally backlogged. In practice queue
-occupancy is near zero outside fanout bursts.
+Inbound WebSocket frames and reassembled messages are capped by
+`WSS_MUX_MAX_FRAME_BYTES` (default 2 MiB). That cap also bounds the
+encoded input from which subscription IDs and reply IDs are parsed.
+For a byte budget, include queue entry and ID storage, the distinct
+queued payloads and their source-specific size limits, the event being
+written, and the connection's read and write buffers. A global or
+per-stream `queue_depth` of `0` allows an unbounded event queue for that
+subscription.
+
+`wss_mux_connections_limited_total` counts WebSocket connection
+terminations by `limit`. Values are `max_frame_bytes`, `auth_timeout`,
+`reply_queue`, `write_timeout`, and `ping_timeout`. A subscription
+refusal keeps the connection open.
 
 ## What's NOT in the binary
 

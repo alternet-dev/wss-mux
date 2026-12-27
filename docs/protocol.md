@@ -8,8 +8,10 @@ WebSocket text messages, one frame per message.
 
 ### `auth` (client → server)
 
-First frame on every connection. The server discards any other frame
-type until auth succeeds.
+First protocol frame on every connection. The server closes with
+`4401` if it receives any other protocol frame type before auth succeeds,
+regardless of the inbound rate limit. If the shared reply queue rejects
+this close because it is full, the server attempts `1008`.
 
 ```json
 { "type": "auth", "token": "<signed-token>" }
@@ -195,16 +197,16 @@ meaning, and its WebSocket close behavior are stable throughout v1.
 
 | Code | When | WebSocket close behavior |
 |---|---|---|
-| `unknown_frame_type` | client sent an unrecognized `type` | close with `4400` |
+| `unknown_frame_type` | authenticated client sent an unrecognized `type` | close with `4400` |
 | `bad_frame` | frame failed parsing or schema validation | close with `4400` |
-| `unauthenticated` | non-auth frame before auth, or auth failed | close with `4401` |
+| `unauthenticated` | non-auth frame before auth, auth failed, or sign-in deadline expired | close with `4401` |
 | `expired_token` | auth token's `exp` claim has passed | close with `4401` |
 | `unknown_stream` | subscribe or publish to a stream not in the manifest | keep open |
 | `unauthorized_subscribe` | principals do not intersect stream audience | keep open |
 | `unauthorized_publish` | principals do not intersect stream `publish` audience | keep open |
 | `duplicate_subscription_id` | subscribe with an `id` already in use | keep open |
 | `publish_payload_too_large` | publish payload exceeds the stream's `max_payload_bytes` | keep open |
-| `rate_limited` | inbound frame rate limit exceeded | keep open |
+| `rate_limited` | inbound frame rate, per-source publish rate, or per-connection subscription limit exceeded | keep open |
 | `overflow` | a subscription exceeded its send-queue depth | keep open |
 
 wss-mux reserves `4400` through `4499` for application error closes.
@@ -271,7 +273,7 @@ overload response, extra headers, or producer-side rate gate exists.
         [WS upgrade]
              |
              v
-      [awaiting auth] ----[non-auth frame, or bad token]----> [closed]
+      [awaiting auth] ----[non-auth frame, bad token, or timeout]----> [closed]
              |
              | valid auth
              v
@@ -281,14 +283,42 @@ overload response, extra headers, or producer-side rate gate exists.
              v                                  |
       [authenticated, N subs] -----------------+
              |
-             | token expiry / client close / shutdown
+             | client close / connection limit / shutdown
              v
           [closed]
 ```
 
-A connection in `awaiting auth` that receives any non-auth frame is
-closed immediately. A connection in `authenticated` may hold zero or
-more subscriptions; transitions in either direction are free.
+A connection must sign in within `WSS_MUX_AUTH_TIMEOUT_SECS` (default
+10 seconds, `0` disables). If the deadline expires, the server sends
+`unauthenticated` and closes with `4401`. An authenticated connection
+may hold up to `WSS_MUX_MAX_SUBSCRIPTIONS` subscriptions (default 256).
+A subscribe refused at the limit receives `rate_limited` with its
+request `id`. Existing subscriptions continue delivering events, and
+unsubscribing makes room for another subscription.
+
+### WebSocket limits and keepalive
+
+- `WSS_MUX_MAX_FRAME_BYTES` bounds both individual WebSocket frames and
+  reassembled messages (default 2 MiB). If either exceeds the limit,
+  the server releases the connection's subscriptions and attempts to
+  send `1009`. The entire WebSocket publish message must fit, even if
+  the stream's `max_payload_bytes` is higher.
+- One queue holds up to `WSS_MUX_MAX_SUBSCRIPTIONS + 64` control
+  replies per connection (320 by default), including pending Pong
+  flushes. A full set of manifest revocations fits alongside up to 64
+  pending replies. When another reply arrives at a full queue, the
+  server ends the connection and makes one immediate attempt to send
+  `1008`.
+- Socket writes use a `WSS_MUX_WRITE_TIMEOUT_SECS` deadline (default
+  30 seconds, `0` disables), with the immediate `1008` attempt as an
+  exception. The server ends the connection when a write misses its
+  deadline. If the write timeout is disabled, the server makes one
+  immediate attempt to send `1009`.
+- The server sends a WebSocket Ping every `WSS_MUX_PING_INTERVAL_SECS`
+  (default 30 seconds, `0` disables). It ends the connection after two
+  intervals without inbound activity. Any inbound bytes count, including
+  fragments of an unfinished message. Clients can stay idle by
+  responding with WebSocket Pong frames.
 
 ## Token expiry behavior
 

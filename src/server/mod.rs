@@ -1,11 +1,11 @@
 pub mod http;
 pub mod metrics;
 pub mod relay;
-pub mod ws;
+mod ws;
 
 use self::metrics::Metrics;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,18 +20,18 @@ use axum::Router;
 use dashmap::DashMap;
 use jsonwebtoken::jwk::JwkSet;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::auth::{HandshakeVerifier, OidcVerifier};
 use crate::config::Config;
-use crate::connection::{ConnId, OutboundTx};
+use crate::connection::{event_channel, ConnId, ControlTx, Outbound, OutboundRx, OutboundTx};
 use crate::envelope::EventEnvelope;
 use crate::manifest::{Manifest, ManifestError};
 use crate::peers::{
     PeerClientSettings, PeerUrl, Scheme, StaticInterestAddress, StaticInterestAddresses,
 };
 use crate::ratelimit::{PerSourceRateLimiter, PushOverloadLimiter};
-use crate::registry::Registry;
+use crate::registry::{Binding, Registry};
 use crate::server::relay::{InterestSnapshot, RelayBatch};
 
 struct CachedPeerInterest {
@@ -85,9 +85,48 @@ impl RelayRouting {
     }
 }
 
+/// Shared state for the server's routes and event dispatcher.
+/// The connection writer owns its control queue.
+///
+/// ```compile_fail
+/// use wss_mux::server::AppState;
+///
+/// fn control_sender(state: &AppState, conn_id: u64) {
+///     let _ = state.control_sender(conn_id);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Inner>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SubscribeError {
+    #[error("subscription ID already in use")]
+    DuplicateId,
+    #[error("connection has reached its subscription limit")]
+    LimitReached,
+    #[error("connection is closed")]
+    ConnectionClosed,
+}
+
+#[derive(Default)]
+struct Connection {
+    closing: bool,
+    control: Option<ControlTx>,
+    subscriptions: HashMap<String, Subscription>,
+}
+
+struct Subscription {
+    tx: OutboundTx,
+    cap: usize,
+    stream: String,
+}
+
+pub(crate) struct MatchedSubscription {
+    pub conn_id: ConnId,
+    pub id: String,
+    pub sender: Option<(OutboundTx, usize)>,
 }
 
 struct Inner {
@@ -121,17 +160,11 @@ struct Inner {
     // single writer (the refresher / tests via set_jwks). Empty until
     // the first successful fetch (OIDC disabled ⇒ stays empty, inert).
     jwks_tx: watch::Sender<Arc<JwkSet>>,
+    // Bound the amount of WebSocket verification submitted to the blocking pool.
+    ws_auth_slots: Arc<Semaphore>,
     registry: Registry,
-    // Per-connection control channel: connection-level frames, typed
-    // closes, and the keep-open `overflow` error (sent here because the
-    // overflowing subscription's own channel is the thing that's full).
-    // Unbounded — these are low-volume and must never be shed.
-    control: DashMap<ConnId, OutboundTx>,
-    // One channel per (connection, subscription) — the (c) model. Value
-    // is the sender plus the depth it was created with (`0` ⇒
-    // unbounded) for the send-queue-depth metric. The dispatcher sends
-    // events here; the writer drains a `StreamMap` of the receivers.
-    sub_senders: DashMap<(ConnId, String), (OutboundTx, usize)>,
+    // Admission and teardown share the connection's map guard.
+    connections: DashMap<ConnId, Connection>,
     next_conn_id: AtomicU64,
     metrics: Metrics,
     // Relay coalescing queue. `Some` only when peer-relay is enabled
@@ -156,6 +189,7 @@ impl AppState {
     /// TLS config, so a bad CA/cert path fails startup loudly rather
     /// than silently degrading.
     pub fn try_new(mut config: Config) -> anyhow::Result<Self> {
+        config.validate_websocket_limits()?;
         config.normalize_peer_interest_token()?;
         let peer_client_settings = PeerClientSettings::load(&config.peers)?;
         let relay_client = peer_client_settings.build_relay_client()?;
@@ -223,9 +257,11 @@ impl AppState {
                 handshake_verifier,
                 oidc_verifier,
                 jwks_tx,
+                ws_auth_slots: Arc::new(Semaphore::new(
+                    std::thread::available_parallelism().map_or(1, |count| count.get()),
+                )),
                 registry: Registry::new(),
-                control: DashMap::new(),
-                sub_senders: DashMap::new(),
+                connections: DashMap::new(),
                 next_conn_id: AtomicU64::new(1),
                 metrics: Metrics::default(),
                 relay_tx,
@@ -483,6 +519,26 @@ impl AppState {
         Ok(count)
     }
 
+    /// Read-only view of the subscription bindings.
+    /// Use [`Self::subscribe`] and [`Self::remove_sub_sender`] to update
+    /// bindings, event queues, and active counts together.
+    ///
+    /// ```compile_fail
+    /// use wss_mux::{registry::Binding, server::AppState};
+    ///
+    /// fn add_binding(state: &AppState) {
+    ///     let binding = Binding { conn_id: 1, sub_id: "s1".into(), key: None };
+    ///     let _ = state.registry().subscribe_if("events", binding, || Ok::<_, ()>(()));
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use wss_mux::server::AppState;
+    ///
+    /// fn remove_binding(state: &AppState) {
+    ///     state.registry().unsubscribe_if("events", 1, "s1", || true);
+    /// }
+    /// ```
     pub fn registry(&self) -> &Registry {
         &self.inner.registry
     }
@@ -500,55 +556,184 @@ impl AppState {
         self.inner.oidc_verifier.as_ref()
     }
 
-    pub fn next_conn_id(&self) -> ConnId {
-        self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    /// Register a connection and return its ID for subscription admission.
+    pub fn open_connection(&self) -> ConnId {
+        self.open_connection_with_control(None)
     }
 
-    /// Register the per-connection control sender (connection-level
-    /// frames, typed closes, keep-open `overflow` errors).
-    pub fn register_control(&self, conn_id: ConnId, tx: OutboundTx) {
-        self.inner.control.insert(conn_id, tx);
+    pub(crate) fn open_connection_with_control(&self, control: Option<ControlTx>) -> ConnId {
+        let conn_id = self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.connections.insert(
+            conn_id,
+            Connection {
+                control,
+                ..Connection::default()
+            },
+        );
+        conn_id
     }
 
-    /// The control sender for a connection, if it is still registered.
-    pub fn control_sender(&self, conn_id: ConnId) -> Option<OutboundTx> {
-        self.inner.control.get(&conn_id).map(|e| e.clone())
+    #[cfg(test)]
+    fn control_sender(&self, conn_id: ConnId) -> Option<ControlTx> {
+        self.inner.connections.get(&conn_id)?.control.clone()
     }
 
-    /// Register (or replace) the per-subscription event sender. Replace
-    /// is used on a SIGHUP `queue_depth` change to swap in a
-    /// freshly-sized channel; the old sender is dropped, which the
-    /// writer observes and evicts.
-    pub fn register_sub_sender(&self, conn_id: ConnId, sub_id: &str, tx: OutboundTx, cap: usize) {
-        self.inner
-            .sub_senders
-            .insert((conn_id, sub_id.to_string()), (tx, cap));
-    }
-
-    /// The per-subscription sender and the depth it was built with
-    /// (`0` ⇒ unbounded), if the subscription is still live.
+    /// Look up a live subscription's event sender and configured queue depth.
     pub fn sub_sender(&self, conn_id: ConnId, sub_id: &str) -> Option<(OutboundTx, usize)> {
-        self.inner
-            .sub_senders
-            .get(&(conn_id, sub_id.to_string()))
-            .map(|e| e.clone())
+        let connection = self.inner.connections.get(&conn_id)?;
+        let sub = connection.subscriptions.get(sub_id)?;
+        Some((sub.tx.clone(), sub.cap))
     }
 
-    /// Drop a subscription's sender (unsubscribe / revoke / overflow).
-    /// Dropping it ends the receiver, so the writer evicts that
-    /// subscription from its `StreamMap` on the next poll.
+    /// Register a binding on an open connection and return its event receiver.
+    /// Refuses IDs already in use on the connection and enforces its
+    /// subscription limit before allocating a queue.
+    pub fn subscribe(
+        &self,
+        stream: &str,
+        binding: Binding,
+        cap: usize,
+    ) -> Result<OutboundRx, SubscribeError> {
+        let conn_id = binding.conn_id;
+        let id = binding.sub_id.clone();
+        self.inner.registry.subscribe_if(stream, binding, || {
+            // Different streams can hold different registry locks, so check
+            // teardown, subscription IDs, and the limit under the connection guard.
+            let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
+                return Err(SubscribeError::ConnectionClosed);
+            };
+            if connection.closing {
+                return Err(SubscribeError::ConnectionClosed);
+            }
+            let subs = &mut connection.subscriptions;
+            let at_limit = subs.len() >= self.config().max_subscriptions;
+            let Entry::Vacant(slot) = subs.entry(id) else {
+                return Err(SubscribeError::DuplicateId);
+            };
+            if at_limit {
+                return Err(SubscribeError::LimitReached);
+            }
+            let (tx, rx) = event_channel(cap);
+            slot.insert(Subscription {
+                tx,
+                cap,
+                stream: stream.to_owned(),
+            });
+            self.metrics().subscriptions_active.inc();
+            Ok(rx)
+        })
+    }
+
+    pub(crate) fn matching_subscriptions(
+        &self,
+        stream: &str,
+        key: Option<&str>,
+    ) -> Vec<MatchedSubscription> {
+        self.inner
+            .registry
+            .map_matches(stream, key, |binding| MatchedSubscription {
+                conn_id: binding.conn_id,
+                id: binding.sub_id.clone(),
+                sender: self.sub_sender(binding.conn_id, &binding.sub_id),
+            })
+    }
+
+    fn subscription_stream(&self, conn_id: ConnId, sub_id: &str) -> Option<String> {
+        let connection = self.inner.connections.get(&conn_id)?;
+        Some(connection.subscriptions.get(sub_id)?.stream.clone())
+    }
+
+    pub(crate) fn live_subscriptions(&self, conn_id: ConnId) -> Vec<(String, String, usize)> {
+        let Some(connection) = self.inner.connections.get(&conn_id) else {
+            return Vec::new();
+        };
+        connection
+            .subscriptions
+            .iter()
+            .map(|(id, sub)| (id.clone(), sub.stream.clone(), sub.cap))
+            .collect()
+    }
+
+    pub(crate) fn resize_subscription(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        cap: usize,
+    ) -> Option<OutboundRx> {
+        let mut connection = self.inner.connections.get_mut(&conn_id)?;
+        if connection.closing {
+            return None;
+        }
+        let sub = connection.subscriptions.get_mut(sub_id)?;
+        let (tx, rx) = event_channel(cap);
+        sub.tx.retire();
+        sub.tx = tx;
+        sub.cap = cap;
+        Some(rx)
+    }
+
+    /// Drop a subscription and release its registry binding and active count.
     pub fn remove_sub_sender(&self, conn_id: ConnId, sub_id: &str) {
-        self.inner
-            .sub_senders
-            .remove(&(conn_id, sub_id.to_string()));
+        if let Some(stream) = self.subscription_stream(conn_id, sub_id) {
+            self.discard_subscription(conn_id, sub_id, &stream, None, None);
+        }
     }
 
-    /// Tear the connection down: drop its control sender and every
-    /// per-subscription sender. With all senders gone, the writer's
-    /// control channel and `StreamMap` all close and it exits.
+    /// Retire the channel observed by a dispatch. A subscription may
+    /// have already been replaced before the dispatch reaches this step.
+    pub(crate) fn discard_subscription(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        stream: &str,
+        sender: Option<&OutboundTx>,
+        reply: Option<Outbound>,
+    ) -> bool {
+        self.inner
+            .registry
+            .unsubscribe_if(stream, conn_id, sub_id, || {
+                let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
+                    return false;
+                };
+                let Some(current) = connection.subscriptions.get(sub_id) else {
+                    return false;
+                };
+                if sender.is_some_and(|sender| !current.tx.same_channel(sender))
+                    || current.stream != stream
+                {
+                    return false;
+                }
+                let removed = connection
+                    .subscriptions
+                    .remove(sub_id)
+                    .expect("subscription checked under the same guard");
+                // Keep the overflow reply ordered before a new binding with this ID.
+                if let (Some(reply), Some(control)) = (reply, &connection.control) {
+                    let _ = control.try_send(reply);
+                }
+                removed.tx.retire();
+                self.metrics().subscriptions_active.dec();
+                true
+            })
+    }
+
+    /// Drop a connection's control sender and all of its subscription senders.
     pub fn remove_connection(&self, conn_id: ConnId) {
-        self.inner.control.remove(&conn_id);
-        self.inner.sub_senders.retain(|(c, _), _| *c != conn_id);
+        {
+            let Some(mut connection) = self.inner.connections.get_mut(&conn_id) else {
+                return;
+            };
+            if connection.closing {
+                return;
+            }
+            connection.closing = true;
+            connection.control = None;
+        }
+        // Release the connection guard before taking any registry lock.
+        for (id, stream, _) in self.live_subscriptions(conn_id) {
+            self.discard_subscription(conn_id, &id, &stream, None, None);
+        }
+        self.inner.connections.remove(&conn_id);
     }
 }
 
@@ -569,23 +754,31 @@ pub type Server = axum::serve::Serve<
 /// shutdown hook. The interest route is mounted only for loopback binds,
 /// and the resulting server owns the listener used for that check.
 pub fn build_server(listener: TcpListener, state: AppState) -> std::io::Result<Server> {
-    let mut app = routes();
+    let mut app = build_app(state.clone());
     if listener.local_addr()?.ip().to_canonical().is_loopback() {
-        app = app.route("/internal/interest", post(http::relay_interest));
+        app = app.route(
+            "/internal/interest",
+            post(http::relay_interest).with_state(state),
+        );
     }
     Ok(axum::serve(
         listener,
-        app.with_state(state).into_make_service_with_connect_info(),
+        app.into_make_service_with_connect_info(),
     ))
 }
 
-/// HTTP routes suitable for an arbitrary listener. Use [`build_server`] for a
-/// loopback backend behind a same-host peer TLS terminator.
+/// Build the application router, including the WebSocket upgrade at `/stream`.
+/// To embed this server in another Axum application, merge this router into it.
+/// The router also handles `GET` on `/health`, `/ready`, `/metrics`, and
+/// `/events/:stream`, and `POST` on `/events`, `/events/batch`, and
+/// `/internal/relay`. Axum panics when merged routes overlap, so remove or move
+/// the host's own handlers for these routes and `GET /stream` before merging.
+/// Use [`build_server`] for a loopback backend behind a same-host peer TLS terminator.
+///
+/// ```compile_fail
+/// use wss_mux::server::ws::ws_route;
+/// ```
 pub fn build_app(state: AppState) -> Router {
-    routes().with_state(state)
-}
-
-fn routes() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -594,7 +787,8 @@ fn routes() -> Router<AppState> {
         .route("/events/batch", post(http::push_batch))
         .route("/events/:stream", get(http::sse_read))
         .route("/internal/relay", post(http::relay_receive))
-        .route("/stream", get(ws::ws_handler))
+        .route("/stream", get(ws::ws_route))
+        .with_state(state)
 }
 
 async fn health() -> &'static str {
@@ -638,25 +832,184 @@ mod tests {
 
     #[test]
     fn sub_senders_and_control_register_and_remove() {
-        use crate::connection::outbound_channel;
+        use crate::connection::control_channel;
         let state = AppState::new(cfg());
-        let (ctl, _ctl_rx) = outbound_channel(0);
-        state.register_control(1, ctl);
-        assert!(state.control_sender(1).is_some());
+        let (ctl, _ctl_rx) = control_channel(0, None);
+        let conn_id = state.open_connection_with_control(Some(ctl));
+        assert!(state.control_sender(conn_id).is_some());
 
-        let (tx, _rx) = outbound_channel(8);
-        state.register_sub_sender(1, "s1", tx, 8);
-        assert!(matches!(state.sub_sender(1, "s1"), Some((_, 8))));
+        let subscribe = |id: &str, cap| {
+            state
+                .subscribe(
+                    "events",
+                    Binding {
+                        conn_id,
+                        sub_id: id.into(),
+                        key: None,
+                    },
+                    cap,
+                )
+                .unwrap()
+        };
+        let _rx = subscribe("s1", 8);
+        assert!(matches!(state.sub_sender(conn_id, "s1"), Some((_, 8))));
 
-        state.remove_sub_sender(1, "s1");
-        assert!(state.sub_sender(1, "s1").is_none());
+        state.remove_sub_sender(conn_id, "s1");
+        assert!(state.sub_sender(conn_id, "s1").is_none());
 
         // Connection teardown drops control + any remaining sub senders.
-        let (tx2, _rx2) = outbound_channel(0);
-        state.register_sub_sender(1, "s2", tx2, 0);
-        state.remove_connection(1);
-        assert!(state.control_sender(1).is_none());
-        assert!(state.sub_sender(1, "s2").is_none());
+        let _rx2 = subscribe("s2", 0);
+        state.remove_connection(conn_id);
+        assert!(state.control_sender(conn_id).is_none());
+        assert!(state.sub_sender(conn_id, "s2").is_none());
+    }
+
+    #[test]
+    fn connection_teardown_refuses_a_concurrent_subscription() {
+        let state = AppState::new(cfg());
+        let (control, _replies) = crate::connection::control_channel(1, None);
+        let conn_id = state.open_connection_with_control(Some(control));
+        let subscribe = |stream: &str| {
+            state.subscribe(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id: stream.into(),
+                    key: None,
+                },
+                1,
+            )
+        };
+        let _existing = subscribe("existing").unwrap();
+
+        std::thread::scope(|scope| {
+            // Keep the existing binding locked until teardown has started.
+            state.registry().map_matches("existing", None, |_| {
+                // The late subscription must use a different registry shard.
+                let late = (0..256)
+                    .map(|n| format!("late-{n}"))
+                    .find(|stream| state.registry().can_lock_stream_for_write(stream))
+                    .expect("another registry shard is available");
+                scope.spawn(|| state.remove_connection(conn_id));
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while state.control_sender(conn_id).is_some() {
+                    assert!(Instant::now() < deadline, "teardown did not start");
+                    std::thread::yield_now();
+                }
+                assert!(state.inner.connections.get(&conn_id).unwrap().closing);
+                assert!(matches!(
+                    subscribe(&late),
+                    Err(SubscribeError::ConnectionClosed)
+                ));
+                assert_eq!(state.registry().binding_count(&late), 0);
+            });
+        });
+        assert_eq!(state.registry().binding_count("existing"), 0);
+        assert_eq!(state.metrics().subscriptions_active.get(), 0);
+        assert!(matches!(
+            subscribe("after-close"),
+            Err(SubscribeError::ConnectionClosed)
+        ));
+    }
+
+    #[test]
+    fn concurrent_callers_cannot_share_a_subscription_id() {
+        use crate::dispatcher::{dispatch, EventOrigin};
+
+        let state = AppState::new(cfg());
+        for _ in 0..100 {
+            let conn_id = state.open_connection();
+            for streams in [["first", "second"], ["first", "first"]] {
+                let start = std::sync::Barrier::new(2);
+                let subscribe = |stream| {
+                    start.wait();
+                    let binding = Binding {
+                        conn_id,
+                        sub_id: "s".into(),
+                        key: None,
+                    };
+                    state.subscribe(stream, binding, 8).map(|rx| (stream, rx))
+                };
+                let mut registered: Vec<(&str, OutboundRx)> = std::thread::scope(|scope| {
+                    streams
+                        .map(|stream| scope.spawn(move || subscribe(stream)))
+                        .into_iter()
+                        .filter_map(|caller| caller.join().unwrap().ok())
+                        .collect()
+                });
+                assert_eq!(registered.len(), 1, "both callers registered the same ID");
+                assert_eq!(state.metrics().subscriptions_active.get(), 1);
+
+                for stream in ["first", "second"] {
+                    dispatch(
+                        &state,
+                        EventEnvelope {
+                            stream: stream.into(),
+                            key: None,
+                            payload: serde_json::Value::Null,
+                        },
+                        EventOrigin::Producer,
+                    );
+                }
+                let (stream, mut rx) = registered.pop().unwrap();
+                assert_eq!(rx.try_recv().unwrap().envelope().stream, stream);
+                assert!(rx.try_recv().is_err(), "expected one event from {stream}");
+
+                state.remove_sub_sender(conn_id, "s");
+                assert_eq!(state.registry().binding_count("first"), 0);
+                assert_eq!(state.registry().binding_count("second"), 0);
+                assert_eq!(state.metrics().subscriptions_active.get(), 0);
+            }
+            state.remove_connection(conn_id);
+        }
+    }
+
+    #[test]
+    fn concurrent_callers_cannot_exceed_the_subscription_limit() {
+        let mut config = cfg();
+        config.max_subscriptions = 2;
+        let state = AppState::new(config);
+        let conn_id = state.open_connection();
+        let subscribe = |stream: &str| {
+            state.subscribe(
+                stream,
+                Binding {
+                    conn_id,
+                    sub_id: stream.into(),
+                    key: None,
+                },
+                8,
+            )
+        };
+        let _existing = subscribe("existing").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let start = &start;
+            let subscribe = &subscribe;
+            ["first", "second"]
+                .map(|stream| {
+                    scope.spawn(move || {
+                        start.wait();
+                        subscribe(stream)
+                    })
+                })
+                .map(|caller| caller.join().unwrap())
+        });
+        assert_eq!(results.iter().flatten().count(), 1);
+        assert!(results
+            .iter()
+            .any(|result| matches!(result, Err(SubscribeError::LimitReached))));
+        assert_eq!(state.metrics().subscriptions_active.get(), 2);
+        assert_eq!(
+            state.registry().binding_count("first") + state.registry().binding_count("second"),
+            1
+        );
+        assert!(matches!(
+            subscribe("existing"),
+            Err(SubscribeError::DuplicateId)
+        ));
+        state.remove_sub_sender(conn_id, "existing");
+        assert!(subscribe("replacement").is_ok());
     }
 
     #[test]

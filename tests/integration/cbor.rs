@@ -92,6 +92,13 @@ async fn cbor_unknown_frame_type_is_distinguished_from_bad_frame() {
     let addr = spawn_server(state).await;
 
     let mut ws = connect_ws_cbor(addr).await;
+    send_frame_cbor(
+        &mut ws,
+        &ClientFrame::Auth {
+            token: sign_token(&["role:member"]),
+        },
+    )
+    .await;
     // Valid CBOR map with an unrecognized `type` → unknown_frame_type,
     // not bad_frame (the two-stage parse must survive the binary path).
     let mut buf = Vec::new();

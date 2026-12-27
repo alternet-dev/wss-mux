@@ -3,7 +3,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use wss_mux::registry::Registry;
+use wss_mux::registry::Binding;
+use wss_mux::server::AppState;
 
 #[path = "common/mod.rs"]
 #[allow(dead_code)]
@@ -14,12 +15,14 @@ fn bench_matches(c: &mut Criterion) {
     for n in [1usize, 10, 100, 1000, 10_000] {
         // Unkeyed subscriptions, unkeyed event — every binding matches.
         group.bench_with_input(BenchmarkId::new("unkeyed", n), &n, |b, &n| {
-            let registry = common::registry_with_subs("bench_stream", n, false);
+            let (state, _receivers) = common::state_with_subs("bench_stream", n, 1, false);
+            let registry = state.registry();
             b.iter(|| registry.matches(black_box("bench_stream"), black_box(None)));
         });
         // Keyed subscriptions, keyed event — the linear key-filter scan.
         group.bench_with_input(BenchmarkId::new("keyed", n), &n, |b, &n| {
-            let registry = common::registry_with_subs("bench_stream", n, true);
+            let (state, _receivers) = common::state_with_subs("bench_stream", n, 1, true);
+            let registry = state.registry();
             b.iter(|| registry.matches(black_box("bench_stream"), black_box(Some("key-0"))));
         });
     }
@@ -27,13 +30,20 @@ fn bench_matches(c: &mut Criterion) {
 }
 
 fn bench_subscribe_unsubscribe(c: &mut Criterion) {
-    // A subscribe+unsubscribe pair leaves the stream's binding vec
-    // empty, so a persistent registry never grows across iterations.
-    let registry = Registry::new();
-    c.bench_function("registry_subscribe_unsubscribe", |b| {
+    let state = AppState::new(common::bench_config(1));
+    let conn_id = state.open_connection();
+    c.bench_function("subscription_churn", |b| {
         b.iter(|| {
-            registry.subscribe(black_box("bench_stream"), 1, "s1".to_string(), None);
-            registry.unsubscribe(black_box("bench_stream"), 1, "s1");
+            let _receiver = state.subscribe(
+                black_box("bench_stream"),
+                Binding {
+                    conn_id,
+                    sub_id: "s1".into(),
+                    key: None,
+                },
+                1,
+            );
+            state.remove_sub_sender(conn_id, "s1");
         });
     });
 }

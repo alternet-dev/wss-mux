@@ -17,6 +17,12 @@ pub const DEFAULT_ENVELOPE_KEY_PATH: &str = "key";
 pub const DEFAULT_ENVELOPE_PAYLOAD_PATH: &str = "payload";
 pub const DEFAULT_INBOUND_RATE: u32 = 50;
 pub const DEFAULT_INBOUND_BURST: u32 = 100;
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
+pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_PING_INTERVAL_SECS: u64 = 30;
+pub(crate) const WS_REPLY_HEADROOM: usize = 64;
 /// Per-source WS publish rate (frames/sec/source). `0` disables the
 /// per-source limit entirely (no `PerSourceRateLimiter` is constructed,
 /// no eviction task is spawned, byte-identical to behaviour pre-feature).
@@ -129,6 +135,17 @@ pub struct Config {
     /// Token-bucket capacity — the largest instantaneous burst allowed
     /// before the steady rate applies.
     pub inbound_burst: u32,
+    /// Maximum size of an inbound WebSocket frame or reassembled message.
+    pub max_frame_bytes: usize,
+    /// Maximum active subscriptions on one WebSocket connection.
+    pub max_subscriptions: usize,
+    /// Time to authenticate after upgrade. Zero disables the deadline.
+    pub auth_timeout: Duration,
+    /// Deadline for WebSocket writes. Zero disables the deadline.
+    /// When the reply queue is full, the `1008` close gets one immediate attempt.
+    pub write_timeout: Duration,
+    /// WebSocket Ping cadence. Zero disables Pings and idle detection.
+    pub ping_interval: Duration,
     /// Per-source WS publish rate limit (frames/sec/source). `0`
     /// disables the per-source publish limit entirely. Source is the
     /// connection's JWT `sub` claim — with a `conn:<id>` fallback when
@@ -268,6 +285,11 @@ pub enum ConfigError {
         #[source]
         source: ParseIntError,
     },
+    #[error("invalid {var}: {reason}")]
+    InvalidWebSocketLimit {
+        var: &'static str,
+        reason: &'static str,
+    },
     #[error(
         "WSS_MUX_PUSH_BURST must be greater than zero when \
          WSS_MUX_PUSH_RATE is enabled"
@@ -325,6 +347,11 @@ impl Config {
             envelope_payload_path: DEFAULT_ENVELOPE_PAYLOAD_PATH.to_string(),
             inbound_rate_per_sec: DEFAULT_INBOUND_RATE,
             inbound_burst: DEFAULT_INBOUND_BURST,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+            auth_timeout: Duration::from_secs(DEFAULT_AUTH_TIMEOUT_SECS),
+            write_timeout: Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS),
+            ping_interval: Duration::from_secs(DEFAULT_PING_INTERVAL_SECS),
             ws_publish_rate_per_sec: DEFAULT_WS_PUBLISH_RATE,
             ws_publish_burst: 0,
             ws_publish_require_sub: DEFAULT_WS_PUBLISH_REQUIRE_SUB,
@@ -358,6 +385,41 @@ impl Config {
 
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_getter(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn validate_websocket_limits(&self) -> Result<(), ConfigError> {
+        if self.max_frame_bytes == 0 {
+            return Err(ConfigError::InvalidWebSocketLimit {
+                var: "WSS_MUX_MAX_FRAME_BYTES",
+                reason: "must be greater than zero",
+            });
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS - WS_REPLY_HEADROOM)
+            .contains(&self.max_subscriptions)
+        {
+            return Err(ConfigError::InvalidWebSocketLimit {
+                var: "WSS_MUX_MAX_SUBSCRIPTIONS",
+                reason: "must be positive and leave room for the reply queue",
+            });
+        }
+        let now = std::time::Instant::now();
+        for (var, duration, intervals) in [
+            ("WSS_MUX_AUTH_TIMEOUT_SECS", self.auth_timeout, 1),
+            ("WSS_MUX_WRITE_TIMEOUT_SECS", self.write_timeout, 1),
+            ("WSS_MUX_PING_INTERVAL_SECS", self.ping_interval, 2),
+        ] {
+            if duration
+                .checked_mul(intervals)
+                .and_then(|duration| now.checked_add(duration))
+                .is_none()
+            {
+                return Err(ConfigError::InvalidWebSocketLimit {
+                    var,
+                    reason: "duration is too large",
+                });
+            }
+        }
+        Ok(())
     }
 
     fn from_getter<F>(get: F) -> Result<Self, ConfigError>
@@ -604,6 +666,20 @@ impl Config {
             envelope_payload_path,
             inbound_rate_per_sec,
             inbound_burst,
+            max_frame_bytes: parse_usize("WSS_MUX_MAX_FRAME_BYTES", DEFAULT_MAX_FRAME_BYTES)?,
+            max_subscriptions: parse_usize("WSS_MUX_MAX_SUBSCRIPTIONS", DEFAULT_MAX_SUBSCRIPTIONS)?,
+            auth_timeout: Duration::from_secs(parse_u64(
+                "WSS_MUX_AUTH_TIMEOUT_SECS",
+                DEFAULT_AUTH_TIMEOUT_SECS,
+            )?),
+            write_timeout: Duration::from_secs(parse_u64(
+                "WSS_MUX_WRITE_TIMEOUT_SECS",
+                DEFAULT_WRITE_TIMEOUT_SECS,
+            )?),
+            ping_interval: Duration::from_secs(parse_u64(
+                "WSS_MUX_PING_INTERVAL_SECS",
+                DEFAULT_PING_INTERVAL_SECS,
+            )?),
             ws_publish_rate_per_sec,
             ws_publish_burst,
             ws_publish_require_sub,
@@ -617,6 +693,7 @@ impl Config {
             relay_queue_depth,
             peers,
         };
+        config.validate_websocket_limits()?;
         config.normalize_peer_interest_token()?;
         Ok(config)
     }
@@ -705,6 +782,24 @@ mod tests {
         assert_eq!(cfg.envelope_stream_path, "meta.topic");
         assert_eq!(cfg.envelope_key_path, "meta.room");
         assert_eq!(cfg.envelope_payload_path, "data");
+    }
+
+    #[test]
+    fn invalid_websocket_limits_name_the_setting() {
+        for (var, value) in [
+            ("WSS_MUX_MAX_FRAME_BYTES", "0"),
+            ("WSS_MUX_MAX_FRAME_BYTES", "invalid"),
+            ("WSS_MUX_MAX_SUBSCRIPTIONS", "0"),
+            ("WSS_MUX_MAX_SUBSCRIPTIONS", &usize::MAX.to_string()),
+            ("WSS_MUX_AUTH_TIMEOUT_SECS", "-1"),
+            ("WSS_MUX_WRITE_TIMEOUT_SECS", "invalid"),
+            ("WSS_MUX_PING_INTERVAL_SECS", "-1"),
+        ] {
+            let mut pairs = minimal();
+            pairs.push((var, value));
+            let err = Config::from_getter(env(&pairs)).expect_err(var);
+            assert!(err.to_string().contains(var), "{err}");
+        }
     }
 
     #[test]

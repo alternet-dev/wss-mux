@@ -9,6 +9,14 @@ For choosing between broadcast, concentrated, and keyed subscriber
 topologies before deploying a fleet, read
 [Deployment patterns](deployment-patterns.md).
 
+## WebSocket idle timeouts
+
+Set load balancer and reverse proxy idle timeouts above
+`WSS_MUX_PING_INTERVAL_SECS` (30 seconds by default) so server Pings
+can keep idle WebSockets open. Clients must respond with Pong or send
+other traffic within two intervals. A value of `0` disables server
+Pings and the server's idle timeout.
+
 ## Single vs. multi-instance
 
 One instance is the simple case and the right default. Each instance

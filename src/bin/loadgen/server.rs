@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
@@ -178,6 +179,8 @@ async fn start_fleet(count: usize, signing_key: &str, push_token: &str) -> Resul
         );
         config.inbound_rate_per_sec = 0;
         config.inbound_burst = 0;
+        config.ping_interval = Duration::ZERO;
+        config.write_timeout = Duration::ZERO;
 
         let state = AppState::try_new(config).context("build in-process AppState")?;
         state.set_manifest(manifest.clone());
@@ -251,6 +254,8 @@ pub async fn start_profiled(
     );
     config.inbound_rate_per_sec = profile.rate_limit.0;
     config.inbound_burst = profile.rate_limit.1;
+    config.ping_interval = Duration::ZERO;
+    config.write_timeout = Duration::ZERO;
     config.relay_coalesce_ms = profile.coalesce_ms;
     config.relay_queue_depth = profile.relay_queue_depth.max(1);
 

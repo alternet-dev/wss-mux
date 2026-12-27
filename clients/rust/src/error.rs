@@ -6,10 +6,10 @@ use thiserror::Error;
 /// Top-level error type for the SDK.
 #[derive(Debug, Error)]
 pub enum WssMuxError {
-    /// The server sent an `error` frame. Includes the documented
-    /// code/message and, when applicable, the subscription or publish
-    /// `id` the error pertains to.
-    #[error("server error: {code:?} {message}")]
+    /// The server sent an `error` frame or a local subscription buffer
+    /// overflowed. Includes a code, message, and any associated
+    /// subscription or publish ID.
+    #[error("{} error: {code:?} {message}", if *code == ErrorCode::Overflow { "protocol" } else { "server" })]
     Protocol {
         code: ErrorCode,
         message: String,
