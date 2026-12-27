@@ -17,9 +17,11 @@ starts one workflow run, which:
 
 A hand-pushed tag does not start the trunk release workflow. This trigger
 applies to the workflow revision on `trunk`. Repository-wide enforcement
-across historical workflow revisions requires a tag creation rule outside
-the workflow. The tag, the npm package version, the crate version, and the
-image tag all come from the planned version.
+across historical workflow revisions requires an active `v*` tag ruleset with
+**Restrict creations** and **Restrict updates**. The repository administrator
+needs to confirm that the built-in workflow token can be the sole bypass.
+The tag, the npm package version, the crate version, and the image tag all
+come from the planned version.
 
 The run publishes Linux tarballs, their SHA-256 checksums, the npm package, the
 crate, and multi-architecture container images. The npm package uses the
@@ -39,12 +41,15 @@ publishing anything, and it fails when the three versions differ.
 ## Retry a failed release
 
 Re-run the failed run from the Actions tab instead of pushing another commit.
-The workflow annotates the tag with the original run ID so that the same run
-can resume publishing from that commit. The GitHub release step uploads only
-missing assets and fails if a published asset differs from the new build. The
-image manifest job skips an identical version tag and fails if the published
-version manifest differs. It updates `latest` only for the newest stable
-release when `latest` still needs the planned manifest.
+Before pushing the tag, the tag job stores a GitHub Actions artifact that names
+the exact tag object. A retry can resume publishing while that artifact exists
+in the original run and the tag still points to its commit. The artifact
+requests 30 days of retention, subject to the repository's retention limit.
+The GitHub release step uploads only missing assets and fails if a published
+asset differs from the new build. The image manifest job skips an identical
+version tag and fails if the published version manifest differs. It updates
+`latest` only for the newest stable release when `latest` still needs the
+planned manifest.
 
 If trunk moved past the version commit before the plan job ran, the run fails
 because that commit is not the tip. Change a version file on the current tip

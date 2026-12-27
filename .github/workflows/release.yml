@@ -44,7 +44,7 @@ jobs:
         name: Plan release
         run: bash scripts/release/plan-release.sh
 
-  # Recheck the plan under the version lock and record the run on the tag.
+  # Record the exact tag object in this run before pushing it under the lock.
 
   tag:
     name: tag
@@ -63,6 +63,21 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+
+      - id: prepare
+        name: Prepare release tag
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: bash scripts/release/plan-release.sh --prepare-tag "$TAG"
+
+      - name: Record prepared tag
+        if: steps.prepare.outputs.record_name != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.prepare.outputs.record_name }}
+          path: ${{ runner.temp }}/release-tag-record
+          retention-days: 30
+          if-no-files-found: error
 
       - id: tag
         name: Create release tag
