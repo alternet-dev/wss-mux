@@ -1,23 +1,14 @@
-require "fileutils"
-require "json"
-require "open3"
-require "tmpdir"
-require "yaml"
+require_relative "test-support"
 
-ROOT = File.expand_path("../..", __dir__)
-JOBS = YAML.load_file(File.join(ROOT, ".github/workflows/release.yml")).fetch("jobs")
-GIT = {"GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1"}
-
-def run(command, directory, env = {})
-  output, status = Open3.capture2e(env, *command, chdir: directory)
-  [status.success?, output]
-end
-
-def git(directory, *args)
-  success, output = run(["git", "-c", "user.name=Fixture", "-c",
-                         "user.email=fixture@example.invalid", *args], directory, GIT)
-  raise output unless success
-end
+WORKFLOW_PATH = File.join(ROOT, ".github/workflows/release.yml")
+WORKFLOW_TEXT = File.read(WORKFLOW_PATH)
+WORKFLOW = YAML.load_file(WORKFLOW_PATH)
+JOBS = WORKFLOW.fetch("jobs")
+RELEASE_CI = YAML.load_file(File.join(ROOT, ".github/workflows/release-ci.yml")).fetch("jobs")
+PLAN_TAG = "${{ needs.plan.outputs.tag }}".freeze
+RELEASE_GUARD = "needs.plan.outputs.release == 'true'".freeze
+PUBLISH_JOBS = %w[build build-binaries npm-publish cargo-publish].freeze
+VERSION_FILES = %w[Cargo.toml clients/rust/Cargo.toml clients/typescript/package.json].freeze
 
 def step(job, name)
   JOBS.fetch(job).fetch("steps").find { |item| item["name"] == name } ||
@@ -28,21 +19,12 @@ def script(job, name, directory, env = {})
   run(["bash", "-c", step(job, name).fetch("run")], directory, env)
 end
 
-def expect(condition, message)
-  raise message unless condition
+def needs(job)
+  Array(JOBS.fetch(job)["needs"])
 end
 
-def check(name)
-  yield
-  puts "PASS: #{name}"
-rescue RuntimeError, KeyError => error
-  warn "FAIL: #{name} (#{error.message})"
-  @failed = true
-end
-
-def needs_validation?(job)
-  dependencies = Array(JOBS.fetch(job)["needs"])
-  dependencies.include?("validate-release") || dependencies.any? { |dependency| needs_validation?(dependency) }
+def depends_on?(job, target)
+  needs(job).include?(target) || needs(job).any? { |dependency| depends_on?(dependency, target) }
 end
 
 def mock(bin, name, body)
@@ -51,8 +33,153 @@ def mock(bin, name, body)
   File.chmod(0o755, path)
 end
 
-FileUtils.mkdir_p(File.join(ROOT, "target"))
-Dir.mktmpdir("release-workflow.", File.join(ROOT, "target")) do |tmp|
+check("run on pushes to trunk that change a version file") do
+  trigger = WORKFLOW["on"] || WORKFLOW[true]
+  expect(trigger.is_a?(Hash) && (trigger.keys - %w[push workflow_dispatch]).empty?, "unexpected triggers: #{trigger.inspect}")
+  push = trigger.fetch("push")
+  expect(!push.key?("tags") && !push.key?("tags-ignore"), "a tag must not start a release")
+  expect(push["branches"] == ["trunk"], "expected the push trigger to be limited to trunk")
+  expect(Array(push["paths"]).sort == VERSION_FILES, "expected paths to name the version files: #{push['paths'].inspect}")
+end
+
+check("keep the workflow file name and the npm trusted publisher job") do
+  expect(File.basename(WORKFLOW_PATH) == "release.yml" && File.file?(WORKFLOW_PATH), "release.yml is missing")
+  expect(JOBS.fetch("npm-publish").dig("permissions", "id-token") == "write", "npm publishing needs id-token: write")
+end
+
+check("no job reads the pushed ref for the version or tag") do
+  hits = WORKFLOW_TEXT.scan(/github\.ref\w*|GITHUB_REF\w*/).uniq
+  expect(hits.empty?, "found #{hits.join(', ')}")
+end
+
+check("plan runs first with read-only access and exposes the release decision") do
+  plan = JOBS.fetch("plan")
+  expect(JOBS.keys.first == "plan" && !plan.key?("needs"), "plan must be the first job and need nothing")
+  expect(plan["permissions"] == {"contents" => "read"}, "plan must only read contents")
+  expect(plan.fetch("outputs").keys.sort == %w[release tag version], "plan must expose version, tag and release")
+  expect(!JOBS.key?("validate-release"), "the ancestry job is replaced by the plan job")
+  expect(step("plan", "Plan release").fetch("run").include?("scripts/release/plan-release.sh"),
+         "plan must call the planning script")
+end
+
+check("tag creates the tag with the workflow token under a version lock") do
+  tag = JOBS.fetch("tag")
+  expect(needs("tag") == ["plan"] && tag["if"] == RELEASE_GUARD, "tag must wait for plan and a release decision")
+  expect(tag["permissions"] == {"contents" => "write"}, "tag needs contents: write")
+  concurrency = tag.fetch("concurrency")
+  expect(concurrency["group"].include?("needs.plan.outputs.version") && concurrency["cancel-in-progress"] != true,
+         "expected a lock keyed on the version that does not cancel a running tag job")
+  expect(step("tag", "Create release tag").dig("env", "TAG") == PLAN_TAG, "expected the tag from plan")
+  expect(!tag.to_s.match?(/secrets\.(?!GITHUB_TOKEN)|vars\.|create-github-app-token/),
+         "tagging must use the workflow token only")
+end
+
+check("every release job waits for the tag and a release decision") do
+  (JOBS.keys - %w[plan tag]).each do |job|
+    expect(depends_on?(job, "tag"), "#{job} can run before the tag exists")
+    expect(JOBS.fetch(job)["if"].to_s.include?(RELEASE_GUARD), "#{job} does not check the release decision")
+  end
+end
+
+check("publish jobs depend on tag and plan directly") do
+  PUBLISH_JOBS.each do |job|
+    expect((%w[plan tag] - needs(job)).empty?, "#{job} needs plan and tag, has #{needs(job).inspect}")
+  end
+end
+
+check("jobs list every job whose outputs they read") do
+  JOBS.each do |name, job|
+    read = job.to_s.scan(/needs\.([\w-]+)\./).flatten.uniq
+    expect((read - needs(name)).empty?, "#{name} reads #{(read - needs(name)).join(', ')} without needing it")
+  end
+end
+
+check("every release job reads the tag from plan") do
+  JOBS.each do |name, job|
+    values = ([job["env"]] + job.fetch("steps", []).map { |item| item["env"] }).compact
+    values.each do |env|
+      expect(!env.key?("REF_NAME") || env["REF_NAME"] == PLAN_TAG, "#{name} sets REF_NAME to #{env['REF_NAME']}")
+    end
+  end
+  expect(JOBS.fetch("homebrew-tap").dig("env", "REF_NAME") == PLAN_TAG, "homebrew-tap must use the planned tag")
+  expect(step("build-binaries", "Package tarball").dig("env", "REF_NAME") == PLAN_TAG, "tarballs must use the planned tag")
+  expect(step("github-release", "Create or update GitHub Release").dig("env", "REF_NAME") == PLAN_TAG,
+         "the GitHub release must use the planned tag")
+  expect(step("npm-publish", "Publish to npm (with provenance via OIDC)").dig("env", "REF_NAME") == PLAN_TAG,
+         "npm must compare package.json with the planned tag")
+  expect(step("cargo-publish", "Publish to crates.io").dig("env", "REF_NAME") == PLAN_TAG,
+         "cargo must compare Cargo.toml with the planned tag")
+end
+
+check("check out the released commit in every job") do
+  JOBS.each do |name, job|
+    job.fetch("steps").each do |item|
+      next unless item["uses"].to_s.start_with?("actions/checkout@") && !item.dig("with", "repository")
+
+      expect(item.dig("with", "ref") == "${{ github.sha }}", "#{name} does not check out github.sha")
+    end
+  end
+end
+
+check("tag the image with the planned tag") do
+  metadata = JOBS.fetch("manifest").fetch("steps").find { |item| item["id"] == "meta" }.fetch("with")
+  expect(metadata.fetch("tags").include?("type=raw,value=#{PLAN_TAG}"), "expected the image tag to come from plan")
+  expect(!metadata.fetch("tags").include?("type=ref"), "the image tag must not follow the pushed ref")
+end
+
+check("plan fails when the package and Cargo versions differ") do
+  with_fixture(package: "1.2.3", server: "1.2.4") do |fixture, tmp|
+    success, log, values = run_with_outputs(step("plan", "Plan release").fetch("run"), fixture.work, tmp)
+    expect(!success && values.empty?, "expected the plan step to fail: #{log}")
+    expect(log.include?("Cargo.toml: 1.2.4") && log.include?("clients/typescript/package.json: 1.2.3"),
+           "expected each source and value in: #{log}")
+  end
+end
+
+check("plan releases nothing when the tag already exists") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3")
+    fixture.commit("Trunk moved on")
+    git(fixture.work, "push", "-q", "origin", "trunk")
+    success, log, values = run_with_outputs(step("plan", "Plan release").fetch("run"), fixture.work, tmp)
+    expect(success, log)
+    expect(values == {"version" => "1.2.3", "tag" => "v1.2.3", "release" => "false"}, "unexpected outputs: #{values.inspect}")
+  end
+end
+
+check("tag step creates the tag, repeats safely and refuses another commit") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    run_step = step("tag", "Create release tag").fetch("run")
+    released = fixture.head
+    env = {"TAG" => "v1.2.3", "GITHUB_SHA" => released}
+    success, log, = run_with_outputs(run_step, fixture.work, tmp, env)
+    expect(success && fixture.remote_tag("v1.2.3") == released, "expected the tag at the release commit: #{log}")
+    success, log, = run_with_outputs(run_step, fixture.work, tmp, env)
+    expect(success && fixture.remote_tag("v1.2.3") == released, "expected a repeated tag step to be a no-op: #{log}")
+    other = fixture.commit("Another commit")
+    success, log, = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_SHA" => other))
+    expect(!success, "expected an existing tag on another commit to fail: #{log}")
+    expect(fixture.remote_tag("v1.2.3") == released, "the existing tag must not move")
+  end
+end
+
+check("release CI dry run reads contents and publishes nothing") do
+  job = RELEASE_CI.fetch("release-dry-run")
+  expect(job["permissions"] == {"contents" => "read"}, "the dry run must only read contents")
+  commands = job.fetch("steps").map { |item| item["run"].to_s }.join("\n")
+  expect(commands.include?("#{PLAN_SCRIPT} --dry-run"), "expected the dry run to call the planning script")
+  expect(!commands.match?(/git (push|tag)|docker|npm publish|cargo publish|gh (release|api)/), "the dry run must not publish")
+end
+
+check("release CI lints the workflows and runs every release test") do
+  commands = RELEASE_CI.values.flat_map { |job| job.fetch("steps").map { |item| item["run"].to_s } }.join("\n")
+  expect(commands.include?(".github/workflows/*.yml") && commands.include?("actionlint"), "expected actionlint on every workflow")
+  %w[test-release-workflow.rb test-plan-release.rb test-homebrew-tap.sh].each do |test|
+    expect(commands.include?("scripts/release/#{test}"), "release CI does not run #{test}")
+  end
+end
+
+Dir.mktmpdir("release-workflow.") do |tmp|
   source = File.join(tmp, "source")
   bin = File.join(tmp, "bin")
   assets = File.join(tmp, "assets")
@@ -69,23 +196,6 @@ Dir.mktmpdir("release-workflow.", File.join(ROOT, "target")) do |tmp|
   git(source, "tag", "v2.0.0-rc.1")
   git(source, "commit", "-qm", "Unmerged commit", "--allow-empty")
   git(source, "tag", "v9.0.0")
-
-  check("release jobs wait for trunk validation") do
-    JOBS.each_key do |job|
-      next if job == "validate-release"
-
-      expect(needs_validation?(job), "#{job} can run before validation")
-    end
-  end
-  {"v1.9.0" => true, "v1.10.0" => true, "v9.0.0" => false}.each do |tag, allowed|
-    check("trunk ancestry for #{tag}") do
-      git(source, "checkout", "-q", "--detach", tag)
-      success, log = script("validate-release", "Verify tag is on trunk", source,
-                            GIT.merge("REF_NAME" => tag))
-      expect(success == allowed, "expected the ancestry check to #{allowed ? 'accept' : 'reject'} the tag")
-      expect(allowed || log.include?("is not on trunk"), "missing ancestry error")
-    end
-  end
 
   mock(bin, "npm", <<~'SH')
     case "$1" in
