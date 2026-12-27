@@ -402,9 +402,10 @@ bash "$tmp/render.sh"
 cmp "$tmp/wss-mux.rb" tap/Formula/wss-mux.rb
 test "$(grep -c '^push$' "$tmp/pushes")" -eq 3
 
-BINARIES_DIR="$tmp" GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh"
+(cd source && BINARIES_DIR="$tmp" GITHUB_REPOSITORY=$REPO GITHUB_SHA=$source_commit bash "$tmp/release.sh")
 if ! grep -Fq 'Prebuilt archives are available for Linux.' "$tmp/release-notes"; then
   echo 'Expected the release notes to identify the prebuilt archives as Linux archives' >&2
   exit 1
 fi
 grep -Fq "https://github.com/$REPO/blob/$source_commit/docs/releasing.md#build-from-source-on-macos" "$tmp/release-notes"
+grep -Fxq 'Release source' "$tmp/release-notes"

@@ -318,13 +318,14 @@ Dir.mktmpdir("release-workflow.") do |tmp|
 
   check("package identical inputs as identical archives") do
     target = "aarch64-unknown-linux-gnu"
-    stage = File.join(source, "target", target, "release")
+    cargo_target = File.join(source, "cargo-build")
+    stage = File.join(cargo_target, target, "release")
     FileUtils.mkdir_p(stage)
     File.write(File.join(stage, "wss-mux"), "fixture binary")
     %w[LICENSE-MIT LICENSE-APACHE README.md].each do |file|
       FileUtils.cp(File.join(ROOT, file), source)
     end
-    env = GIT.merge("TARGET" => target, "REF_NAME" => "v1.10.0")
+    env = GIT.merge("TARGET" => target, "REF_NAME" => "v1.10.0", "CARGO_TARGET_DIR" => cargo_target)
     archive = File.join(source, "dist", "wss-mux-v1.10.0-#{target}.tar.gz")
     success, log = script("build-binaries", "Package tarball", source, env)
     expect(success, log)

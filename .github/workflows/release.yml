@@ -3,7 +3,7 @@ name: Release
 # A release is one run on trunk. A push that changes a version file plans the
 # release, creates the v<version> tag with the workflow token, then builds and
 # publishes from that commit. Tags pushed with the workflow token start no other
-# workflow, and a tag pushed by hand starts nothing here.
+# workflow. This revision of the workflow listens only for trunk pushes.
 on:
   push:
     branches: [trunk]
@@ -44,8 +44,7 @@ jobs:
         name: Plan release
         run: bash scripts/release/plan-release.sh
 
-  # Creates the tag on the planned commit. An existing tag on that commit is a
-  # no-op; an existing tag on another commit fails the push.
+  # Recheck the plan under the version lock and record the run on the tag.
 
   tag:
     name: tag
@@ -54,6 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      release: ${{ steps.tag.outputs.release }}
     concurrency:
       group: wss-mux-release-tag-${{ needs.plan.outputs.version }}
       cancel-in-progress: false
@@ -61,18 +62,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
 
-      - name: Create release tag
+      - id: tag
+        name: Create release tag
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-        run: git push origin "$GITHUB_SHA:refs/tags/$TAG"
+        run: bash scripts/release/plan-release.sh --create-tag "$TAG"
 
   # ---------- Docker images (existing) ----------
 
   build:
     name: build (${{ matrix.arch }})
     needs: [plan, tag]
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -122,6 +125,7 @@ jobs:
           path: /tmp/digests/*
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
 
   manifest:
     name: manifest
@@ -180,21 +184,41 @@ jobs:
         run: |
           set -euo pipefail
           tags="$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          shopt -s nullglob
+          sources=()
+          for digest in *; do
+            sources+=("$REGISTRY_IMAGE@sha256:$digest")
+          done
+          planned="$(docker buildx imagetools create --dry-run "${sources[@]}")"
+          inspect_error="$(mktemp "${TMPDIR:-/tmp}/release-manifest.XXXXXX")"
+          trap 'rm -f "$inspect_error"' EXIT
           args=()
           while IFS= read -r tag; do
+            if published="$(docker buildx imagetools inspect --raw "$tag" 2>"$inspect_error")"; then
+              if [[ "$published" == "$planned" ]]; then
+                echo "$tag already has the planned manifest."
+                continue
+              fi
+              if [[ "$tag" != "$REGISTRY_IMAGE:latest" ]]; then
+                echo "Published image manifest for $tag differs from the new build." >&2
+                exit 1
+              fi
+            elif ! grep -Fxq -- "ERROR: $tag: not found" "$inspect_error"; then
+              cat "$inspect_error" >&2
+              exit 1
+            fi
             args+=(-t "$tag")
           done <<< "$tags"
-          for digest in *; do
-            args+=("$REGISTRY_IMAGE@sha256:$digest")
-          done
-          docker buildx imagetools create "${args[@]}"
+          if (( ${#args[@]} )); then
+            docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          fi
 
   # ---------- Server binaries for GitHub Release + Homebrew ----------
 
   build-binaries:
     name: build-binary (${{ matrix.target }})
     needs: [plan, tag]
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -231,7 +255,7 @@ jobs:
           set -euo pipefail
           STAGE="wss-mux-${REF_NAME}-${TARGET}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${TARGET}/release/wss-mux" "dist/${STAGE}/"
+          cp "${CARGO_TARGET_DIR:-target}/${TARGET}/release/wss-mux" "dist/${STAGE}/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
           # Preserve archive bytes across retries when the build inputs match.
           commit_time="$(git show -s --format=%ct HEAD)"
@@ -250,6 +274,7 @@ jobs:
             dist/*.sha256
           retention-days: 7
           if-no-files-found: error
+          overwrite: true
 
   # ---------- GitHub Release with binary tarballs ----------
   #
@@ -309,10 +334,10 @@ jobs:
           flags=(--verify-tag)
           [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
           build_guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releasing.md#build-from-source-on-macos"
+          commit_notes="$(git show -s --format=%B "$GITHUB_SHA")"
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
-            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n' \
-            --notes-from-tag \
+            --notes "Prebuilt archives are available for Linux. On macOS, [build from the tagged source]($build_guide)."$'\n\n'"$commit_notes" \
             "${flags[@]}" \
             "${files[@]}"
 
@@ -321,7 +346,7 @@ jobs:
   npm-publish:
     name: npm-publish
     needs: [plan, tag]
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     runs-on: ubuntu-latest
     # OIDC for npm Trusted Publishing — the runner mints a short-lived
     # token that npm exchanges for publish capability via the trusted
@@ -395,7 +420,7 @@ jobs:
   cargo-publish:
     name: cargo-publish
     needs: [plan, tag]
-    if: needs.plan.outputs.release == 'true'
+    if: needs.plan.outputs.release == 'true' && needs.tag.outputs.release == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:

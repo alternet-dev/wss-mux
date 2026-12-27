@@ -10,14 +10,16 @@ starts one workflow run, which:
 
 1. Reads the version from each file. If they differ, the run fails and lists
    each file and value.
-2. Stops without releasing when the tag `v<version>` already exists on another
-   commit. Later trunk pushes for a released version do nothing.
+2. Stops without releasing when the tag `v<version>` already exists. Later
+   trunk pushes for a released version do nothing.
 3. Requires the commit to be the tip of `trunk`, creates the `v<version>` tag on
    it with the workflow token, and builds and publishes from that commit.
 
-Pushing a `v*` tag by hand does nothing. The tag, the npm package version, the
-crate version, and the image tag always match, because all of them come from
-the planned version.
+A hand-pushed tag does not start the trunk release workflow. This trigger
+applies to the workflow revision on `trunk`. Repository-wide enforcement
+across historical workflow revisions requires a tag creation rule outside
+the workflow. The tag, the npm package version, the crate version, and the
+image tag all come from the planned version.
 
 The run publishes Linux tarballs, their SHA-256 checksums, the npm package, the
 crate, and multi-architecture container images. The npm package uses the
@@ -37,10 +39,12 @@ publishing anything, and it fails when the three versions differ.
 ## Retry a failed release
 
 Re-run the failed run from the Actions tab instead of pushing another commit.
-The tag already exists on the released commit, so the re-run resumes
-publishing from that commit. Each publish step skips what is already
-published. The GitHub release step uploads only missing assets and fails if a
-published asset differs from the new build.
+The workflow annotates the tag with the original run ID so that the same run
+can resume publishing from that commit. The GitHub release step uploads only
+missing assets and fails if a published asset differs from the new build. The
+image manifest job skips an identical version tag and fails if the published
+version manifest differs. It updates `latest` only for the newest stable
+release when `latest` still needs the planned manifest.
 
 If trunk moved past the version commit before the plan job ran, the run fails
 because that commit is not the tip. Change a version file on the current tip
