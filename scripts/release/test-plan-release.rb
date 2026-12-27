@@ -100,11 +100,12 @@ end
 
 check("resume a tagged commit after trunk moved on") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
-    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    fixture.push_tag("v1.2.3", annotated: true, message: "Workflow release tag")
+    env = release_records(tmp, "42" => [tag_record(fixture.remote_tag("v1.2.3"))])
     fixture.commit("Trunk moved on")
     git(fixture.work, "push", "-q", "origin", "trunk")
     git(fixture.work, "reset", "-q", "--hard", "HEAD~1")
-    success, log, values = plan(fixture, tmp, env: RETRY_ENV)
+    success, log, values = plan(fixture, tmp, env: env.merge(RETRY_ENV))
     expect(success, log)
     expect_plan(values, "1.2.3", true)
   end
@@ -133,18 +134,41 @@ check("a preexisting lightweight tag on the trunk tip is a no-op") do
   end
 end
 
-check("resume only a retry of the run recorded on the tag") do
+check("resume only a retry with a live record for the exact tag in the same run") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
     fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    object = fixture.remote_tag("v1.2.3")
+    records = {"42" => [tag_record(object)]}
     [
-      [RETRY_ENV.merge("GITHUB_RUN_ATTEMPT" => "1"), false],
-      [RETRY_ENV.merge("GITHUB_RUN_ID" => "43"), false],
-      [RETRY_ENV, true]
-    ].each do |env, release|
-      success, log, values = plan(fixture, tmp, env: env)
+      [RETRY_ENV.merge("GITHUB_RUN_ATTEMPT" => "1"), records, false],
+      [RETRY_ENV.merge("GITHUB_RUN_ID" => "43"), records, false],
+      [RETRY_ENV, {"42" => [tag_record(object, expired: true)]}, false],
+      [RETRY_ENV, {"42" => [tag_record(fixture.head)]}, false],
+      [RETRY_ENV, records, true]
+    ].each do |env, stored, release|
+      success, log, values = plan(fixture, tmp, env: release_records(tmp, stored).merge(env))
       expect(success, log)
       expect_plan(values, "1.2.3", release)
     end
+  end
+end
+
+check("a matching tag annotation without a workflow record is a no-op on retry") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    success, log, values = plan(fixture, tmp, env: release_records(tmp).merge(RETRY_ENV))
+    expect(success, log)
+    expect_plan(values, "1.2.3", false)
+  end
+end
+
+check("fail closed when a workflow record cannot be read") do
+  with_fixture(package: "1.2.3") do |fixture, tmp|
+    fixture.push_tag("v1.2.3", annotated: true, message: "Release run: 42")
+    env = release_records(tmp).merge(RETRY_ENV)
+    mock(File.join(tmp, "bin"), "curl", "exit 1")
+    success, log, values = plan(fixture, tmp, env: env)
+    expect(!success && values.empty?, "expected the record lookup failure to stop planning: #{log}")
   end
 end
 

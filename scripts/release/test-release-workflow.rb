@@ -27,12 +27,6 @@ def depends_on?(job, target)
   needs(job).include?(target) || needs(job).any? { |dependency| depends_on?(dependency, target) }
 end
 
-def mock(bin, name, body)
-  path = File.join(bin, name)
-  File.write(path, "#!/usr/bin/env bash\nset -euo pipefail\n#{body}")
-  File.chmod(0o755, path)
-end
-
 check("run on pushes to trunk that change a version file") do
   trigger = WORKFLOW["on"] || WORKFLOW[true]
   expect(trigger.is_a?(Hash) && (trigger.keys - %w[push workflow_dispatch]).empty?, "unexpected triggers: #{trigger.inspect}")
@@ -156,17 +150,36 @@ check("plan releases nothing when the tag already exists") do
   end
 end
 
-check("tag step creates the tag, repeats safely and refuses another commit") do
+check("the tag job uploads a same-run record before pushing the tag") do
+  steps = JOBS.fetch("tag").fetch("steps")
+  prepare = step("tag", "Prepare release tag")
+  upload = step("tag", "Record prepared tag")
+  create = step("tag", "Create release tag")
+  expect(steps.index(prepare) < steps.index(upload) && steps.index(upload) < steps.index(create),
+         "the tag record must be stored before the push")
+  expect(upload.fetch("uses").start_with?("actions/upload-artifact@"), "record must belong to this workflow run")
+  expect(upload.dig("with", "name") == "${{ steps.prepare.outputs.record_name }}", "record must name the tag object")
+  expect(upload.dig("with", "if-no-files-found") == "error", "a missing record file must stop the tag job")
+end
+
+check("tag step requires a record, repeats safely and refuses another commit") do
   with_fixture(package: "1.2.3") do |fixture, tmp|
     run_step = step("tag", "Create release tag").fetch("run")
     released = fixture.head
-    env = {"TAG" => "v1.2.3", "GITHUB_SHA" => released, "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "1"}
+    env = release_records(tmp).merge("TAG" => "v1.2.3", "GITHUB_SHA" => released, "GITHUB_RUN_ID" => "42",
+                                     "GITHUB_RUN_ATTEMPT" => "1", "RUNNER_TEMP" => tmp)
+    prepare = step("tag", "Prepare release tag").fetch("run")
+    success, log, values = run_with_outputs(prepare, fixture.work, tmp, env)
+    expect(success && fixture.remote_tags.empty?, "preparing the tag must not push it: #{log}")
+    object = git(fixture.work, "rev-parse", "refs/tags/v1.2.3").strip
+    expect(values["record_name"] == "release-tag-#{object}", "expected the record to name the prepared tag")
+    success, log, = run_with_outputs(run_step, fixture.work, tmp, env)
+    expect(!success && fixture.remote_tags.empty?, "the tag must not be pushed without a record: #{log}")
+    release_records(tmp, "42" => [tag_record(object)])
     success, log, values = run_with_outputs(run_step, fixture.work, tmp, env)
     expect(success && values["release"] == "true", "expected tag creation to authorize the release: #{log}")
-    tag = fixture.remote_tag("v1.2.3")
-    expect(git(fixture.origin, "rev-parse", "#{tag}^{}").strip == released, "tag points at the wrong commit")
-    expect(git(fixture.origin, "cat-file", "tag", tag).lines.last.strip == "Release run: 42",
-           "tag must record the run that created it")
+    expect(fixture.remote_tag("v1.2.3") == object, "the pushed tag must be the recorded object")
+    expect(git(fixture.origin, "rev-parse", "#{object}^{}").strip == released, "tag points at the wrong commit")
     success, log, values = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_RUN_ATTEMPT" => "2"))
     expect(success && values["release"] == "true", "expected the original run to resume: #{log}")
     success, log, values = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_RUN_ID" => "43"))
@@ -175,7 +188,7 @@ check("tag step creates the tag, repeats safely and refuses another commit") do
     git(fixture.work, "push", "-q", "origin", "trunk")
     success, log, = run_with_outputs(run_step, fixture.work, tmp, env.merge("GITHUB_SHA" => other))
     expect(!success, "expected an existing tag on another commit to fail: #{log}")
-    expect(fixture.remote_tag("v1.2.3") == tag, "the existing tag must not move")
+    expect(fixture.remote_tag("v1.2.3") == object, "the existing tag must not move")
   end
 end
 

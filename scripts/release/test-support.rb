@@ -36,6 +36,31 @@ rescue StandardError => error
   @failed = true
 end
 
+def mock(bin, name, body)
+  path = File.join(bin, name)
+  File.write(path, "#!/usr/bin/env bash\nset -euo pipefail\n#{body}")
+  File.chmod(0o755, path)
+end
+
+def release_records(tmp, records = {})
+  bin = File.join(tmp, "bin")
+  FileUtils.mkdir_p(bin)
+  record_file = File.join(tmp, "records.json")
+  File.write(record_file, JSON.generate(records))
+  mock(bin, "curl", <<~'SH')
+    [[ $1 == --disable && $2 == -fsS ]]
+    [[ $3 =~ ^https://api\.github\.com/repos/alternet-dev/wss-mux/actions/runs/([0-9]+)/artifacts\?name=(release-tag-[a-f0-9]+)$ ]]
+    jq --arg run "${BASH_REMATCH[1]}" --arg name "${BASH_REMATCH[2]}" \
+      '{artifacts: [(.[$run] // [])[] | select(.name == $name)]}' "$FIXTURE_RELEASE_RECORDS"
+  SH
+  {"PATH" => "#{bin}:#{ENV.fetch('PATH')}", "FIXTURE_RELEASE_RECORDS" => record_file,
+   "GITHUB_REPOSITORY" => "alternet-dev/wss-mux"}
+end
+
+def tag_record(tag_object, expired: false)
+  {"name" => "release-tag-#{tag_object}", "expired" => expired}
+end
+
 def cargo_manifest(name, version)
   <<~TOML
     [package]
