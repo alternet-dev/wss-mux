@@ -404,7 +404,8 @@ check("the guard watches every Release run from the default branch") do
   expect(trigger.keys == ["workflow_run"], "the guard must only react to workflow runs: #{trigger.inspect}")
   expect(trigger["workflow_run"]["workflows"] == [WORKFLOW.fetch("name")],
          "the guard must watch the #{WORKFLOW['name']} workflow by name")
-  expect(trigger["workflow_run"]["types"] == ["requested"], "the guard must act when a run is requested")
+  expect(trigger["workflow_run"]["types"].sort == %w[in_progress requested],
+         "the guard must act on initial requests and reruns, which only reach in_progress")
 end
 
 check("the guard can only cancel runs and runs no code from the run it checks") do
@@ -417,7 +418,7 @@ check("the guard can only cancel runs and runs no code from the run it checks") 
   expect(!commands.include?("${{"), "run data must reach the shell through env, not through expressions")
 end
 
-def run_guard(tmp, event:, ref:, repository: "alternet-dev/wss-mux", states: ["completed cancelled"], cancel_fails: false)
+def run_guard(tmp, event:, ref:, repository: "alternet-dev/wss-mux", attempt: 1, states: ["completed cancelled"], cancel_fails: false)
   bin = File.join(tmp, "bin")
   FileUtils.mkdir_p(bin)
   calls = File.join(tmp, "calls")
@@ -431,6 +432,10 @@ def run_guard(tmp, event:, ref:, repository: "alternet-dev/wss-mux", states: ["c
       [[ -z ${FIXTURE_CANCEL_FAILS:-} ]] || { echo "cancel refused" >&2; exit 1; }
       exit 0
     fi
+    if [[ $RUN_ATTEMPT != 1 && $2 != "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" ]]; then
+      echo "completed cancelled"
+      exit 0
+    fi
     head -n 1 "$FIXTURE_STATES"
     if [[ $(wc -l < "$FIXTURE_STATES") -gt 1 ]]; then
       tail -n +2 "$FIXTURE_STATES" > "$FIXTURE_STATES.next"
@@ -439,7 +444,7 @@ def run_guard(tmp, event:, ref:, repository: "alternet-dev/wss-mux", states: ["c
   SH
   env = {"PATH" => "#{bin}:#{ENV.fetch('PATH')}", "FIXTURE_CALLS" => calls, "FIXTURE_STATES" => state_file,
          "GH_TOKEN" => "fixture", "REPOSITORY" => "alternet-dev/wss-mux", "RUN_ID" => "4242",
-         "RUN_EVENT" => event, "RUN_REF" => ref, "RUN_REPOSITORY" => repository,
+         "RUN_ATTEMPT" => attempt.to_s, "RUN_EVENT" => event, "RUN_REF" => ref, "RUN_REPOSITORY" => repository,
          "FIXTURE_CANCEL_FAILS" => (cancel_fails ? "1" : nil)}
   command = guard_job.fetch("steps").find { |item| item["name"] == GUARD_STEP }.fetch("run")
   success, log = run(["bash", "-c", command], tmp, env)
@@ -451,6 +456,20 @@ check("the guard leaves a push to trunk alone") do
     success, log, calls = run_guard(tmp, event: "push", ref: "trunk")
     expect(success && calls.empty?, "expected no API calls for a trunk push: #{log} #{calls.inspect}")
   end
+end
+
+check("the guard confirms cancellation for the current attempt of a tag-triggered run") do
+  Dir.mktmpdir("guard.") do |tmp|
+    success, log, calls = run_guard(tmp, event: "push", ref: "v9.9.9", attempt: 2,
+                                   states: ["in_progress ", "completed cancelled"])
+    expect(success, "expected the rerun to be cancelled: #{log}")
+    reads = calls.select { |call| call.start_with?("api repos/") }
+    expected = "api repos/alternet-dev/wss-mux/actions/runs/4242/attempts/2 --jq"
+    expect(reads.size == 2 && reads.all? { |call| call.start_with?(expected) },
+           "expected to confirm cancellation of attempt 2 without reading the previous attempt: #{calls.inspect}")
+  end
+  expect(guard_job.fetch("steps").first.dig("env", "RUN_ATTEMPT") == "${{ github.event.workflow_run.run_attempt }}",
+         "expected the attempt number from the event")
 end
 
 [
