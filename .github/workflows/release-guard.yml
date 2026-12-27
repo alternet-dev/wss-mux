@@ -2,14 +2,13 @@ name: Release guard
 
 # A tag push runs the Release workflow stored at the tagged commit. A branch
 # that predates the trunk-only release still carries a copy that publishes from
-# a tag. This workflow runs from the default branch for every Release run,
-# whichever revision of the workflow started it, and cancels each run that is
-# not a push to trunk. It checks out nothing and runs no code from the run it
-# inspects. Run data reaches the shell through env only.
+# a tag. This workflow runs from the default branch and requests cancellation
+# of releases from outside trunk after GitHub queues them. Reruns also emit
+# in_progress, while only initial runs emit requested.
 on:
   workflow_run:
     workflows: [Release]
-    types: [requested]
+    types: [requested, in_progress]
 
 permissions: {}
 
@@ -25,6 +24,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_REF: ${{ github.event.workflow_run.head_branch }}
           RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
@@ -36,27 +36,28 @@ jobs:
             exit 0
           fi
 
-          echo "Release run $RUN_ID started from a $RUN_EVENT on $RUN_REF in $RUN_REPOSITORY. Only a push to trunk releases. Cancelling it."
+          echo "Release run $RUN_ID attempt $RUN_ATTEMPT started from a $RUN_EVENT on $RUN_REF in $RUN_REPOSITORY. Only a push to trunk releases. Cancelling it."
 
-          # The run can still be queued when this job starts. Ask again until
-          # GitHub reports it cancelled.
+          # The run can still be queued when this job starts. Check the exact
+          # attempt so an earlier cancellation cannot satisfy a rerun check.
+          run="repos/$REPOSITORY/actions/runs/$RUN_ID"
           for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            if ! output=$(gh api --method POST "repos/$REPOSITORY/actions/runs/$RUN_ID/cancel" 2>&1); then
+            if ! output=$(gh api --method POST "$run/cancel" 2>&1); then
               echo "Cancel request: $output"
             fi
-            state=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '[.status, (.conclusion // "")] | join(" ")')
+            state=$(gh api "$run/attempts/$RUN_ATTEMPT" --jq '[.status, (.conclusion // "")] | join(" ")')
             case $state in
               "completed cancelled")
-                echo "Release run $RUN_ID is cancelled."
+                echo "Release run $RUN_ID attempt $RUN_ATTEMPT is cancelled."
                 exit 0
                 ;;
               completed*)
-                echo "::error::Release run $RUN_ID finished as ${state#completed } before it could be cancelled."
+                echo "::error::Release run $RUN_ID attempt $RUN_ATTEMPT finished as ${state#completed } before it could be cancelled."
                 exit 1
                 ;;
             esac
             sleep 5
           done
 
-          echo "::error::Release run $RUN_ID is still active after the cancel requests."
+          echo "::error::Release run $RUN_ID attempt $RUN_ATTEMPT is still active after the cancel requests."
           exit 1

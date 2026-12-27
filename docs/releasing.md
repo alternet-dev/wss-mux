@@ -18,16 +18,20 @@ starts one workflow run, which:
 A hand-pushed tag does not start the trunk release workflow. This trigger
 applies to the workflow revision on `trunk`. A tag push runs the workflow stored
 at the tagged commit, so a branch that predates this change still carries a copy
-that publishes from a tag. The `Release guard` workflow lives on `trunk` and
-runs for every `Release` run, whichever revision started it. It cancels each
-run that is not a push to `trunk` and fails if it cannot confirm the
-cancellation. A job that starts before the cancellation lands is stopped, so a
-window of seconds remains. If the guard job fails, open the `Release` run in the
-Actions tab, cancel it, and check what it published.
+that publishes from a tag. The `Release guard` workflow on `trunk` requests
+cancellation when GitHub queues a `Release` run or starts an attempt, including
+a rerun, for anything other than a push to `trunk`. GitHub queues the guard
+independently and guarantees no start time. A release job can publish before
+the guard gets a runner. If the guard reports a failure, check the corresponding
+attempt in the Actions tab and review any artifacts or packages it published.
 
-An active `v*` tag ruleset with **Restrict creations** and **Restrict updates**
-closes that window across historical revisions. The repository administrator
-needs to confirm that the built-in workflow token can be the sole bypass.
+Preventing new runs from hand-pushed version tags requires an active `v*`
+tag ruleset with **Restrict creations** and **Restrict updates**. The repository
+administrator needs to confirm that the built-in workflow token can be the sole
+bypass. A tag ruleset governs changes to tags. Existing runs can still be
+retried with their original workflow, so preventing publication from those
+attempts requires a control outside the workflow.
+
 The tag, the npm package version, the crate version, and the image tag all
 come from the planned version.
 
