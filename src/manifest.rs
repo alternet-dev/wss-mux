@@ -267,6 +267,51 @@ streams:
     }
 
     #[test]
+    fn server_load_warns_with_stream_name_for_unknown_key_before_stream() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wss-mux-manifest-warning-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).expect("create fixture directory");
+        let path = dir.join("streams.yaml");
+        let log_path = dir.join("manifest.log");
+        std::fs::write(
+            &path,
+            r#"
+version: 1
+streams:
+  - max_payload_byte: 4096
+    stream: chat_messages
+    subscribe: [role:member]
+"#,
+        )
+        .expect("write manifest fixture");
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log_path).expect("create warning log"))
+            .finish();
+        let result =
+            tracing::subscriber::with_default(subscriber, || Manifest::load_for_server(&path));
+        let log = std::fs::read_to_string(&log_path);
+        std::fs::remove_dir_all(&dir).expect("remove fixture directory");
+
+        let manifest = result.expect("server to load v1 manifest with an unknown stream key");
+        assert!(manifest.stream("chat_messages").is_some());
+        let log = log.expect("read warning log");
+        assert_eq!(log.lines().count(), 1, "log: {log}");
+        assert!(log.contains("WARN"), "log: {log}");
+        assert!(log.contains("ignoring unknown manifest key"), "log: {log}");
+        assert!(log.contains(r#"key="max_payload_byte""#), "log: {log}");
+        assert!(log.contains(r#"stream="chat_messages""#), "log: {log}");
+    }
+
+    #[test]
     fn direct_serde_rejects_unknown_manifest_key() {
         let yaml = "version: 1\nstreams: []\ngenerated_by: stream-catalog\n";
         let err = serde_yaml::from_str::<Manifest>(yaml).expect_err("unknown manifest key");
