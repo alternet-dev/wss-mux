@@ -557,6 +557,24 @@ test("the ready callback can remove a subscription before replay", async (t) => 
   );
 });
 
+test("the first ready callback preserves the initial subscription dispatch order", async (t) => {
+  let added;
+  const { client, sockets } = controlledClient(t, {
+    onStateChange: (state) => {
+      if (state === "ready") added = client.subscribe("added", () => {});
+    },
+  });
+
+  const initial = await subscribeAndOpen(client, sockets);
+  const addedFrame = { type: "subscribe", id: await added, stream: "added" };
+  assert.deepEqual(sockets[0].frames, [
+    { type: "auth", token: "token" },
+    addedFrame,
+    { type: "subscribe", id: initial, stream: "chat" },
+    addedFrame,
+  ]);
+});
+
 test("a subscription added by the ready callback during reconnect is sent once", async (t) => {
   let added;
   const { client, sockets } = controlledClient(t, {
