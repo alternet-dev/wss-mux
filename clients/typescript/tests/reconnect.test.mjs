@@ -557,45 +557,47 @@ test("the ready callback can remove a subscription before replay", async (t) => 
   );
 });
 
-test("a subscription added by the ready callback is sent once per socket", async (t) => {
+test("a subscription added by the ready callback during reconnect is sent once", async (t) => {
   let added;
   const { client, sockets } = controlledClient(t, {
     onStateChange: (state) => {
-      if (state === "ready") added = client.subscribe("added", () => {});
+      if (state === "ready" && sockets.length === 2) {
+        added = client.subscribe("added", () => {});
+      }
     },
   });
 
   const initial = await subscribeAndOpen(client, sockets);
-  const firstAdded = await added;
-  assert.deepEqual(
-    subscriptionFrames(sockets[0]).map((frame) => frame.id).sort(),
-    [initial, firstAdded].sort(),
-  );
-
   sockets[0].close();
+  const waiting = client.subscribe("waiting", () => {});
   t.mock.timers.tick(50);
   sockets[1].open();
-  const secondAdded = await added;
   assert.deepEqual(
     subscriptionFrames(sockets[1]).map((frame) => frame.id).sort(),
-    [initial, firstAdded, secondAdded].sort(),
+    [initial, await waiting, await added].sort(),
   );
 });
 
-test("a failed subscribe send on a ready socket leaves no subscription to replay", async (t) => {
+test("a failed subscribe send on a ready socket keeps the subscription for replay", async (t) => {
   const { client, sockets } = controlledClient(t);
-  const retained = await subscribeAndOpen(client, sockets);
+  await subscribeAndOpen(client, sockets);
+  const [initial] = subscriptionFrames(sockets[0]);
   const error = new Error("WebSocket send failed");
   const send = t.mock.method(sockets[0], "send");
   send.mock.mockImplementationOnce(() => { throw error; });
 
-  await assert.rejects(client.subscribe("new", () => {}), (err) => err === error);
-  assert.equal(client.subscriptionCount, 1);
+  const onEvent = t.mock.fn();
+  await assert.rejects(client.subscribe("new", onEvent), (err) => err === error);
+  const failed = JSON.parse(send.mock.calls[0].arguments[0]);
+  assert.equal(client.subscriptionCount, 2);
 
   sockets[0].close();
   t.mock.timers.tick(50);
   sockets[1].open();
-  assert.deepEqual(subscriptionFrames(sockets[1]).map((frame) => frame.id), [retained]);
+  assert.deepEqual(subscriptionFrames(sockets[1]), [initial, failed]);
+  const event = { type: "event", id: failed.id, stream: "new", payload: "replayed" };
+  sockets[1].receive(event);
+  assert.deepEqual(onEvent.mock.calls.map(({ arguments: args }) => args), [[event]]);
 });
 
 test("reconnect delay samples zero, half, and nearly all of the computed limit", async (t) => {
