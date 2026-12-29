@@ -432,17 +432,15 @@ export class WssMuxClient {
     this.send({ type: "auth", token: this.cachedToken ?? "" });
     if (this.ws !== ws) return;
 
-    // Reconnects also replay established subscriptions. Snapshot the map
-    // before the callback, where new subscriptions send their own frames.
-    const subscriptionIds = reconnecting
-      ? [...this.subscriptions.keys()]
-      : this.waitingSubscriptions;
+    // Snapshot reconnect replay before the ready callback sends new
+    // subscriptions. The first connection keeps the live iteration below.
+    const replayIds = reconnecting ? [...this.subscriptions.keys()] : undefined;
     // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
     this.state = "ready";
     this.emitState();
     if (this.ws !== ws) return;
 
-    for (const id of subscriptionIds) {
+    for (const id of replayIds ?? this.subscriptions.keys()) {
       const sub = this.subscriptions.get(id);
       if (sub) this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }
