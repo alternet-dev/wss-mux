@@ -209,15 +209,9 @@ export class WssMuxClient {
     this.subscriptions.set(id, { stream, key, callback, retryAttempt: 0 });
 
     if (this.state === "ready") {
-      try {
-        this.send(this.subscribeFrame(id, stream, key));
-      } catch (error) {
-        // The caller gets no id to unsubscribe with.
-        this.removeSubscription(id);
-        throw error;
-      }
+      this.send(this.subscribeFrame(id, stream, key));
     } else {
-      // Opening the socket sends this subscription with the replay batch.
+      // Opening the socket sends subscriptions waiting for readiness.
       this.waitingSubscriptions.add(id);
       await this.ensureReady();
     }
@@ -413,7 +407,7 @@ export class WssMuxClient {
 
     this.ws = ws;
 
-    ws.addEventListener("open", () => this.onOpen(ws));
+    ws.addEventListener("open", () => this.onOpen(ws, reconnecting));
     ws.addEventListener("message", (e) => {
       if (this.ws === ws) this.onMessage(e as MessageEvent<string>);
     });
@@ -425,7 +419,7 @@ export class WssMuxClient {
     });
   }
 
-  private onOpen(ws: WebSocket): void {
+  private onOpen(ws: WebSocket, reconnecting: boolean): void {
     if (this.ws !== ws || this.isClosingOrClosed()) {
       ws.close(1000, "client close");
       return;
@@ -438,14 +432,17 @@ export class WssMuxClient {
     this.send({ type: "auth", token: this.cachedToken ?? "" });
     if (this.ws !== ws) return;
 
-    // Subscriptions added by the ready callback send their own frames.
-    const replayIds = [...this.subscriptions.keys()];
+    // Reconnects also replay established subscriptions. Snapshot the map
+    // before the callback, where new subscriptions send their own frames.
+    const subscriptionIds = reconnecting
+      ? [...this.subscriptions.keys()]
+      : this.waitingSubscriptions;
     // Ack-by-absence: assume auth succeeded. A 4401 close arrives if not.
     this.state = "ready";
     this.emitState();
     if (this.ws !== ws) return;
 
-    for (const id of replayIds) {
+    for (const id of subscriptionIds) {
       const sub = this.subscriptions.get(id);
       if (sub) this.send(this.subscribeFrame(id, sub.stream, sub.key));
     }

@@ -94,13 +94,16 @@ Each reconnect waits a random delay between zero and the current
 exponential backoff limit. The attempt count resets when an event
 arrives or the socket has been open for five seconds. If the client
 exhausts `reconnect.maxAttempts`, it enters `closed` and waiting calls
-reject. A `subscribe()` call that rejects leaves no subscription behind.
+reject. The client removes subscriptions from those waiting calls.
 Established subscriptions remain available to `unsubscribe()`.
 
 ### `client.subscribe(stream, [key], callback) → Promise<SubscriptionId>`
 
 Binds a subscription. The callback is invoked for every matching event.
 Omit `key` to receive all events on the stream.
+
+If sending the subscription frame on a ready socket throws, the call
+rejects and the client keeps the subscription for replay on reconnect.
 
 ### `client.unsubscribe(id) → Promise<void>`
 
